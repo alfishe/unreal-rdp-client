@@ -1,0 +1,1470 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// urdpc: the RDP client application.
+//
+// The UI thread owns the window, the renderer and input; the connection runs
+// on its own thread (NativeConnection) and hands frames over through
+// Session. Decoded pictures go to the renderer as textures over the
+// decoder's memory, and the GPU scales them to the window.
+//
+// Window size changes: when the server offers display control, the desktop
+// follows the window (and full screen) once the size settles; until then,
+// and on servers without it, the picture is scaled to the window.
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "app/audio_player.h"
+#include "app/avc444_combiner.h"
+#include "app/quality.h"
+#include "app/av_sync.h"
+#include "app/bitrate.h"
+#include "app/clip_sync.h"
+#include "app/config.h"
+#include "app/known_hosts.h"
+#include "app/launcher.h"
+#include "app/manager.h"
+#include "app/login.h"
+#include "app/web_dialog.h"
+#include "app/keymap.h"
+#include "app/latency_probe.h"
+#include "app/present_pacer.h"
+#include "app/precise_waker.h"
+#include "present/present_handoff.h"
+#include "present/low_latency_pacer.h"
+#include "app/options.h"
+#include "app/picture_texture.h"
+#include "app/presenter.h"
+#include "app/cadence.h"
+#include "app/jitter_buffer.h"
+#include "app/phase_lock.h"
+#include "app/resize_policy.h"
+#include "app/sdl_hints.h"
+#include "app/session.h"
+#include "app/system_clipboard.h"
+#include "client/native_connection.h"
+
+using namespace urdpc;
+
+namespace {
+
+uint64_t now_ms()
+{
+    return static_cast<uint64_t>(SDL_GetTicks());
+}
+
+// ClipSync's side of the connection: RdpClient's clipboard, on the I/O thread
+struct RdpClipLink : ClipLink
+{
+    RdpClient& c;
+    explicit RdpClipLink(RdpClient& client) : c(client) {}
+    void local_changed(const std::vector<ClipKind>& kinds) override { c.clip_local_changed(kinds); }
+    void provide(uint64_t serial, const std::optional<ClipData>& data) override { c.clip_provide(serial, data); }
+    std::optional<uint64_t> request(ClipKind kind) override { return c.clip_request(kind); }
+    void request_file_contents(const FileContentsRequest& r) override { c.clip_request_file_contents(r); }
+    void provide_file_contents(uint32_t stream_id, const std::optional<Bytes>& data) override
+    {
+        c.clip_provide_file_contents(stream_id, data);
+    }
+};
+
+Size pixel_size(SDL_Window* w)
+{
+    int pw = 0, ph = 0;
+    SDL_GetWindowSizeInPixels(w, &pw, &ph);
+    return {static_cast<uint32_t>(std::max(pw, 0)), static_cast<uint32_t>(std::max(ph, 0))};
+}
+
+class App
+{
+public:
+    explicit App(Options o) : opt_(std::move(o)) {}
+
+    // Certificate checks: trust on first use with a known_hosts file, or none
+    // at all with "trust any certificate" (command line over urdpc.conf).
+    NativeConnection::CertVerifier make_cert_verifier() const
+    {
+        const std::string dir = config_dir();
+        std::vector<std::string> warnings;
+        const std::string conf = opt_.config.empty() ? dir + "/urdpc.conf" : opt_.config;
+        const Settings s = load_settings(conf, &warnings);
+        for (const auto& w : warnings)
+            std::fprintf(stderr, "urdpc: %s: %s\n", conf.c_str(), w.c_str());
+        const bool trust_any = opt_.trust_any_cert.value_or(s.trust_any_certificate.value_or(false));
+        KnownHosts known(opt_.known_hosts.empty() ? dir + "/known_hosts" : opt_.known_hosts);
+        return [trust_any, known, host = opt_.host, port = opt_.port](const std::vector<uint8_t>& sha256,
+                                                                      std::string* err) {
+            std::string note;
+            const bool ok = verify_server_cert(trust_any, known, host, port, hex(sha256, ':'), err, &note);
+            if (!note.empty())
+                std::fprintf(stderr, "urdpc: %s\n", note.c_str());
+            return ok;
+        };
+    }
+
+    // The session ended: was the user let in, or were the credentials
+    // refused (Set Error Info "denied")?
+    bool logged_in() const { return logged_in_; }
+    bool denied() const { return denied_; }
+
+    // SDL must be initialized (main() does it, also for the login form).
+    int run()
+    {
+        wake_event_ = SDL_RegisterEvents(1);
+        parse_script(opt_.script, &script_);
+        script_start_ = now_ms();
+        const int w = opt_.width ? opt_.width : 1280;
+        const int h = opt_.height ? opt_.height : 720;
+        SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        if (opt_.fullscreen)
+            flags |= SDL_WINDOW_FULLSCREEN;
+        if (opt_.native_presenter)
+            flags |= native_presenter_window_flag();
+        window_ = SDL_CreateWindow(("urdpc - " + target_label(opt_)).c_str(), w, h, flags);
+        if (!window_) {
+            std::fprintf(stderr, "urdpc: SDL_CreateWindow: %s\n", SDL_GetError());
+            return 1;
+        }
+        if (!make_presenter())
+            return 1;
+        SDL_SyncWindow(window_);  // full screen is asynchronous on some systems
+
+        // the desktop starts at the window's size in pixels, so it maps 1:1
+        const Size start = ResizePolicy::normalize(pixel_size(window_));
+        if (opt_.audio && (SDL_WasInit(SDL_INIT_AUDIO) || SDL_InitSubSystem(SDL_INIT_AUDIO))) {
+            AudioSettings as;
+            // always: without it a burst (after the network or the host
+            // stalled) leaves up to max_ms queued for good, the sound that
+            // much behind the pictures
+            as.drc = true;
+            as.extra_latency_ms = opt_.audio_latency_ms;
+            as.prebuffer_ms = static_cast<uint32_t>(opt_.audio_prebuffer_ms);
+            as.max_ms = static_cast<uint32_t>(std::max(opt_.audio_max_ms, opt_.audio_prebuffer_ms + 10));
+            // the threshold follows the sound's arrival spread, up to 150 ms
+            // (A/B: max_ms always)
+            if (!std::getenv("URDPC_AB_AUDIO_FIXED_MAX"))
+                as.max_cap_ms = 150;
+            as.drc_target_ms = as.prebuffer_ms;
+            audio_ = std::make_unique<AudioPlayer>(as);
+        } else if (opt_.audio) {
+            std::fprintf(stderr, "urdpc: no sound: %s\n", SDL_GetError());
+        }
+        ClientConfig cfg;
+        cfg.user = opt_.user;
+        cfg.password = opt_.password;
+        cfg.domain = opt_.domain;
+        cfg.width = static_cast<uint16_t>(start.width);
+        cfg.height = static_cast<uint16_t>(start.height);
+        const float scale = SDL_GetWindowDisplayScale(window_);
+        cfg.desktop_scale = static_cast<uint32_t>(std::lround(std::clamp(scale, 1.0f, 5.0f) * 100));
+        cfg.device_scale = 100;
+        // AVC444 where its two views can be combined (on the GPU from system
+        // surfaces, on the CPU from pictures in memory) and the presenter
+        // shows the result
+        const bool avc444_here =
+            presenter_->shows_rgb() && avc444_combiner_available() &&
+            (!avc444_combiner_on_gpu() || opt_.decoder == DecoderChoice::Hardware ||
+             opt_.decoder == DecoderChoice::Auto || (opt_.sw_zero_copy && software_surfaces()));
+        // the quality preset: what is offered (app/quality.h)
+        const QualityOffer offer = quality_offer(opt_, avc444_here);
+        cfg.avc444 = offer.avc444;
+        cfg.trace = opt_.trace;
+        cfg.audio = audio_ != nullptr;
+        cfg.audio_codecs = offer.audio_codecs;
+        if (opt_.clipboard) {
+            clipboard_ = make_system_clipboard();
+            if (!clipboard_)
+                std::fprintf(stderr, "urdpc: no clipboard sharing on this system yet\n");
+        }
+        cfg.clipboard = clipboard_ != nullptr;
+        cfg.qoe = opt_.qoe;
+        // the server's monitor at this display's refresh, unless asked
+        cfg.refresh_hz = opt_.refresh ? opt_.refresh : static_cast<uint32_t>(std::lround(refresh_hz()));
+        if (cfg.refresh_hz)
+            std::fprintf(stderr, "urdpc: asking for a %u Hz monitor\n", cfg.refresh_hz);
+        {
+            std::string codecs;
+            for (const AudioCodec c : offer.audio_codecs)
+                codecs += std::string(codecs.empty() ? "" : ",") + audio_codec_name(c);
+            std::fprintf(stderr, "urdpc: quality %s: %s, sound %s\n", opt_.quality.c_str(),
+                         offer.avc444 ? "AVC444" : "AVC420", codecs.c_str());
+        }
+        cfg.now_ms = now_ms;
+        desktop_ = start;
+        policy_.remote_size(start);
+        policy_.window_size(pixel_size(window_), now_ms());
+        set_presentation();
+
+        if (!std::getenv("URDPC_AB_NO_PRECISE_WAKE"))  // A/B: hand-overs on the event wait's timeout only
+            waker_ = std::make_unique<PreciseWaker>([this] { wake_ui(Wake::Timer); });
+        session_ = std::make_unique<Session>([this] { wake_ui(Wake::Session); }, audio_.get(), opt_.ack_on_present, now_ms);
+        session_->set_video_range(opt_.video_range);
+        session_->set_decoder(opt_.decoder);
+        session_->set_decode_threads(opt_.decode_threads);
+        set_software_zero_copy(opt_.sw_zero_copy);
+        session_->set_h264_dump(opt_.dump_h264);
+        if (clipboard_) {
+            ClipSync::Config cc;
+            cc.cache_dir = opt_.clip_cache.empty() ? clip_default_cache_dir() : opt_.clip_cache;
+            cc.log = [](const std::string& m) { std::fprintf(stderr, "urdpc: %s\n", m.c_str()); };
+            if (!cc.cache_dir.empty())
+                clip_cache_cleanup(cc.cache_dir);  // of earlier runs
+            clip_ = std::make_unique<ClipSync>(
+                cc,
+                [this](std::function<void(ClipLink&)> fn) {
+                    conn_->post([fn = std::move(fn)](RdpClient& c) {
+                        RdpClipLink link(c);
+                        fn(link);
+                    });
+                },
+                [this] { wake_ui(Wake::Other); });
+            session_->set_clipboard(clip_.get());
+        }
+        conn_ = std::make_unique<NativeConnection>(cfg, session_.get());
+        // decoded frames, acknowledged from the session's finishing thread
+        session_->set_frame_ack([this](uint32_t id) { conn_->post([id](RdpClient& c) { c.ack_decoded(id); }); });
+        conn_->set_cert_verifier(make_cert_verifier());
+        io_ = std::thread([this] {
+            std::string err;
+            const bool ok = conn_->run(opt_.host, opt_.port, &err);
+            const uint32_t info = conn_->client().server_error_info();
+            denied_ = info == 0x00000007;  // ERRINFO_SERVER_DENIED_CONNECTION
+            const std::string why = error_info_text(info);
+            session_->ended(!ok ? "connection failed: " + err : why.empty() ? "disconnected" : "disconnected: " + why,
+                            !ok);
+        });
+
+        loop();
+
+        if (clip_)
+            clip_->close();  // a paste waiting for the server fails now
+        conn_->stop();
+        io_.join();
+        session_->close();  // no more acknowledgements to the connection
+        if (clip_) {
+            clip_->detach(*clipboard_);  // the server's clipboard cannot be fetched any more
+            // a read still in the system clipboard (an owner that does not answer): the
+            // reader thread is detached and goes on using it after the ClipSync; it is left
+            // alive, the process ends anyway (no poll comes now, so no other read starts)
+            if (!clip_->wait_reads(0))
+                (void)clipboard_.release();
+        }
+        layers_.clear();
+        present_thread_.reset();  // no present after the presenter, none of a window going away
+        waker_.reset();  // no wakes posted to a window going away
+        presenter_.reset();  // the pictures it holds go back before the decoders
+        if (cursor_)
+            SDL_DestroyCursor(cursor_);
+        SDL_DestroyWindow(window_);
+        return exit_code_;
+    }
+
+private:
+    void loop()
+    {
+        uint64_t title_at = now_ms() + 1000;
+        uint64_t last_stats_ms = now_ms();
+        SessionStats last_stats;
+        while (running_) {
+            loops_++;
+            // the system tells no one of clipboard changes: look often
+            uint64_t wake_at = now_ms() + (clip_ ? 250 : 1000);
+            if (const auto d = policy_.due())
+                wake_at = std::min(wake_at, *d);
+            if (!script_.empty())
+                wake_at = std::min(wake_at, script_start_ + script_.front().at_ms);
+            if (next_frame_at_)
+                wake_at = std::min(wake_at, next_frame_at_);
+            if (dirty_ && next_present_at_)
+                wake_at = std::min(wake_at, next_present_at_);
+            if (probe_ && probe_moves_)
+                wake_at = std::min(wake_at, probe_move_at_);
+            if (const auto d = window_sync_.next_due_ns()) {
+                const int64_t ms = (*d - steady_ns()) / 1'000'000 + 1;
+                wake_at = std::min(wake_at, now_ms() + static_cast<uint64_t>(std::max<int64_t>(ms, 0)));
+            }
+            const int timeout = static_cast<int>(wake_at > now_ms() ? wake_at - now_ms() : 0);
+            SDL_Event e;
+            if (SDL_WaitEventTimeout(&e, timeout)) {
+                handle(e);
+                while (running_ && SDL_PollEvent(&e))
+                    handle(e);
+            }
+            if (!running_)
+                break;
+            apply(session_->take());
+            if (clip_)
+                clip_->poll(*clipboard_);
+            if (const auto w = schedule())
+                next_frame_at_ = now_ms() + static_cast<uint64_t>(std::max(*w, 1));
+            else
+                next_frame_at_ = 0;
+            run_script();
+            run_probe();
+            if (const auto s = policy_.poll(now_ms())) {
+                std::fprintf(stderr, "urdpc: asking for a %ux%u desktop\n", s->width, s->height);
+                conn_->post([s = *s](RdpClient& c) { c.request_size(s.width, s.height); });
+            }
+            take_present_feedback();
+            if (dirty_)
+                present_when_due();
+            window_sync_.run_overdue(steady_ns());  // no picture came for them
+            if (now_ms() >= title_at) {
+                const uint64_t now = now_ms();
+                title_at = now + 1000;
+                const SessionStats st = session_->stats();
+                const std::string rate = format_bitrate(st.bytes - last_stats.bytes, now - last_stats_ms);
+                last_stats_ms = now;
+                // what is sent now: the video mode and the sound format
+                std::string codecs;
+                for (const std::string* c : {&st.video, &st.audio})
+                    if (!c->empty())
+                        codecs += " - " + *c;
+                char t[384];
+                std::snprintf(t, sizeof t, "urdpc - %s - %ux%u%s - %llu fps - %s%s", target_label(opt_).c_str(),
+                              desktop_.width, desktop_.height, codecs.c_str(),
+                              static_cast<unsigned long long>(st.frames - last_stats.frames), rate.c_str(),
+                              scaled() ? " - scaled" : "");
+                const int64_t title_t0 = steady_ns();
+                static const bool no_title = std::getenv("URDPC_AB_NO_TITLE") != nullptr;  // A/B: no title updates
+                static const bool title_alone = std::getenv("URDPC_AB_TITLE_ALONE") != nullptr;  // A/B: not with a picture
+                if (no_title) {
+                } else if (title_alone) {
+                    SDL_SetWindowTitle(window_, t);
+                } else {
+                    static const bool title_in = std::getenv("URDPC_AB_TITLE_IN_PRESENT") != nullptr;  // A/B
+                    window_sync_.post("title", [w = window_, s = std::string(t)] { SDL_SetWindowTitle(w, s.c_str()); },
+                                      steady_ns(), FrameSync::kMaxWait,
+                                      title_in ? FrameSync::Phase::InTransaction : FrameSync::Phase::AfterPresent);
+                }
+                if (frame_log_)
+                    std::fprintf(frame_log_, "T %lld %lld\n", static_cast<long long>(title_t0),
+                                 static_cast<long long>(steady_ns()));
+                if (opt_.stats) {
+                    const Size px = pixel_size(window_);
+                    const uint64_t n = st.frames - last_stats.frames;
+                    std::fprintf(stderr,
+                                 "stats fps %llu rate %s decode_ms %.2f combine_ms %.2f errors %llu desktop %ux%u window %ux%u "
+                                 "%s present_ms %.1f/%.1f refresh %.2f lead_ms %.0f late %llu drains %llu%s ui loops %llu "
+                                 "wakes session %llu presented %llu timer %llu other %llu\n",
+                                 static_cast<unsigned long long>(n), rate.c_str(),
+                                 n ? static_cast<double>(st.decode_us - last_stats.decode_us) / 1000.0 / static_cast<double>(n) : 0.0,
+                                 st.combines > last_stats.combines
+                                     ? static_cast<double>(st.combine_us - last_stats.combine_us) / 1000.0 /
+                                           static_cast<double>(st.combines - last_stats.combines)
+                                     : 0.0,
+                                 static_cast<unsigned long long>(st.decode_errors), desktop_.width, desktop_.height,
+                                 px.width, px.height, presenter_->stats_text().c_str(),
+                                 presents_ ? present_ms_ / presents_ : 0.0, present_max_ms_, refresh_hz(),
+                                 static_cast<double>(ll_pacer_.lead_ns()) / 1e6,
+                                 static_cast<unsigned long long>(ll_pacer_.stats().late),
+                                 static_cast<unsigned long long>(ll_pacer_.stats().drains),
+                                 scaled() ? " scaled" : "", static_cast<unsigned long long>(loops_),
+                                 static_cast<unsigned long long>(wakes_[0].exchange(0)),
+                                 static_cast<unsigned long long>(wakes_[1].exchange(0)),
+                                 static_cast<unsigned long long>(wakes_[2].exchange(0)),
+                                 static_cast<unsigned long long>(wakes_[3].exchange(0)));
+                    loops_ = 0;
+                    presents_ = 0;
+                    present_ms_ = present_max_ms_ = 0;
+                    {
+                        // how even the pictures are: as they come, as handed
+                        // to the display, as on the screen (a picture standing
+                        // for 200 ms is no jerk)
+                        const Cadence::Summary a = cadence_arrive_.take(200'000'000),
+                                               h = cadence_shown_.take(200'000'000),
+                                               sc = cadence_screen_.take(200'000'000),
+                                               ct = cadence_content_.take(200'000'000),
+                                               sct = cadence_screen_content_.take(200'000'000);
+                        auto ms = [](uint64_t ns) { return static_cast<double>(ns) / 1e6; };
+                        if (a.intervals || sc.intervals)
+                            std::fprintf(stderr,
+                                         "stats cadence arrive p50 %.1f max %.1f gaps %zu bunched %zu | shown p50 %.1f "
+                                         "max %.1f gaps %zu bunched %zu | screen p50 %.1f max %.1f gaps %zu bunched %zu | "
+                                         "content steps min %.0f p50 %.0f max %.0f ms | on the screen: content steps "
+                                         "min %.0f p50 %.0f max %.0f ms, %zu longer, %zu shorter, %zu repeats | "
+                                         "jitter buffer %s\n",
+                                         ms(a.p50_ns), ms(a.max_ns), a.gaps, a.bunched, ms(h.p50_ns), ms(h.max_ns),
+                                         h.gaps, h.bunched, ms(sc.p50_ns), ms(sc.max_ns), sc.gaps, sc.bunched,
+                                         ms(ct.min_ns), ms(ct.p50_ns), ms(ct.max_ns), ms(sct.min_ns), ms(sct.p50_ns),
+                                         ms(sct.max_ns), sct.gaps, sct.bunched, screen_repeats_, jitter_label().c_str());
+                        screen_repeats_ = 0;
+                    }
+                    // as sent to the server in the QoE acknowledgements
+                    const double shown = static_cast<double>(shown_n_);
+                    std::fprintf(stderr,
+                                 "stats frames shown %llu start_to_end_ms %.1f end_to_screen_avg_ms %.1f "
+                                 "end_to_screen_max_ms %llu qoe %s\n",
+                                 static_cast<unsigned long long>(shown_n_),
+                                 shown_n_ ? static_cast<double>(se_sum_ms_) / shown : 0.0,
+                                 shown_n_ ? static_cast<double>(edr_sum_ms_) / shown : 0.0,
+                                 static_cast<unsigned long long>(edr_max_ms_), opt_.qoe ? "on" : "off");
+                    se_sum_ms_ = edr_sum_ms_ = edr_max_ms_ = shown_n_ = 0;
+                    if (audio_) {
+                        const AudioStats as = audio_->stats();
+                        std::fprintf(stderr,
+                                     "stats audio blocks %llu queued_ms %u device_ms %u dropped %llu underruns %llu "
+                                     "ratio %.4f av_late_avg_ms %.1f av_late_max_ms %d spread_ms %u threshold_ms %u\n",
+                                     static_cast<unsigned long long>(as.blocks), as.queued_ms, as.device_ms,
+                                     static_cast<unsigned long long>(as.dropped_blocks),
+                                     static_cast<unsigned long long>(as.underruns), as.ratio,
+                                     av_late_n_ ? static_cast<double>(av_late_sum_) / static_cast<double>(av_late_n_)
+                                                : 0.0,
+                                     av_late_max_, as.spread_ms, as.threshold_ms);
+                        av_late_sum_ = 0;
+                        av_late_n_ = 0;
+                        av_late_max_ = 0;
+                    }
+                }
+                last_stats = st;
+            }
+        }
+    }
+
+    void run_script()
+    {
+        while (!script_.empty() && now_ms() >= script_start_ + script_.front().at_ms) {
+            const Action a = script_.front();
+            script_.erase(script_.begin());
+            std::fprintf(stderr, "urdpc: script %s %s\n", a.what.c_str(), a.arg.c_str());
+            if (a.what == "size") {
+                int w = 0, h = 0;
+                if (std::sscanf(a.arg.c_str(), "%dx%d", &w, &h) == 2)
+                    SDL_SetWindowSize(window_, w, h);
+            } else if (a.what == "fullscreen" || a.what == "window") {
+                SDL_SetWindowFullscreen(window_, a.what == "fullscreen");
+            } else if (a.what == "snapshot") {
+                snapshot_ = a.arg;
+                dirty_ = true;
+            } else if (a.what == "quit") {
+                running_ = false;
+            } else if (a.what == "latency" || a.what == "latency-move") {
+                const int n = a.arg.empty() ? 40 : std::atoi(a.arg.c_str());
+                probe_.emplace(std::max(2, n));
+                probe_moves_ = a.what == "latency-move";
+                probe_move_at_ = 0;
+                probe_right_ = false;
+            }
+        }
+    }
+
+    bool scaled() const
+    {
+        const Size px = pixel_size(window_);
+        return px != desktop_;
+    }
+
+    void set_presentation()
+    {
+        presenter_->set_desktop(desktop_.width, desktop_.height, opt_.stretch);
+        dirty_ = true;
+    }
+
+    void apply(Update u)
+    {
+        if (u.desktop && *u.desktop != desktop_ && u.desktop->width && u.desktop->height) {
+            desktop_ = *u.desktop;
+            std::fprintf(stderr, "urdpc: desktop %ux%u\n", desktop_.width, desktop_.height);
+            policy_.remote_size(desktop_);
+            set_presentation();
+        }
+        if (u.vsync_follow) {
+            vsync_follow_ = true;
+            std::fprintf(stderr, "urdpc: the server follows the display's refreshes\n");
+        }
+        if (u.display_control && opt_.remote_resize) {
+            std::fprintf(stderr, "urdpc: the server can resize the desktop\n");
+            policy_.set_available(true, now_ms());
+        }
+        for (const auto& p : u.pointers)
+            pointer(p);
+        if (!u.frames.empty() || u.desktop)
+            logged_in_ = true;
+        for (auto& f : u.frames) {
+            if (probe_)
+                probe_->decoded(ticks_ms(), f.frame_id, probe_luma(f.layers));
+            cadence_arrive_.add(steady_ns());
+            if (f.ts)
+                jitter_.arrived(*f.ts, steady_ms());
+            if (frame_log_)
+                std::fprintf(frame_log_, "F %u %u %lld %lld %lld %lld\n", f.frame_id, f.ts ? *f.ts : 0u,
+                             static_cast<long long>(f.start_ns), static_cast<long long>(f.end_ns),
+                             static_cast<long long>(f.decoded_ns), static_cast<long long>(steady_ns()));
+            if (vsync_follow_ && pace()) {
+                phase_.arrived(static_cast<double>(steady_ns()) / 1e6, jitter_.delay_ms(steady_ms()).has_value());
+                if (const std::optional<int32_t> s = phase_.report(steady_ms())) {
+                    phase_shifts_++;
+                    phase_last_us_ = *s;
+                    conn_->post([s = *s](RdpClient& c) { c.send_vsync_shift(s); });
+                }
+            }
+            waiting_.push_back(std::move(f));
+        }
+        acks_.insert(acks_.end(), u.frame_ids.begin(), u.frame_ids.end());
+        if (u.ended) {
+            if (clip_)
+                clip_->close();
+            running_ = false;
+            exit_code_ = u.failed ? 1 : 0;
+        }
+    }
+
+    // The pictures that are due: shown now, older ones replaced. Returns ms
+    // until the next one is due, if one waits.
+    std::optional<int32_t> schedule()
+    {
+        if (waiting_.empty())
+            return std::nullopt;
+        std::optional<uint32_t> clock;
+        if (audio_ && opt_.av_sync)
+            clock = audio_->clock(now_ms());
+        // steady motion: in the server's rhythm (no need when the server
+        // times its pictures for the refreshes)
+        if (!clock && jitter_on_ && !vsync_follow_)
+            clock = jitter_.clock(steady_ms());
+        std::vector<std::optional<uint32_t>> ts;
+        ts.reserve(waiting_.size());
+        for (const auto& f : waiting_)
+            ts.push_back(f.ts);
+        const FrameScheduler::Decision d = scheduler_.decide(ts, clock);
+        for (size_t i = 0; i < d.drop; i++) {
+            // the probe's picture replaced by a newer one: that one shows the change
+            if (probe_ && waiting_.size() > 1)
+                probe_->replaced(waiting_.front().frame_id, waiting_[1].frame_id);
+            if (waiting_.front().id)
+                acks_.push_back(*waiting_.front().id);
+            waiting_.pop_front();
+        }
+        if (d.show) {
+            Frame& f = waiting_.front();
+            if (clock && f.ts) {
+                const int32_t late = day_diff(*f.ts, *clock);  // > 0: after its sound
+                av_late_sum_ += late;
+                av_late_n_++;
+                av_late_max_ = std::max(av_late_max_, std::abs(late));
+            }
+            if (probe_)
+                probe_->shown(f.frame_id);
+            layers_ = std::move(f.layers);
+            layers_ts_ = f.ts;
+            layers_frame_ = f.frame_id;
+            if (f.id)
+                acks_.push_back(*f.id);
+            shown_frames_.push_back({f.frame_id, f.start_ms, f.end_ms});
+            waiting_.pop_front();
+            cadence_shown_.add(steady_ns());
+            if (f.ts)
+                cadence_content_.add(static_cast<uint64_t>(*f.ts) * 1'000'000);  // ms of the server's day
+            dirty_ = true;
+        }
+        return d.wait_ms;
+    }
+
+    // The display backend: the platform's own unless --presenter sdl, SDL's
+    // renderer where there is none or it fails.
+    bool make_presenter()
+    {
+        std::string err;
+        // the native presenters draw system surfaces only: the software
+        // decoder's I420 pictures (where there are none) go to SDL
+        if (opt_.native_presenter && !software_surfaces() &&
+            (opt_.decoder == DecoderChoice::Software || opt_.decoder == DecoderChoice::SoftwareC))
+            std::fprintf(stderr, "urdpc: the software decoder's pictures go through SDL's renderer\n");
+        else if (opt_.native_presenter) {
+            presenter_ = make_native_presenter(window_, opt_.native_mode, &err);
+            if (!presenter_)
+                std::fprintf(stderr, "urdpc: native presenter: %s; SDL's renderer instead\n", err.c_str());
+        }
+        if (!presenter_)
+            presenter_ = make_sdl_presenter(window_, opt_.vsync, &err);
+        if (!presenter_) {
+            std::fprintf(stderr, "urdpc: %s\n", err.c_str());
+            return false;
+        }
+        std::fprintf(stderr, "urdpc: presenter %s\n", presenter_->describe().c_str());
+        ll_pacer_.set_queued(presenter_->queues_presents());
+        if (const char* m = std::getenv("URDPC_AB_MARGIN_MS"))  // A/B: a fixed margin over a refresh
+            ll_pacer_.fix_margin(static_cast<int64_t>(std::atof(m) * 1e6));
+        presenter_->set_frame_sync(&window_sync_);
+        // presents at their hand-over on a real-time thread: 2 ms of work
+        // wanted within 6 ms of the wake
+        present_thread_.reset();
+        if (presenter_->can_present_off_ui() && presenter_->has_refresh_clock())
+            present_thread_ = std::make_unique<PreciseWaker>([this] { present_off_ui(); }, 2'000'000, 6'000'000);
+        return true;
+    }
+
+    // The presenting thread, at a hand-over: the job armed, presented.
+    void present_off_ui()
+    {
+        std::optional<PresentHandoff::Job> j = handoff_.take();
+        if (!j)
+            return;
+        PresentHandoff::Result r;
+        r.woke_ns = steady_ns();
+        Presenter::PresentMarks m;
+        r.ok = presenter_->present_off_ui(j->layers, j->number, j->width, j->height, &m);
+        r.number = j->number;
+        r.hand_at_ns = j->hand_at_ns;
+        r.refresh_ns = j->refresh_ns;
+        r.frame = j->frame;
+        r.ts = j->ts;
+        r.drawable_ns = m.drawable_ns;
+        r.scheduled_ns = m.scheduled_ns;
+        r.committed_ns = m.committed_ns;
+        handoff_.done(std::move(r));
+        j.reset();  // the pictures go back now, before the UI thread hears
+        wake_ui(Wake::Presented);
+    }
+
+    // UI thread: the newest picture to the presenting thread, for `slot`.
+    // False: that slot's present was taken meanwhile (the next slot then).
+    bool arm_off_ui(const LowLatencyPacer::Slot& slot)
+    {
+        handoff_.set_period(ll_pacer_.period_ns());
+        if (!PresentHandoff::same_slot(off_refresh_ns_, slot.refresh_ns, ll_pacer_.period_ns() / 2)) {
+            // the pacer counts the present once per refresh (its hand-over
+            // moves a little with each tick), for its hand-over time (the
+            // thread hands over then, to some us)
+            off_number_ = ll_pacer_.presented(slot, slot.hand_at_ns);
+            off_refresh_ns_ = slot.refresh_ns;
+        }
+        PresentHandoff::Job j;
+        j.layers = layers_;
+        j.number = off_number_;
+        j.hand_at_ns = slot.hand_at_ns;
+        j.present_at_ns = slot.present_at_ns;
+        j.refresh_ns = slot.refresh_ns;
+        j.frame = layers_frame_;
+        j.ts = layers_ts_;
+        SDL_GetWindowSizeInPixels(window_, &j.width, &j.height);
+        off_slot_ = slot;
+        if (!handoff_.arm(std::move(j)))
+            return false;
+        present_thread_->arm(slot.hand_at_ns);
+        dirty_ = false;
+        return true;
+    }
+
+    // UI thread: presents the presenting thread did, booked as present()
+    // books its own
+    void take_off_ui_presents()
+    {
+        for (const PresentHandoff::Result& r : handoff_.results()) {
+            if (!r.ok) {
+                dirty_ = true;  // not shown (no drawable): again later
+                next_present_at_ = now_ms() + kPresentRetryMs;
+                continue;
+            }
+            presenter_->after_present_off_ui();
+            Presenter::PresentMarks m;
+            m.drawable_ns = r.drawable_ns;
+            m.scheduled_ns = r.scheduled_ns;
+            m.committed_ns = r.committed_ns;
+            booked(r.number, r.frame, r.ts, r.refresh_ns, r.hand_at_ns, r.woke_ns, r.woke_ns, m, ticks_ms(), false);
+        }
+    }
+
+    // who woke the UI thread (--stats: wakes a second each)
+    enum class Wake { Session, Presented, Timer, Other, Count };
+    void wake_ui(Wake w = Wake::Other)
+    {
+        wakes_[static_cast<int>(w)].fetch_add(1, std::memory_order_relaxed);
+        SDL_Event e{};
+        e.type = wake_event_;
+        SDL_PushEvent(&e);
+    }
+
+    std::string jitter_label() const
+    {
+        if (vsync_follow_)
+            return "off (the server follows the refreshes: " + std::to_string(phase_shifts_) + " shifts, last " +
+                   std::to_string(phase_last_us_ / 1000.0).substr(0, 5) + " ms)";
+        if (!jitter_on_)
+            return "off";
+        const std::optional<int32_t> d = jitter_.delay_ms(steady_ms());
+        return d ? std::to_string(*d) + " ms" : "idle";
+    }
+
+    // presents go in step with the refreshes (else at once, tearing)
+    bool pace() const { return opt_.vsync && opt_.present_pace; }
+
+    // the refresh ticks and screen times the presenter collected
+    void take_present_feedback()
+    {
+        take_off_ui_presents();
+        int64_t period = 0;
+        for (const int64_t t : presenter_->take_ticks(&period))
+            ll_pacer_.refresh(t, period);
+        for (const auto& st : presenter_->take_screen_times()) {
+            ll_pacer_.shown(st.number, st.on_screen_ns);
+            if (frame_log_)
+                std::fprintf(frame_log_, "S %llu %lld\n", static_cast<unsigned long long>(st.number),
+                             static_cast<long long>(st.on_screen_ns));
+            if (st.on_screen_ns)
+                cadence_screen_.add(static_cast<uint64_t>(st.on_screen_ns));
+            for (auto it = present_ts_.begin(); it != present_ts_.end(); ++it) {
+                if (it->first != st.number)
+                    continue;
+                if (st.on_screen_ns) {
+                    // the content of the pictures that reached the screen
+                    if (screen_ts_ && *screen_ts_ == it->second)
+                        screen_repeats_++;
+                    else
+                        cadence_screen_content_.add(static_cast<uint64_t>(it->second) * 1'000'000);
+                    screen_ts_ = it->second;
+                }
+                present_ts_.erase(present_ts_.begin(), it + 1);
+                break;
+            }
+            if (probe_ && st.number == probe_present_ && st.on_screen_ns)
+                probe_->on_screen(ticks_ms() - static_cast<double>(steady_ns() - st.on_screen_ns) / 1e6);
+        }
+    }
+
+    // Presents now if the policy lets it, else sets when to look again.
+    void present_when_due()
+    {
+        next_present_at_ = 0;
+        const uint64_t now = now_ms();
+        if (!pace()) {
+            present();
+            return;
+        }
+        if (!presenter_->visible()) {
+            // the system would drop the presents: look again later
+            next_present_at_ = now + kHiddenPollMs;
+            return;
+        }
+        if (presenter_->has_refresh_clock()) {
+            // the newest picture a lead before the next free refresh, timed
+            // for it; no grid (the clock stopped, just started): at once
+            presenter_->want_refreshes();
+            const int64_t now_ns = steady_ns();
+            // a picture waiting for its hand-over keeps the slot it got:
+            // a wake a few ms late would move it a refresh on (and the next
+            // picture would replace it)
+            std::optional<LowLatencyPacer::Slot> slot = ll_pacer_.slot(now_ns, promised_);
+            if (slot && handoff_.taken(slot->refresh_ns))
+                slot = ll_pacer_.slot(now_ns);  // that one's present went: the next
+            // a job armed and not taken yet: the newer picture in its slot
+            // (counted already, the pacer offers the next one)
+            if (const auto a = present_thread_ ? handoff_.armed_slot() : std::nullopt; a && off_slot_ &&
+                                                                                     off_slot_->refresh_ns == a->first)
+                slot = off_slot_;
+            promised_ = slot;
+            // what a refresh shows is the newest picture at its hand-over
+            // (a lead before it): due times go midway between those
+            if (slot) {
+                jitter_.refresh(static_cast<double>(slot->hand_at_ns) / 1e6,
+                                static_cast<double>(ll_pacer_.period_ns()) / 1e6);
+                phase_.hand_over(static_cast<double>(slot->hand_at_ns) / 1e6,
+                                 static_cast<double>(ll_pacer_.period_ns()) / 1e6);
+            }
+            // off the UI thread unless a window change goes in the transaction
+            // or a snapshot is wanted (AppKit, the UI thread's)
+            const bool off_ui = present_thread_ && slot && snapshot_.empty() &&
+                                !window_sync_.waiting(FrameSync::Phase::InTransaction);
+            if (off_ui) {
+                if (!arm_off_ui(*slot))
+                    next_present_at_ = now;  // taken meanwhile: the next slot at once
+                return;
+            }
+            handoff_.cancel();
+            if (!slot || now_ns >= slot->hand_at_ns) {
+                present(slot);
+            } else {
+                next_present_at_ = now + static_cast<uint64_t>((slot->hand_at_ns - now_ns + 999'999) / 1'000'000);
+                if (waker_)
+                    waker_->arm(slot->hand_at_ns);  // the event wait's ms timeout woke up to 4 ms late
+            }
+            return;
+        }
+        const double wait = pacer_.wait_ms(ticks_ms(), refresh_hz());
+        if (wait <= 0)
+            present();
+        else
+            next_present_at_ = now + static_cast<uint64_t>(std::ceil(wait));
+    }
+
+    // a mouse event's window coordinates to desktop pixels
+    void to_desktop(SDL_Event* e) const
+    {
+        float* x = nullptr;
+        float* y = nullptr;
+        switch (e->type) {
+        case SDL_EVENT_MOUSE_MOTION:
+            x = &e->motion.x, y = &e->motion.y;
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            x = &e->button.x, y = &e->button.y;
+            break;
+        case SDL_EVENT_MOUSE_WHEEL:
+            x = &e->wheel.mouse_x, y = &e->wheel.mouse_y;
+            break;
+        default:
+            return;
+        }
+        presenter_->window_to_desktop(*x, *y, x, y);
+    }
+
+    // `slot`: the refresh it is for (the low-latency pacer's), none: at once
+    void present(const std::optional<LowLatencyPacer::Slot>& slot = std::nullopt)
+    {
+        const double t0 = ticks_ms();
+        dirty_ = false;
+        promised_.reset();
+        // a present that then fails still takes its refresh: it is rare (no
+        // drawable) and costs that refresh only
+        const bool counted = presenter_->has_refresh_clock() && pace();
+        const int64_t present_start_ns = steady_ns();
+        const uint64_t number = counted ? ll_pacer_.presented(slot, steady_ns()) : 0;
+        if (!presenter_->present(layers_, number, slot ? slot->present_at_ns : 0, snapshot_)) {
+            dirty_ = true;  // not shown (no drawable): again later
+            next_present_at_ = now_ms() + kPresentRetryMs;
+            return;
+        }
+        snapshot_.clear();
+        booked(number, layers_frame_, layers_ts_, slot ? slot->refresh_ns : 0, slot ? slot->hand_at_ns : 0,
+               present_start_ns, waker_ ? waker_->last_wake_ns() : 0, presenter_->last_marks(), t0, counted);
+    }
+
+    // a present done (here or by the presenting thread): the frame log, the
+    // stats, the acknowledgements
+    void booked(uint64_t number, uint32_t frame, std::optional<uint32_t> ts, int64_t refresh_ns, int64_t hand_at_ns,
+                int64_t start_ns, int64_t wake_ns, const Presenter::PresentMarks& m, double t0, bool counted)
+    {
+        if (frame_log_)
+            std::fprintf(frame_log_, "P %llu %u %lld %lld %lld %lld %lld %lld %lld %lld\n",
+                         static_cast<unsigned long long>(number), frame,
+                         static_cast<long long>(m.committed_ns ? m.committed_ns : steady_ns()),
+                         static_cast<long long>(refresh_ns), static_cast<long long>(hand_at_ns),
+                         static_cast<long long>(start_ns), static_cast<long long>(wake_ns),
+                         static_cast<long long>(m.drawable_ns), static_cast<long long>(m.scheduled_ns),
+                         static_cast<long long>(m.committed_ns));
+        if (number && ts) {
+            present_ts_.push_back({number, *ts});
+            if (present_ts_.size() > 32)
+                present_ts_.pop_front();
+        }
+        pacer_.presented(t0, pace() && !counted ? refresh_hz() : 0);
+        // the time the UI thread spent here, input waiting meanwhile
+        const double took = ticks_ms() - t0;
+        presents_++;
+        present_ms_ += took;
+        present_max_ms_ = std::max(present_max_ms_, took);
+        if (probe_ && probe_->presented(ticks_ms()))
+            probe_present_ = number;
+        // on screen now: how long it took, to the stats and the server
+        const uint64_t rendered = now_ms();
+        for (const auto& s : shown_frames_) {
+            if (s.end_ms >= s.start_ms && rendered >= s.end_ms) {
+                se_sum_ms_ += s.end_ms - s.start_ms;
+                edr_sum_ms_ += rendered - s.end_ms;
+                edr_max_ms_ = std::max(edr_max_ms_, rendered - s.end_ms);
+                shown_n_++;
+            }
+        }
+        if (!acks_.empty() || !shown_frames_.empty()) {
+            // acknowledgements first ([MS-RDPEGFX] 3.3.5.21)
+            conn_->post([ids = std::move(acks_), shown = std::move(shown_frames_), rendered](RdpClient& c) {
+                for (const uint32_t id : ids)
+                    c.ack_frame(id, 0);
+                for (const auto& s : shown)
+                    c.frame_rendered(s.id, rendered);
+            });
+            acks_.clear();
+            shown_frames_.clear();
+        }
+    }
+
+    void handle(const SDL_Event& ev)
+    {
+        if (ev.type == wake_event_)
+            return;
+        SDL_Event e = ev;
+        switch (e.type) {
+        case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+        case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
+        case SDL_EVENT_DISPLAY_ADDED:
+        case SDL_EVENT_DISPLAY_REMOVED:
+            refresh_hz_ = 0;
+            break;
+        case SDL_EVENT_QUIT:
+        case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+            running_ = false;
+            break;
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+            policy_.window_size(pixel_size(window_), now_ms());
+            dirty_ = true;
+            break;
+        case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+        case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+            policy_.window_size(pixel_size(window_), now_ms(), true);
+            dirty_ = true;
+            break;
+        case SDL_EVENT_WINDOW_EXPOSED:
+            dirty_ = true;
+            break;
+        case SDL_EVENT_WINDOW_MINIMIZED:
+            conn_->post([](RdpClient& c) { c.set_output(false); });
+            break;
+        case SDL_EVENT_WINDOW_RESTORED:
+            conn_->post([](RdpClient& c) { c.set_output(true); });
+            break;
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            release_keys();
+            break;
+        case SDL_EVENT_WINDOW_FOCUS_GAINED:
+            sync_locks();
+            break;
+        case SDL_EVENT_KEY_DOWN:
+        case SDL_EVENT_KEY_UP:
+            jitter_.input(steady_ms());
+            key(e.key);
+            break;
+        case SDL_EVENT_MOUSE_MOTION:
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+        case SDL_EVENT_MOUSE_WHEEL:
+            // the pointer is drawn here: moving it needs no picture soon,
+            // dragging, clicking and scrolling do
+            if (e.type != SDL_EVENT_MOUSE_MOTION || e.motion.state)
+                jitter_.input(steady_ms());
+            to_desktop(&e);
+            mouse(e);
+            break;
+        default:
+            break;
+        }
+    }
+
+    void send(std::vector<InputEvent> ev)
+    {
+        if (!ev.empty())
+            conn_->post([ev = std::move(ev)](RdpClient& c) { c.send_input(ev); });
+    }
+
+    void key(const SDL_KeyboardEvent& k)
+    {
+        // Ctrl+Alt+Enter: full screen, not sent
+        const bool ctrl_alt = (k.mod & SDL_KMOD_CTRL) && (k.mod & SDL_KMOD_ALT);
+        if (k.scancode == SDL_SCANCODE_RETURN && ctrl_alt) {
+            if (k.down && !k.repeat)
+                SDL_SetWindowFullscreen(window_, !(SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN));
+            return;
+        }
+        if (k.down)
+            pressed_.insert(k.scancode);
+        else if (!pressed_.erase(k.scancode))
+            return;  // the press went elsewhere (the hotkey, another window)
+        send(key_events(k.scancode, k.down));
+    }
+
+    void release_keys()
+    {
+        std::vector<InputEvent> ev;
+        for (const int sc : pressed_) {
+            const auto r = key_events(sc, false);
+            ev.insert(ev.end(), r.begin(), r.end());
+        }
+        pressed_.clear();
+        if (buttons_) {
+            InputEvent m;
+            m.kind = InputEvent::Kind::Mouse;
+            m.x = mouse_x_;
+            m.y = mouse_y_;
+            for (const uint16_t b : {kPtrButton1, kPtrButton2, kPtrButton3})
+                if (buttons_ & b) {
+                    m.pointer_flags = b;
+                    ev.push_back(m);
+                }
+            buttons_ = 0;
+        }
+        send(std::move(ev));
+    }
+
+    void sync_locks()
+    {
+        const SDL_Keymod m = SDL_GetModState();
+        InputEvent e;
+        e.kind = InputEvent::Kind::Sync;
+        e.flags = static_cast<uint8_t>(((m & SDL_KMOD_SCROLL) ? 0x01 : 0) | ((m & SDL_KMOD_NUM) ? 0x02 : 0) |
+                                       ((m & SDL_KMOD_CAPS) ? 0x04 : 0));
+        send({e});
+    }
+
+    uint16_t clamp_x(float v) const
+    {
+        return static_cast<uint16_t>(std::clamp(v, 0.0f, static_cast<float>(desktop_.width - 1)));
+    }
+    uint16_t clamp_y(float v) const
+    {
+        return static_cast<uint16_t>(std::clamp(v, 0.0f, static_cast<float>(desktop_.height - 1)));
+    }
+
+    static uint16_t wheel_flags(int v)
+    {
+        // 9-bit two's complement rotation, 120 per notch
+        return static_cast<uint16_t>(static_cast<uint16_t>(std::clamp(v, -256, 255)) & 0x1FF);
+    }
+
+    void mouse(const SDL_Event& e)
+    {
+        InputEvent m;
+        m.kind = InputEvent::Kind::Mouse;
+        switch (e.type) {
+        case SDL_EVENT_MOUSE_MOTION:
+            mouse_x_ = clamp_x(e.motion.x);
+            mouse_y_ = clamp_y(e.motion.y);
+            m.pointer_flags = kPtrMove;
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_MOUSE_BUTTON_UP: {
+            mouse_x_ = clamp_x(e.button.x);
+            mouse_y_ = clamp_y(e.button.y);
+            const bool down = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+            uint16_t b = 0;
+            switch (e.button.button) {
+            case SDL_BUTTON_LEFT: b = kPtrButton1; break;
+            case SDL_BUTTON_RIGHT: b = kPtrButton2; break;
+            case SDL_BUTTON_MIDDLE: b = kPtrButton3; break;
+            case SDL_BUTTON_X1:
+            case SDL_BUTTON_X2:
+                m.kind = InputEvent::Kind::MouseX;
+                m.pointer_flags = static_cast<uint16_t>((down ? kPtrXDown : 0) |
+                                                        (e.button.button == SDL_BUTTON_X1 ? kPtrXButton1 : kPtrXButton2));
+                break;
+            default: return;
+            }
+            if (b) {
+                if (!down && !(buttons_ & b))
+                    return;
+                buttons_ = static_cast<uint16_t>(down ? buttons_ | b : buttons_ & ~b);
+                m.pointer_flags = static_cast<uint16_t>(b | (down ? kPtrDown : 0));
+            }
+            break;
+        }
+        case SDL_EVENT_MOUSE_WHEEL: {
+            std::vector<InputEvent> ev;
+            // trackpads scroll in fractions of a notch: keep the remainder
+            wheel_y_ += e.wheel.y * 120;
+            wheel_x_ += e.wheel.x * 120;
+            for (auto [acc, flag] : {std::pair<float*, uint16_t>{&wheel_y_, kPtrWheel}, {&wheel_x_, kPtrHWheel}}) {
+                while (std::fabs(*acc) >= 1) {
+                    const int v = static_cast<int>(std::clamp(*acc, -255.0f, 255.0f));
+                    *acc -= static_cast<float>(v);
+                    InputEvent w = m;
+                    w.x = mouse_x_;
+                    w.y = mouse_y_;
+                    w.pointer_flags = static_cast<uint16_t>(flag | wheel_flags(v));
+                    ev.push_back(w);
+                }
+            }
+            send(std::move(ev));
+            return;
+        }
+        default:
+            return;
+        }
+        m.x = mouse_x_;
+        m.y = mouse_y_;
+        send({m});
+    }
+
+    void pointer(const PointerEvent& p)
+    {
+        switch (p.kind) {
+        case PointerEvent::Kind::Hidden:
+            SDL_HideCursor();
+            return;
+        case PointerEvent::Kind::Default:
+            set_cursor(SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT));
+            return;
+        case PointerEvent::Kind::Position: {
+            if (!(SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS))
+                return;
+            float wx = 0, wy = 0;
+            presenter_->desktop_to_window(p.x, p.y, &wx, &wy);
+            SDL_WarpMouseInWindow(window_, wx, wy);
+            return;
+        }
+        case PointerEvent::Kind::Shape:
+            break;
+        }
+        if (!p.width || !p.height || p.bgra.size() != size_t{p.width} * p.height * 4)
+            return;
+        // premultiplied BGRA in memory is ARGB8888 on little-endian; SDL wants
+        // straight alpha
+        SDL_Surface* s = SDL_CreateSurface(p.width, p.height, SDL_PIXELFORMAT_ARGB8888);
+        if (!s)
+            return;
+        for (uint32_t y = 0; y < p.height; y++) {
+            const uint8_t* in = p.bgra.data() + size_t{y} * p.width * 4;
+            uint8_t* out = static_cast<uint8_t*>(s->pixels) + size_t{y} * static_cast<size_t>(s->pitch);
+            for (uint32_t x = 0; x < p.width; x++, in += 4, out += 4) {
+                const uint8_t a = in[3];
+                for (int c = 0; c < 3; c++)
+                    out[c] = a == 0 || a == 255 ? in[c] : static_cast<uint8_t>(std::min(255, in[c] * 255 / a));
+                out[3] = a;
+            }
+        }
+        // the cursor follows the desktop scale: one desktop pixel is
+        // `points` window points
+        const float points = presenter_->desktop_scale() / SDL_GetWindowPixelDensity(window_);
+        SDL_Cursor* c = nullptr;
+        int hx = p.hot_x, hy = p.hot_y;
+        if (std::fabs(points - 1) > 0.01f) {
+            const int w = std::max(1, static_cast<int>(std::lround(p.width * points)));
+            const int h = std::max(1, static_cast<int>(std::lround(p.height * points)));
+            SDL_Surface* base = SDL_ScaleSurface(s, w, h, SDL_SCALEMODE_LINEAR);
+            if (base) {
+                SDL_AddSurfaceAlternateImage(base, s);  // the full resolution for dense displays
+                hx = static_cast<int>(p.hot_x * points);
+                hy = static_cast<int>(p.hot_y * points);
+                c = SDL_CreateColorCursor(base, std::min(hx, w - 1), std::min(hy, h - 1));
+                SDL_DestroySurface(base);
+            }
+        }
+        if (!c)
+            c = SDL_CreateColorCursor(s, hx, hy);
+        SDL_DestroySurface(s);
+        set_cursor(c);
+    }
+
+    void set_cursor(SDL_Cursor* c)
+    {
+        if (!c)
+            return;
+        SDL_SetCursor(c);
+        SDL_ShowCursor();
+        if (cursor_)
+            SDL_DestroyCursor(cursor_);
+        cursor_ = c;
+    }
+
+    Options opt_;
+    std::vector<Action> script_;
+    uint64_t script_start_ = 0;
+    std::string snapshot_;
+    // the input to screen round trip (script "latency=N")
+    std::optional<LatencyProbe> probe_;
+
+    static double ticks_ms() { return static_cast<double>(SDL_GetTicksNS()) / 1e6; }
+    // the jitter buffer's clock (the refresh ticks are on it)
+    static uint64_t steady_ms() { return static_cast<uint64_t>(steady_ns() / 1'000'000); }
+    static int64_t steady_ns()
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    // the brightness at the probe point (the middle, a quarter down) of a frame
+    // the refresh rate of the display the window is on, 0 if unknown; cached until a display
+    // event (asking AppKit for the window's display on every loop was 1.5% of the client's CPU)
+    double refresh_hz() const
+    {
+        if (refresh_hz_ > 0)
+            return refresh_hz_;
+        const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window_));
+        if (!m)
+            return 0;
+        // exact (59.94 is not 60: a little too fast fills the drawables up)
+        if (m->refresh_rate_numerator > 0 && m->refresh_rate_denominator > 0)
+            refresh_hz_ = static_cast<double>(m->refresh_rate_numerator) / m->refresh_rate_denominator;
+        else
+            refresh_hz_ = static_cast<double>(m->refresh_rate);
+        return refresh_hz_;
+    }
+    mutable double refresh_hz_ = 0;  // 0: ask again
+
+    PresentPacer pacer_;
+    uint64_t next_present_at_ = 0;
+    uint32_t presents_ = 0;  // since the last stats line
+    double present_ms_ = 0;
+    double present_max_ms_ = 0;
+    static constexpr uint64_t kProbeMoveMs = 4;  // a 250 Hz mouse
+    bool probe_moves_ = false;                    // latency-move: the pointer, not a key
+    bool probe_right_ = false;
+    bool probe_wiggle_ = false;
+    uint64_t probe_move_at_ = 0;
+
+    int probe_luma(const std::vector<Layer>& layers) const
+    {
+        const int32_t px = static_cast<int32_t>(desktop_.width / 2);
+        const int32_t py = static_cast<int32_t>(desktop_.height / 4);
+        for (const auto& l : layers) {
+            if (px < l.x || py < l.y || px >= l.x + static_cast<int32_t>(l.width) ||
+                py >= l.y + static_cast<int32_t>(l.height) || !l.width || !l.height)
+                continue;
+            const auto sx = static_cast<uint32_t>(static_cast<uint64_t>(px - l.x) * l.src_width / l.width);
+            const auto sy = static_cast<uint32_t>(static_cast<uint64_t>(py - l.y) * l.src_height / l.height);
+            return picture_luma(l.picture, sx, sy);
+        }
+        return -1;
+    }
+
+    void run_probe()
+    {
+        if (!probe_)
+            return;
+        const LatencyProbe::Send what = probe_->poll(ticks_ms());
+        if (probe_moves_) {
+            // a stream of moves, as a drag gives (every kMoveMs), in the
+            // left half; an edge jumps it across the middle
+            if (what != LatencyProbe::Send::None)
+                probe_right_ = what == LatencyProbe::Send::Press;
+            const uint64_t now = now_ms();
+            if (what != LatencyProbe::Send::None || now >= probe_move_at_) {
+                probe_move_at_ = now + kProbeMoveMs;
+                probe_wiggle_ = !probe_wiggle_;
+                InputEvent m;
+                m.kind = InputEvent::Kind::Mouse;
+                m.pointer_flags = kPtrMove;
+                m.x = static_cast<uint16_t>(desktop_.width * (probe_right_ ? 3 : 1) / 4 + (probe_wiggle_ ? 8 : 0));
+                m.y = static_cast<uint16_t>(desktop_.height / 2 + (probe_wiggle_ ? 4 : 0));
+                send({m});
+            }
+        } else {
+            switch (what) {
+            case LatencyProbe::Send::Press:
+                send(key_events(SDL_SCANCODE_LSHIFT, true));
+                break;
+            case LatencyProbe::Send::Release:
+                send(key_events(SDL_SCANCODE_LSHIFT, false));
+                break;
+            case LatencyProbe::Send::None:
+                break;
+            }
+        }
+        if (probe_->done()) {
+            for (const auto& s : probe_->samples())
+                std::fprintf(stderr, "urdpc: latency %s decoded %.1f presented %.1f ms\n",
+                             s.press ? "press" : "release", s.decoded_ms, s.presented_ms);
+            std::fprintf(stderr, "urdpc: %s\n", probe_->summary().c_str());
+            if (!probe_moves_)
+                send(key_events(SDL_SCANCODE_LSHIFT, false));
+            probe_.reset();
+        }
+    }
+    SDL_Window* window_ = nullptr;
+    std::unique_ptr<Presenter> presenter_;
+    FrameSync window_sync_;  // window changes, with the next present
+    std::unique_ptr<PreciseWaker> waker_;  // hand-overs on time
+    std::atomic<uint64_t> wakes_[static_cast<int>(Wake::Count)] = {};
+    uint64_t loops_ = 0;  // the UI loop's turns since the last stats
+    // presents at their hand-over, on a real-time thread (the layers mode)
+    PresentHandoff handoff_;
+    std::unique_ptr<PreciseWaker> present_thread_;  // after handoff_: stopped first
+    uint64_t off_number_ = 0;  // the pacer's number for the slot armed
+    int64_t off_refresh_ns_ = 0;  // that slot's refresh
+    std::optional<LowLatencyPacer::Slot> off_slot_;  // the slot armed last
+    LowLatencyPacer ll_pacer_;  // with a refresh clock: when to present
+    uint64_t probe_present_ = 0;  // the present that carried the probe's change
+    static constexpr uint64_t kHiddenPollMs = 100;
+    static constexpr uint64_t kPresentRetryMs = 5;
+    SDL_Cursor* cursor_ = nullptr;
+    uint32_t wake_event_ = 0;
+    // the clipboard outlives the connection (its tasks point to it)
+    std::unique_ptr<LocalClipboard> clipboard_;
+    std::unique_ptr<ClipSync> clip_;
+    std::unique_ptr<Session> session_;
+    std::unique_ptr<NativeConnection> conn_;
+    std::thread io_;
+    bool running_ = true;
+    int exit_code_ = 0;
+    bool logged_in_ = false;
+    std::atomic<bool> denied_{false};
+    bool dirty_ = false;
+    Size desktop_;
+    ResizePolicy policy_;
+    std::vector<Layer> layers_;
+    std::deque<Frame> waiting_;  // complete pictures not shown yet
+    // how even the pictures are (stats cadence); the main thread's
+    Cadence cadence_arrive_, cadence_shown_, cadence_screen_;
+    // the server's capture times of the pictures shown: how far the content
+    // moves from one shown picture to the next (even steps: smooth motion)
+    Cadence cadence_content_;
+    // the same for the pictures on the screen: present number -> capture
+    // time (ms of the server's day), the last one on the screen, and how
+    // often the same picture came again (a refresh without a new picture)
+    std::optional<uint32_t> layers_ts_;
+    std::deque<std::pair<uint64_t, uint32_t>> present_ts_;
+    std::optional<uint32_t> screen_ts_;
+    size_t screen_repeats_ = 0;
+    Cadence cadence_screen_content_;
+    struct ShownFrame
+    {
+        uint32_t id;
+        uint64_t start_ms;
+        uint64_t end_ms;
+    };
+    std::vector<ShownFrame> shown_frames_;  // since the last present
+    // per stats period: Start to End Frame, End Frame to on screen
+    uint64_t se_sum_ms_ = 0;
+    uint64_t edr_sum_ms_ = 0;
+    uint64_t edr_max_ms_ = 0;
+    uint64_t shown_n_ = 0;
+    FrameScheduler scheduler_;
+    // $URDPC_AB_JITTER_P95: the delay as first made (p95 over 2 s, at most
+    // 25 ms, off for 0.5 s after input), for A/B
+    static JitterBuffer::Config jitter_config()
+    {
+        JitterBuffer::Config c;
+        if (std::getenv("URDPC_AB_JITTER_P95")) {
+            c.window_ms = 2000;
+            c.quantile_pm = 950;
+            c.max_ms = 25;
+            c.input_quiet_ms = 500;
+        }
+        return c;
+    }
+    JitterBuffer jitter_{jitter_config()};
+    std::optional<LowLatencyPacer::Slot> promised_;  // the slot of the picture waiting for its hand-over
+    PhaseLock phase_;            // what to ask the server for (vsync_follow_)
+    bool vsync_follow_ = false;  // the server follows the refreshes
+    // debug: every frame's times (F id ts start end decoded ui), present
+    // (P number frame hand refresh-asked), screen time (S number ns), steady ns
+    FILE* frame_log_ = open_frame_log();
+    uint32_t layers_frame_ = 0;
+    static FILE* open_frame_log()
+    {
+        const char* path = std::getenv("URDPC_FRAME_LOG");
+        FILE* f = path ? std::fopen(path, "w") : nullptr;
+        if (f)
+            std::setvbuf(f, nullptr, _IOLBF, 1 << 16);  // whole lines, also when killed
+        return f;
+    }
+    uint64_t phase_shifts_ = 0;
+    int32_t phase_last_us_ = 0;
+    // $URDPC_NO_JITTER_BUFFER: pictures as they come (A/B)
+    const bool jitter_on_ = std::getenv("URDPC_NO_JITTER_BUFFER") == nullptr;
+    uint64_t next_frame_at_ = 0;
+    std::unique_ptr<AudioPlayer> audio_;
+    // how far pictures were from their sound when shown (ms, + late)
+    int64_t av_late_sum_ = 0;
+    uint64_t av_late_n_ = 0;
+    int32_t av_late_max_ = 0;
+    std::vector<uint32_t> acks_;
+    std::set<int> pressed_;
+    uint16_t buttons_ = 0;
+    uint16_t mouse_x_ = 0;
+    uint16_t mouse_y_ = 0;
+    float wheel_x_ = 0;
+    float wheel_y_ = 0;
+};
+
+// The connection manager's window over the Manager
+class ManagerWindow : public WebApp
+{
+public:
+    explicit ManagerWindow(Manager& m) : m_(m) {}
+    void on_message(const std::string& text, std::vector<std::string>* out) override { m_.on_message(text, out); }
+    void on_tick(std::vector<std::string>* out) override { m_.tick(out); }
+
+private:
+    Manager& m_;
+};
+
+// urdpc without a server: the saved connections, each started as its own
+// urdpc process
+int run_manager()
+{
+#if defined(_WIN32)
+    return -1;
+#else
+    const std::string program = self_path();
+    if (program.empty())
+        return -1;
+    const std::string dir = config_dir();
+    PosixLauncher launcher(program);
+    launcher.on_focus = [](int64_t pid) { activate_process(pid); };
+    Manager m({dir + "/profiles.json", dir + "/logins", dir + "/logs"}, launcher);
+    ManagerWindow w(m);
+    if (!run_web_window({"Remote desktops", manager_page(), 620, 560}, w, 360, 300))
+        return -1;
+    return 0;
+#endif
+}
+
+}  // namespace
+
+int main(int argc, char** argv)
+{
+    if (argc == 1) {
+        const int code = run_manager();
+        if (code >= 0)
+            return code;
+        // no window here: the command line
+    }
+    Options o;
+    if (!parse_options(argc, argv, &o)) {
+        usage();
+        return 2;
+    }
+    for (const auto& [name, value] : sdl_hints())
+        SDL_SetHint(name, value);
+    // the output's buffer: SDL's default on macOS is 1024 frames, two of
+    // which (~43 ms at 48 kHz) are always ahead of what is heard
+    if (o.audio_device_frames > 0)
+        SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, std::to_string(o.audio_device_frames).c_str());
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        std::fprintf(stderr, "urdpc: SDL_Init: %s\n", SDL_GetError());
+        return 1;
+    }
+
+    const CredentialStore store(config_dir() + "/logins");
+    LoginContext lc;
+    lc.host = o.host;
+    lc.port = o.port;
+    lc.user = o.user;
+    lc.password = o.password;
+    lc.store = &store;
+    if (web_dialogs_available())
+        lc.form = [](const FlatJson& init) -> std::optional<FlatJson> {
+            const auto answer = run_web_dialog({"urdpc", login_page(init), 420, 280});
+            return answer ? parse_flat_json(*answer) : std::nullopt;
+        };
+    lc.terminal = read_password;
+
+    int code = 0;
+    std::string error;
+    std::optional<LoginChoice> last;
+    for (bool retry = false;; retry = true) {
+        const auto login = choose_login(lc, error, last ? &*last : nullptr);
+        if (!login) {
+            code = retry ? 1 : 0;
+            break;
+        }
+        last = login;
+        Options run = o;
+        run.user = login->user;
+        run.password = login->password;
+        App app(std::move(run));
+        code = app.run();
+        after_login(lc, *login, app.logged_in(), app.denied());
+        if (!app.denied())
+            break;
+        error = "The server refused the user name or password.";
+        std::fprintf(stderr, "urdpc: %s\n", error.c_str());
+        // without the form: on after a refused given or remembered password
+        // (to the remembered one, or the terminal), not after a typed one
+        if (!lc.form && login->source != LoginSource::Stored && login->source != LoginSource::Given)
+            break;
+    }
+    SDL_Quit();
+    return code;
+}

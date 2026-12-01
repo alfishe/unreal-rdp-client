@@ -1,0 +1,3 @@
+# kept byte for byte: test data, vendored sources as released
+tests/data/** binary
+3rdparty/** -text

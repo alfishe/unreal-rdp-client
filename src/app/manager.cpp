@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "app/manager.h"
+
+#include <algorithm>
+#include <fstream>
+
+namespace urdpc {
+
+std::string clean_utf8(const std::string& s)
+{
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        const auto u = static_cast<unsigned char>(s[i]);
+        size_t more = 0;
+        uint32_t cp = 0;
+        if (u < 0x80) {
+            out += u < 0x20 && u != '\t' ? ' ' : s[i];
+            i++;
+            continue;
+        }
+        if (u >= 0xC2 && u < 0xE0)
+            more = 1, cp = u & 0x1F;
+        else if (u >= 0xE0 && u < 0xF0)
+            more = 2, cp = u & 0x0F;
+        else if (u >= 0xF0 && u < 0xF5)
+            more = 3, cp = u & 0x07;
+        bool ok = more > 0;
+        for (size_t k = 1; ok && k <= more; k++) {
+            if (i + k >= s.size() || (static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80)
+                ok = false;
+            else
+                cp = (cp << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3F);
+        }
+        if (ok && ((more == 2 && cp < 0x800) || (more == 3 && (cp < 0x10000 || cp > 0x10FFFF)) ||
+                   (cp >= 0xD800 && cp < 0xE000)))
+            ok = false;
+        if (!ok) {
+            out += '?';
+            i++;
+            continue;
+        }
+        out.append(s, i, more + 1);
+        i += more + 1;
+    }
+    return out;
+}
+
+namespace {
+
+std::string message(const char* type, Json body = Json::object())
+{
+    body.set("type", Json::string(type));
+    return to_json(body);
+}
+
+}  // namespace
+
+std::string last_log_line(const std::string& path)
+{
+    constexpr std::streamoff kTail = 4096;
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+        return {};
+    in.seekg(0, std::ios::end);
+    const std::streamoff size = in.tellg();
+    if (size <= 0)
+        return {};
+    const std::streamoff from = size > kTail ? size - kTail : 0;
+    in.seekg(from);
+    std::string tail(static_cast<size_t>(size - from), '\0');
+    in.read(tail.data(), static_cast<std::streamsize>(tail.size()));
+    tail.resize(static_cast<size_t>(in.gcount()));
+    // the last line with something on it
+    size_t end = tail.size();
+    while (end > 0) {
+        while (end > 0 && (tail[end - 1] == '\n' || tail[end - 1] == '\r' || tail[end - 1] == ' '))
+            end--;
+        const size_t nl = tail.rfind('\n', end ? end - 1 : 0);
+        const size_t start = nl == std::string::npos || end == 0 ? 0 : nl + 1;
+        std::string line = tail.substr(start, end - start);
+        if (line.rfind("urdpc: ", 0) == 0)
+            line.erase(0, 7);
+        else if (line == "urdpc:")  // the prefix alone, its space cut with the line's end
+            line.clear();
+        if (!line.empty()) {
+            if (line.size() > 300)
+                line = line.substr(0, 300) + "...";
+            return clean_utf8(line);
+        }
+        if (start == 0)
+            break;
+        end = start;
+    }
+    return {};
+}
+
+Manager::Manager(Paths paths, SessionLauncher& launcher)
+    : paths_(std::move(paths)), launcher_(launcher), store_(paths_.logins)
+{
+    std::vector<std::string> warnings;
+    if (auto l = load_profiles(paths_.profiles, &warnings)) {
+        list_ = std::move(*l);
+    } else {
+        writable_ = false;
+        notice_ = "The saved connections (" + paths_.profiles +
+                  ") could not be read. Nothing is saved until the file is fixed or removed.";
+    }
+    for (const auto& w : warnings)
+        notice_ += (notice_.empty() ? "" : " ") + w + ".";
+    notice_ = clean_utf8(notice_);
+}
+
+bool Manager::running(const std::string& id) const
+{
+    return running_.count(id) > 0;
+}
+
+std::string Manager::log_path(const std::string& id) const
+{
+    return paths_.logs + "/" + id + ".log";
+}
+
+bool Manager::server_shared(const Profile& p) const
+{
+    for (const auto& o : list_.profiles)
+        if (o.id != p.id && o.port == p.port && CredentialStore::same_host(o.host, p.host))
+            return true;
+    return false;
+}
+
+bool Manager::persist()
+{
+    if (!writable_)
+        return false;
+    return save_profiles(paths_.profiles, list_);
+}
+
+std::string Manager::state() const
+{
+    Json j = Json::object();
+    j.set("view", Json::string(list_.view));
+    j.set("writable", Json::boolean(writable_));
+    j.set("notice", Json::string(notice_));
+    Json arr = Json::array();
+    for (const auto& p : list_.profiles) {
+        Json o = profile_to_json(p);
+        o.set("running", Json::boolean(running(p.id)));
+        const auto login = store_.find(p.host, p.port);
+        o.set("has_password", Json::boolean(login && !login->password.empty()));
+        const auto e = errors_.find(p.id);
+        o.set("error", Json::string(e == errors_.end() ? "" : e->second));
+        arr.items.push_back(std::move(o));
+    }
+    j.set("profiles", std::move(arr));
+    j.set("advanced_settings", advanced_settings_json());
+    return message("state", std::move(j));
+}
+
+void Manager::on_message(const std::string& text, std::vector<std::string>* out)
+{
+    const auto msg = parse_json(text);
+    if (!msg || msg->type != Json::Type::Object)
+        return;
+    const std::string cmd = msg->str("cmd");
+    const std::string id = msg->str("id");
+    if (cmd == "ready") {
+        // nothing more
+    } else if (cmd == "connect") {
+        connect(id, out);
+    } else if (cmd == "disconnect") {
+        disconnect(id);
+    } else if (cmd == "save") {
+        save(*msg, out);
+    } else if (cmd == "duplicate") {
+        duplicate(id);
+    } else if (cmd == "delete") {
+        remove(id);
+    } else if (cmd == "view") {
+        const std::string mode = msg->str("mode");
+        if (mode != "icons" && mode != "list")
+            return;
+        list_.view = mode;
+        persist();
+    } else {
+        return;
+    }
+    out->push_back(state());
+}
+
+void Manager::connect(const std::string& id, std::vector<std::string>* /*out*/)
+{
+    const Profile* p = list_.find(id);
+    if (!p)
+        return;
+    if (const auto r = running_.find(id); r != running_.end()) {
+        if (!r->second.stopping)
+            launcher_.focus(r->second.handle);
+        return;
+    }
+    errors_.erase(id);
+    std::string error;
+    const auto h = launcher_.start(profile_args(*p), log_path(id), &error);
+    if (!h) {
+        errors_[id] = clean_utf8(error.empty() ? "The connection could not be started." : error);
+        return;
+    }
+    running_[id] = Running{*h, false};
+}
+
+void Manager::disconnect(const std::string& id)
+{
+    const auto it = running_.find(id);
+    if (it == running_.end() || it->second.stopping)
+        return;
+    it->second.stopping = true;
+    launcher_.stop(it->second.handle);
+}
+
+void Manager::save(const Json& msg, std::vector<std::string>* out)
+{
+    auto form_error = [&](const std::string& t) {
+        Json j = Json::object();
+        j.set("text", Json::string(clean_utf8(t)));
+        out->push_back(message("form_error", std::move(j)));
+    };
+    const Json* pj = msg.get("profile");
+    if (!pj || pj->type != Json::Type::Object)
+        return form_error("No settings were sent.");
+    if (!writable_)
+        return form_error("The saved connections cannot be written; see the notice in the window.");
+    Json with_id = *pj;
+    const std::string id = pj->str("id");
+    const bool adding = id.empty();
+    if (adding) {
+        if (list_.profiles.size() >= kMaxProfiles)
+            return form_error("There are too many saved connections.");
+        with_id.set("id", Json::string(list_.new_id()));
+    } else if (!list_.find(id)) {
+        return form_error("This connection was deleted meanwhile.");
+    }
+    std::string why;
+    auto p = profile_from_json(with_id, &why);
+    if (!p)
+        return form_error(why);
+    const std::string password = msg.str("password");
+    if (password.size() > 1024)
+        return form_error("The password is too long.");
+
+    const ProfileList before = list_;
+    if (adding) {
+        list_.profiles.push_back(*p);
+    } else {
+        for (auto& o : list_.profiles)
+            if (o.id == id)
+                o = *p;
+    }
+    if (!persist()) {
+        list_ = before;
+        return form_error("The settings could not be saved to " + paths_.profiles + ".");
+    }
+    if (!password.empty()) {
+        if (!store_.save(p->host, p->port, {p->user, password}))
+            return form_error("The password could not be saved to " + paths_.logins + ".");
+    } else if (msg.flag("forget_password", false)) {
+        store_.forget(p->host, p->port);
+    }
+    Json j = Json::object();
+    j.set("id", Json::string(p->id));
+    out->push_back(message("saved", std::move(j)));
+}
+
+void Manager::remove(const std::string& id)
+{
+    const Profile* p = list_.find(id);
+    if (!p)
+        return;
+    disconnect(id);
+    running_.erase(id);  // reap() still reports it; no profile then
+    errors_.erase(id);
+    if (!server_shared(*p))
+        store_.forget(p->host, p->port);
+    const ProfileList before = list_;
+    std::erase_if(list_.profiles, [&](const Profile& o) { return o.id == id; });
+    if (!persist())
+        list_ = before;
+}
+
+std::string copy_name(const std::string& title, const std::vector<std::string>& taken)
+{
+    static const std::string kCopy = " - copy";
+    std::string base = title;
+    // " - copy" or " - copy N" at the end: the original's title
+    if (const size_t at = base.rfind(kCopy); at != std::string::npos && at > 0) {
+        const std::string rest = base.substr(at + kCopy.size());
+        bool number = rest.empty();
+        if (rest.size() > 1 && rest[0] == ' ' && rest[1] != '0') {
+            number = rest.size() <= 10;
+            for (size_t i = 1; i < rest.size() && number; i++)
+                number = rest[i] >= '0' && rest[i] <= '9';
+        }
+        if (number)
+            base.erase(at);
+    }
+    auto free = [&](const std::string& n) { return std::find(taken.begin(), taken.end(), n) == taken.end(); };
+    std::string name = base + kCopy;
+    for (size_t i = 2; !free(name); i++)
+        name = base + kCopy + " " + std::to_string(i);
+    return name;
+}
+
+void Manager::duplicate(const std::string& id)
+{
+    const Profile* p = list_.find(id);
+    if (!p || !writable_ || list_.profiles.size() >= kMaxProfiles)
+        return;
+    std::vector<std::string> titles;
+    for (const auto& o : list_.profiles)
+        titles.push_back(o.title());
+    Profile copy = *p;
+    copy.id = list_.new_id();
+    copy.name = copy_name(p->title(), titles);
+    const ProfileList before = list_;
+    const auto at = std::find_if(list_.profiles.begin(), list_.profiles.end(),
+                                 [&](const Profile& o) { return o.id == id; });
+    list_.profiles.insert(at + 1, std::move(copy));
+    if (!persist())
+        list_ = before;
+}
+
+void Manager::tick(std::vector<std::string>* out)
+{
+    bool changed = false;
+    for (const auto& e : launcher_.reap()) {
+        for (auto it = running_.begin(); it != running_.end(); ++it) {
+            if (it->second.handle != e.handle)
+                continue;
+            // ended by itself with a failure: say why; asked to end: fine
+            if (!it->second.stopping && e.code != 0) {
+                std::string line = last_log_line(log_path(it->first));
+                if (line.empty())
+                    line = e.code < 0 ? "The connection ended unexpectedly."
+                                      : "The connection ended with an error (" + std::to_string(e.code) + ").";
+                errors_[it->first] = line;
+            }
+            running_.erase(it);
+            changed = true;
+            break;
+        }
+    }
+    if (changed)
+        out->push_back(state());
+}
+
+}  // namespace urdpc

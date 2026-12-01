@@ -1,0 +1,703 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The hardware decoder of Linux's VA-API (Intel's and AMD's GPUs; NVIDIA's
+// has NVDEC, nvdec_decoder.cpp).
+//
+// libva is loaded when the first decoder is made (libva.so.2,
+// libva-drm.so.2), nothing is linked: urdpc runs where there is none.
+// Each decoder opens its own render node (/dev/dri/renderD*, the first
+// that decodes H.264; URDPC_VA_DEVICE names one), so decoders on different
+// threads share nothing.
+//
+// VA-API decodes slices, it does not parse the stream: the parameter sets
+// and slice headers are parsed here (codec/h264_syntax.h), and the
+// reference pictures, their lists and the output order are kept here
+// (codec/h264_dpb.h). A decoded picture is copied out of its surface as
+// I420 for SdlPresenter and the CPU AVC444 combiner, as NVDEC's.
+#include "app/vaapi_decoder.h"
+
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <va/va.h>
+#include <va/va_drm.h>
+
+#include <array>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "app/frame_pool.h"
+#include "app/nv12.h"
+#include "codec/h264.h"
+#include "codec/h264_dpb.h"
+#include "codec/h264_syntax.h"
+
+namespace urdpc {
+
+bool vaapi_is_nvdec_wrapper(const std::string& vendor)
+{
+    return vendor.rfind("VA-API NVDEC driver", 0) == 0;
+}
+
+namespace {
+
+// libva's functions used, loaded once
+struct Va
+{
+#define URDPC_VA_FN(name) decltype(&::name) name = nullptr;
+    URDPC_VA_FN(vaGetDisplayDRM)
+    URDPC_VA_FN(vaInitialize)
+    URDPC_VA_FN(vaTerminate)
+    URDPC_VA_FN(vaErrorStr)
+    URDPC_VA_FN(vaQueryVendorString)
+    URDPC_VA_FN(vaMaxNumProfiles)
+    URDPC_VA_FN(vaQueryConfigProfiles)
+    URDPC_VA_FN(vaCreateConfig)
+    URDPC_VA_FN(vaDestroyConfig)
+    URDPC_VA_FN(vaCreateSurfaces)
+    URDPC_VA_FN(vaDestroySurfaces)
+    URDPC_VA_FN(vaCreateContext)
+    URDPC_VA_FN(vaDestroyContext)
+    URDPC_VA_FN(vaCreateBuffer)
+    URDPC_VA_FN(vaDestroyBuffer)
+    URDPC_VA_FN(vaBeginPicture)
+    URDPC_VA_FN(vaRenderPicture)
+    URDPC_VA_FN(vaEndPicture)
+    URDPC_VA_FN(vaSyncSurface)
+    URDPC_VA_FN(vaDeriveImage)
+    URDPC_VA_FN(vaCreateImage)
+    URDPC_VA_FN(vaGetImage)
+    URDPC_VA_FN(vaDestroyImage)
+    URDPC_VA_FN(vaMapBuffer)
+    URDPC_VA_FN(vaUnmapBuffer)
+    URDPC_VA_FN(vaSetInfoCallback)  // optional (libva 2.3 on)
+#undef URDPC_VA_FN
+    bool ok = false;
+};
+
+const Va& va()
+{
+    static const Va loaded = [] {
+        Va v;
+        void* lib = dlopen("libva.so.2", RTLD_NOW | RTLD_LOCAL);
+        void* drm = lib ? dlopen("libva-drm.so.2", RTLD_NOW | RTLD_LOCAL) : nullptr;
+        if (!lib || !drm)
+            return v;
+        bool ok = true;
+#define URDPC_VA_LOAD(l, name) ok = (v.name = reinterpret_cast<decltype(v.name)>(dlsym(l, #name))) != nullptr && ok;
+        URDPC_VA_LOAD(drm, vaGetDisplayDRM)
+        URDPC_VA_LOAD(lib, vaInitialize)
+        URDPC_VA_LOAD(lib, vaTerminate)
+        URDPC_VA_LOAD(lib, vaErrorStr)
+        URDPC_VA_LOAD(lib, vaQueryVendorString)
+        URDPC_VA_LOAD(lib, vaMaxNumProfiles)
+        URDPC_VA_LOAD(lib, vaQueryConfigProfiles)
+        URDPC_VA_LOAD(lib, vaCreateConfig)
+        URDPC_VA_LOAD(lib, vaDestroyConfig)
+        URDPC_VA_LOAD(lib, vaCreateSurfaces)
+        URDPC_VA_LOAD(lib, vaDestroySurfaces)
+        URDPC_VA_LOAD(lib, vaCreateContext)
+        URDPC_VA_LOAD(lib, vaDestroyContext)
+        URDPC_VA_LOAD(lib, vaCreateBuffer)
+        URDPC_VA_LOAD(lib, vaDestroyBuffer)
+        URDPC_VA_LOAD(lib, vaBeginPicture)
+        URDPC_VA_LOAD(lib, vaRenderPicture)
+        URDPC_VA_LOAD(lib, vaEndPicture)
+        URDPC_VA_LOAD(lib, vaSyncSurface)
+        URDPC_VA_LOAD(lib, vaDeriveImage)
+        URDPC_VA_LOAD(lib, vaCreateImage)
+        URDPC_VA_LOAD(lib, vaGetImage)
+        URDPC_VA_LOAD(lib, vaDestroyImage)
+        URDPC_VA_LOAD(lib, vaMapBuffer)
+        URDPC_VA_LOAD(lib, vaUnmapBuffer)
+#undef URDPC_VA_LOAD
+        v.vaSetInfoCallback = reinterpret_cast<decltype(v.vaSetInfoCallback)>(dlsym(lib, "vaSetInfoCallback"));
+        v.ok = ok;
+        return v;
+    }();
+    return loaded;
+}
+
+// A render node with a display that decodes H.264.
+struct Device
+{
+    int fd = -1;
+    VADisplay dpy = nullptr;
+    std::string vendor;
+    std::vector<VAProfile> profiles;
+
+    Device() = default;
+    Device(const Device&) = delete;
+    Device& operator=(const Device&) = delete;
+    Device(Device&& o) noexcept { *this = std::move(o); }
+    Device& operator=(Device&& o) noexcept
+    {
+        std::swap(fd, o.fd);
+        std::swap(dpy, o.dpy);
+        vendor.swap(o.vendor);
+        profiles.swap(o.profiles);
+        return *this;
+    }
+    ~Device()
+    {
+        if (dpy)
+            va().vaTerminate(dpy);
+        if (fd >= 0)
+            ::close(fd);
+    }
+    bool has(VAProfile p) const
+    {
+        for (VAProfile q : profiles)
+            if (q == p)
+                return true;
+        return false;
+    }
+};
+
+std::optional<Device> open_device(const std::string& path, bool nvdec_wrapper_ok)
+{
+    const Va& v = va();
+    Device d;
+    d.fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+    if (d.fd < 0)
+        return std::nullopt;
+    d.dpy = v.vaGetDisplayDRM(d.fd);
+    if (!d.dpy)
+        return std::nullopt;
+    if (v.vaSetInfoCallback)  // libva's chatter ("libva info: ...") is not ours to print
+        v.vaSetInfoCallback(d.dpy, [](void*, const char*) {}, nullptr);
+    int major = 0, minor = 0;
+    if (v.vaInitialize(d.dpy, &major, &minor) != VA_STATUS_SUCCESS) {
+        d.dpy = nullptr;  // not initialised: nothing to terminate
+        return std::nullopt;
+    }
+    if (const char* s = v.vaQueryVendorString(d.dpy))
+        d.vendor = s;
+    if (!nvdec_wrapper_ok && vaapi_is_nvdec_wrapper(d.vendor))
+        return std::nullopt;
+    d.profiles.resize(static_cast<size_t>(std::max(v.vaMaxNumProfiles(d.dpy), 0)));
+    int n = 0;
+    if (v.vaQueryConfigProfiles(d.dpy, d.profiles.data(), &n) != VA_STATUS_SUCCESS)
+        n = 0;
+    d.profiles.resize(static_cast<size_t>(std::max(n, 0)));
+    if (!d.has(VAProfileH264High) && !d.has(VAProfileH264Main) && !d.has(VAProfileH264ConstrainedBaseline))
+        return std::nullopt;
+    return d;
+}
+
+std::optional<Device> find_device(std::string* err)
+{
+    if (const char* path = std::getenv("URDPC_VA_DEVICE")) {
+        if (auto d = open_device(path, true))
+            return d;
+        *err = std::string("VA-API: ") + path + " does not decode H.264";
+        return std::nullopt;
+    }
+    for (int i = 128; i < 192; i++)
+        if (auto d = open_device("/dev/dri/renderD" + std::to_string(i), false))
+            return d;
+    *err = "VA-API: no GPU here decodes H.264";
+    return std::nullopt;
+}
+
+std::atomic<uint64_t> next_va_id{1};
+std::atomic<uint64_t> next_va_serial{1};
+
+constexpr int kSurfaces = 20;  // the decoded picture buffer (16 at most), the current one, spares
+
+class VaapiDecoder final : public VideoDecoder
+{
+public:
+    VaapiDecoder(Device dev, VideoRange range) : v_(va()), dev_(std::move(dev)), range_(range) {}
+
+    ~VaapiDecoder() override { close_context(); }
+
+    std::string name() const override { return "VA-API (" + dev_.vendor + ")"; }
+
+    bool decode(ByteView annexb, DecodedPicture* out) override
+    {
+        *out = {};
+        if (annexb.empty())
+            return false;
+        bool ok = true;
+        for (const ByteView unit : split_annexb(annexb)) {
+            switch (unit[0] & 0x1F) {
+            case kNalSps:
+                if (auto s = parse_sps(unit)) {
+                    tagged_full_ = sps_full_range(unit);
+                    const auto m = sps_matrix(unit);
+                    bt601_ = m && (*m == 5 || *m == 6);  // else BT.709, as RDP's AVC is
+                    sps_[s->sps_id] = *s;
+                } else {
+                    ok = false;
+                }
+                break;
+            case kNalPps: {
+                const auto sid = pps_sps_id(unit);
+                const auto it = sid ? sps_.find(*sid) : sps_.end();
+                if (it == sps_.end()) {
+                    ok = false;
+                    break;
+                }
+                if (auto p = parse_pps(unit, it->second))
+                    pps_[p->pps_id] = *p;
+                else
+                    ok = false;
+                break;
+            }
+            case kNalSlice:
+            case kNalIdr:
+                if (!slice(unit))
+                    ok = false;
+                break;
+            default: break;
+            }
+            if (!ok)
+                break;
+        }
+        if (ok && open_)
+            ok = finish();
+        if (!ok) {
+            abandon();
+            return false;
+        }
+        // one picture per call: where several are due at once (an IDR
+        // picture after reordered ones), the last
+        const std::vector<int> due = dpb_.take_output();
+        if (due.empty())
+            return true;
+        return copy_out(due.back(), out);
+    }
+
+private:
+    struct Slice
+    {
+        ByteView unit;
+        H264SliceHeader h;
+    };
+
+    // a slice: starts a picture, or adds to the one open
+    bool slice(ByteView unit)
+    {
+        const auto pid = slice_pps_id(unit);
+        const auto pit = pid ? pps_.find(*pid) : pps_.end();
+        if (pit == pps_.end())
+            return false;
+        const auto sit = sps_.find(pit->second.sps_id);
+        if (sit == sps_.end())
+            return false;
+        auto h = parse_slice_header(unit, sit->second, pit->second);
+        if (!h)
+            return false;
+        if (open_ && h->first_mb_in_slice == 0 && !finish())
+            return false;
+        if (!open_ && !begin(sit->second, pit->second, *h))
+            return false;
+        slices_.push_back({unit, std::move(*h)});
+        return true;
+    }
+
+    bool begin(const H264Sps& sps, const H264Pps& pps, const H264SliceHeader& h)
+    {
+        if (sps.chroma_format_idc != 1 || sps.bit_depth_luma_minus8 || sps.bit_depth_chroma_minus8 ||
+            !sps.frame_mbs_only) {
+            if (!refused_)
+                std::fprintf(stderr, "urdpc: VA-API: only 8-bit 4:2:0 frames are decoded\n");
+            refused_ = true;
+            return false;
+        }
+        if (!context_for(sps))
+            return false;
+        int surface = -1;
+        for (int i = 0; i < kSurfaces; i++) {
+            const int s = (next_surface_ + i) % kSurfaces;
+            if (!dpb_.holds(s)) {
+                surface = s;
+                break;
+            }
+        }
+        if (surface < 0 || !dpb_.begin(sps, h, surface))
+            return false;
+        next_surface_ = (surface + 1) % kSurfaces;
+        sps_now_ = sps;
+        pps_now_ = pps;
+        open_ = true;
+        return true;
+    }
+
+    // the context (and surfaces) for the SPS's profile and size
+    bool context_for(const H264Sps& sps)
+    {
+        VAProfile profile = VAProfileH264High;
+        if (sps.profile_idc == 66 && dev_.has(VAProfileH264ConstrainedBaseline))
+            profile = VAProfileH264ConstrainedBaseline;
+        else if ((sps.profile_idc == 66 || sps.profile_idc == 77) && dev_.has(VAProfileH264Main))
+            profile = VAProfileH264Main;
+        else if (sps.profile_idc != 66 && sps.profile_idc != 77 && sps.profile_idc != 100)
+            return false;  // High 10, 4:2:2, 4:4:4 and the rest: not decoded
+        if (!dev_.has(profile))
+            profile = VAProfileH264High;
+        const uint32_t w = sps.width_mbs() * 16, h = sps.height_mbs() * 16;
+        if (context_ != VA_INVALID_ID && profile == profile_ && w == coded_w_ && h == coded_h_)
+            return true;
+        close_context();
+        VAConfigAttrib attr{};
+        attr.type = VAConfigAttribRTFormat;
+        attr.value = VA_RT_FORMAT_YUV420;
+        VAStatus st = v_.vaCreateConfig(dev_.dpy, profile, VAEntrypointVLD, &attr, 1, &config_);
+        if (st == VA_STATUS_SUCCESS) {
+            st = v_.vaCreateSurfaces(dev_.dpy, VA_RT_FORMAT_YUV420, w, h, surfaces_.data(), kSurfaces, nullptr, 0);
+            if (st != VA_STATUS_SUCCESS)
+                surfaces_.fill(VA_INVALID_SURFACE);
+        }
+        if (st == VA_STATUS_SUCCESS)
+            st = v_.vaCreateContext(dev_.dpy, config_, static_cast<int>(w), static_cast<int>(h), VA_PROGRESSIVE,
+                                    surfaces_.data(), kSurfaces, &context_);
+        if (st != VA_STATUS_SUCCESS) {
+            std::fprintf(stderr, "urdpc: VA-API: cannot decode %ux%u (%s)\n", w, h, v_.vaErrorStr(st));
+            context_ = VA_INVALID_ID;
+            close_context();
+            return false;
+        }
+        profile_ = profile;
+        coded_w_ = w;
+        coded_h_ = h;
+        id_ = next_va_id++;
+        dpb_.reset();
+        return true;
+    }
+
+    void close_context()
+    {
+        if (image_.image_id != VA_INVALID_ID) {
+            v_.vaDestroyImage(dev_.dpy, image_.image_id);
+            image_.image_id = VA_INVALID_ID;
+        }
+        if (context_ != VA_INVALID_ID)
+            v_.vaDestroyContext(dev_.dpy, context_);
+        context_ = VA_INVALID_ID;
+        if (surfaces_[0] != VA_INVALID_SURFACE)
+            v_.vaDestroySurfaces(dev_.dpy, surfaces_.data(), kSurfaces);
+        surfaces_.fill(VA_INVALID_SURFACE);
+        if (config_ != VA_INVALID_ID)
+            v_.vaDestroyConfig(dev_.dpy, config_);
+        config_ = VA_INVALID_ID;
+        coded_w_ = coded_h_ = 0;
+    }
+
+    VAPictureH264 picture(const H264Dpb::Frame* f) const
+    {
+        VAPictureH264 p{};
+        if (!f || f->surface < 0) {
+            p.picture_id = VA_INVALID_SURFACE;
+            p.flags = VA_PICTURE_H264_INVALID;
+            return p;
+        }
+        p.picture_id = surfaces_[static_cast<size_t>(f->surface)];
+        p.frame_idx = f->long_term ? f->long_term_frame_idx : f->frame_num;
+        p.flags = f->long_term ? VA_PICTURE_H264_LONG_TERM_REFERENCE
+                               : f->short_term ? VA_PICTURE_H264_SHORT_TERM_REFERENCE : 0;
+        p.TopFieldOrderCnt = f->top_poc;
+        p.BottomFieldOrderCnt = f->bottom_poc;
+        return p;
+    }
+
+    bool buffer(VABufferType type, unsigned size, const void* data)
+    {
+        VABufferID id = VA_INVALID_ID;
+        if (v_.vaCreateBuffer(dev_.dpy, context_, type, size, 1, const_cast<void*>(data), &id) != VA_STATUS_SUCCESS)
+            return false;
+        buffers_.push_back(id);
+        return true;
+    }
+
+    // the open picture's slices to the GPU
+    bool finish()
+    {
+        open_ = false;
+        const H264Sps& s = sps_now_;
+        const H264Pps& p = pps_now_;
+        const H264SliceHeader& first = slices_.front().h;
+        VAPictureParameterBufferH264 pic{};
+        const H264Dpb::Frame& cur = dpb_.current();
+        pic.CurrPic.picture_id = surfaces_[static_cast<size_t>(cur.surface)];
+        pic.CurrPic.frame_idx = first.frame_num;
+        pic.CurrPic.flags = first.nal_ref_idc ? VA_PICTURE_H264_SHORT_TERM_REFERENCE : 0;
+        pic.CurrPic.TopFieldOrderCnt = cur.top_poc;
+        pic.CurrPic.BottomFieldOrderCnt = cur.bottom_poc;
+        const auto refs = dpb_.references();
+        for (size_t i = 0; i < 16; i++)
+            pic.ReferenceFrames[i] = picture(i < refs.size() ? refs[i] : nullptr);
+        pic.picture_width_in_mbs_minus1 = static_cast<uint16_t>(s.width_mbs() - 1);
+        pic.picture_height_in_mbs_minus1 = static_cast<uint16_t>(s.height_mbs() - 1);
+        pic.bit_depth_luma_minus8 = static_cast<uint8_t>(s.bit_depth_luma_minus8);
+        pic.bit_depth_chroma_minus8 = static_cast<uint8_t>(s.bit_depth_chroma_minus8);
+        pic.num_ref_frames = static_cast<uint8_t>(s.max_num_ref_frames);
+        auto& sf = pic.seq_fields.bits;
+        sf.chroma_format_idc = s.chroma_format_idc & 3u;  // the parser checked the ranges
+        sf.residual_colour_transform_flag = s.separate_colour_plane;
+        sf.gaps_in_frame_num_value_allowed_flag = s.gaps_in_frame_num_allowed;
+        sf.frame_mbs_only_flag = s.frame_mbs_only;
+        sf.mb_adaptive_frame_field_flag = s.mb_adaptive_frame_field;
+        sf.direct_8x8_inference_flag = s.direct_8x8_inference;
+        sf.MinLumaBiPredSize8x8 = s.level_idc >= 31;
+        sf.log2_max_frame_num_minus4 = s.log2_max_frame_num_minus4 & 15u;
+        sf.pic_order_cnt_type = s.poc_type & 3u;
+        sf.log2_max_pic_order_cnt_lsb_minus4 = s.log2_max_poc_lsb_minus4 & 15u;
+        sf.delta_pic_order_always_zero_flag = s.delta_pic_order_always_zero;
+        pic.pic_init_qp_minus26 = static_cast<int8_t>(p.pic_init_qp_minus26);
+        pic.pic_init_qs_minus26 = static_cast<int8_t>(p.pic_init_qs_minus26);
+        pic.chroma_qp_index_offset = static_cast<int8_t>(p.chroma_qp_index_offset);
+        pic.second_chroma_qp_index_offset = static_cast<int8_t>(p.second_chroma_qp_index_offset);
+        auto& pf = pic.pic_fields.bits;
+        pf.entropy_coding_mode_flag = p.entropy_coding_mode;
+        pf.weighted_pred_flag = p.weighted_pred;
+        pf.weighted_bipred_idc = p.weighted_bipred_idc & 3u;
+        pf.transform_8x8_mode_flag = p.transform_8x8_mode;
+        pf.field_pic_flag = first.field_pic;
+        pf.constrained_intra_pred_flag = p.constrained_intra_pred;
+        pf.pic_order_present_flag = p.bottom_field_pic_order_in_frame_present;
+        pf.deblocking_filter_control_present_flag = p.deblocking_filter_control_present;
+        pf.redundant_pic_cnt_present_flag = p.redundant_pic_cnt_present;
+        pf.reference_pic_flag = first.nal_ref_idc != 0;
+        pic.frame_num = static_cast<uint16_t>(first.frame_num);
+
+        // the lists as sent are in zigzag order; VA-API takes them in raster order
+        static constexpr uint8_t kZigzag4[16] = {0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15};
+        static constexpr uint8_t kZigzag8[64] = {
+            0,  1,  8,  16, 9,  2,  3,  10, 17, 24, 32, 25, 18, 11, 4,  5,  12, 19, 26, 33, 40, 48,
+            41, 34, 27, 20, 13, 6,  7,  14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23,
+            30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63};
+        VAIQMatrixBufferH264 iq{};
+        for (size_t i = 0; i < 6; i++)
+            for (size_t j = 0; j < 16; j++)
+                iq.ScalingList4x4[i][kZigzag4[j]] = p.scaling.l4[i][j];
+        for (size_t i = 0; i < 2; i++)
+            for (size_t j = 0; j < 64; j++)
+                iq.ScalingList8x8[i][kZigzag8[j]] = p.scaling.l8[i][j];
+
+        buffers_.clear();
+        bool ok = buffer(VAPictureParameterBufferType, sizeof pic, &pic) &&
+                  buffer(VAIQMatrixBufferType, sizeof iq, &iq);
+        std::vector<const H264Dpb::Frame*> lists[2];
+        for (size_t k = 0; ok && k < slices_.size(); k++) {
+            const H264SliceHeader& h = slices_[k].h;
+            if (!dpb_.lists(h, &lists[0], &lists[1])) {
+                ok = false;
+                break;
+            }
+            VASliceParameterBufferH264 sp{};
+            sp.slice_data_size = static_cast<uint32_t>(slices_[k].unit.size());
+            sp.slice_data_offset = 0;
+            sp.slice_data_flag = VA_SLICE_DATA_FLAG_ALL;
+            sp.slice_data_bit_offset = static_cast<uint16_t>(h.header_bits);
+            sp.first_mb_in_slice = static_cast<uint16_t>(h.first_mb_in_slice);
+            sp.slice_type = static_cast<uint8_t>(h.slice_type);
+            sp.direct_spatial_mv_pred_flag = h.direct_spatial_mv_pred;
+            sp.num_ref_idx_l0_active_minus1 = h.is_intra() ? 0 : static_cast<uint8_t>(h.num_ref_idx_active_minus1[0]);
+            sp.num_ref_idx_l1_active_minus1 = h.is_b() ? static_cast<uint8_t>(h.num_ref_idx_active_minus1[1]) : 0;
+            sp.cabac_init_idc = static_cast<uint8_t>(h.cabac_init_idc);
+            sp.slice_qp_delta = static_cast<int8_t>(h.slice_qp_delta);
+            sp.disable_deblocking_filter_idc = static_cast<uint8_t>(h.disable_deblocking_filter_idc);
+            sp.slice_alpha_c0_offset_div2 = static_cast<int8_t>(h.slice_alpha_c0_offset_div2);
+            sp.slice_beta_offset_div2 = static_cast<int8_t>(h.slice_beta_offset_div2);
+            for (size_t i = 0; i < 32; i++) {
+                sp.RefPicList0[i] = picture(i < lists[0].size() ? lists[0][i] : nullptr);
+                sp.RefPicList1[i] = picture(i < lists[1].size() ? lists[1][i] : nullptr);
+            }
+            if (h.weights_present) {
+                const PredWeights& w = h.weights;
+                sp.luma_log2_weight_denom = static_cast<uint8_t>(w.luma_log2_denom);
+                sp.chroma_log2_weight_denom = static_cast<uint8_t>(w.chroma_log2_denom);
+                for (int list = 0; list < 2; list++) {
+                    uint8_t luma_flag = 0, chroma_flag = 0;
+                    int16_t* lw = list ? sp.luma_weight_l1 : sp.luma_weight_l0;
+                    int16_t* lo = list ? sp.luma_offset_l1 : sp.luma_offset_l0;
+                    auto* cw = list ? sp.chroma_weight_l1 : sp.chroma_weight_l0;
+                    auto* co = list ? sp.chroma_offset_l1 : sp.chroma_offset_l0;
+                    const auto& entries = w.l[list];
+                    for (size_t i = 0; i < entries.size() && i < 32; i++) {
+                        if (entries[i].luma_flag)
+                            luma_flag = 1;
+                        if (entries[i].chroma_flag)
+                            chroma_flag = 1;
+                        lw[i] = entries[i].luma_weight;
+                        lo[i] = entries[i].luma_offset;
+                        for (int j = 0; j < 2; j++) {
+                            cw[i][j] = entries[i].chroma_weight[j];
+                            co[i][j] = entries[i].chroma_offset[j];
+                        }
+                    }
+                    (list ? sp.luma_weight_l1_flag : sp.luma_weight_l0_flag) = luma_flag;
+                    (list ? sp.chroma_weight_l1_flag : sp.chroma_weight_l0_flag) = chroma_flag;
+                }
+            }
+            ok = buffer(VASliceParameterBufferType, sizeof sp, &sp) &&
+                 buffer(VASliceDataBufferType, sp.slice_data_size, slices_[k].unit.data());
+        }
+        const VASurfaceID target = pic.CurrPic.picture_id;
+        VAStatus st = VA_STATUS_SUCCESS;
+        if (ok) {
+            st = v_.vaBeginPicture(dev_.dpy, context_, target);
+            if (st == VA_STATUS_SUCCESS) {
+                st = v_.vaRenderPicture(dev_.dpy, context_, buffers_.data(), static_cast<int>(buffers_.size()));
+                const VAStatus end = v_.vaEndPicture(dev_.dpy, context_);
+                if (st == VA_STATUS_SUCCESS)
+                    st = end;
+            }
+            ok = st == VA_STATUS_SUCCESS;
+            if (!ok)
+                std::fprintf(stderr, "urdpc: VA-API: cannot decode a picture (%s)\n", v_.vaErrorStr(st));
+        }
+        for (VABufferID b : buffers_)
+            v_.vaDestroyBuffer(dev_.dpy, b);
+        buffers_.clear();
+        slices_.clear();
+        if (!ok)
+            return false;
+        dpb_.end();
+        return true;
+    }
+
+    // after an error: nothing kept, the next IDR picture starts again
+    void abandon()
+    {
+        open_ = false;
+        slices_.clear();
+        dpb_.reset();
+    }
+
+    bool copy_out(int index, DecodedPicture* out)
+    {
+        const VASurfaceID surface = surfaces_[static_cast<size_t>(index)];
+        if (v_.vaSyncSurface(dev_.dpy, surface) != VA_STATUS_SUCCESS)
+            return false;
+        VAImage img{};
+        img.image_id = VA_INVALID_ID;
+        bool derived = false;
+        if (derive_ && v_.vaDeriveImage(dev_.dpy, surface, &img) == VA_STATUS_SUCCESS &&
+            img.format.fourcc == VA_FOURCC_NV12) {
+            derived = true;
+        } else {
+            if (img.image_id != VA_INVALID_ID)
+                v_.vaDestroyImage(dev_.dpy, img.image_id);
+            derive_ = false;  // asked once: copies by the GPU from now on
+            if (image_.image_id == VA_INVALID_ID) {
+                VAImageFormat f{};
+                f.fourcc = VA_FOURCC_NV12;
+                f.byte_order = VA_LSB_FIRST;
+                f.bits_per_pixel = 12;
+                if (v_.vaCreateImage(dev_.dpy, &f, static_cast<int>(coded_w_), static_cast<int>(coded_h_), &image_) !=
+                    VA_STATUS_SUCCESS) {
+                    image_.image_id = VA_INVALID_ID;
+                    return false;
+                }
+            }
+            if (v_.vaGetImage(dev_.dpy, surface, 0, 0, coded_w_, coded_h_, image_.image_id) != VA_STATUS_SUCCESS)
+                return false;
+            img = image_;
+        }
+        void* mapped = nullptr;
+        const bool ok = v_.vaMapBuffer(dev_.dpy, img.buf, &mapped) == VA_STATUS_SUCCESS;
+        if (ok) {
+            copy_picture(static_cast<const uint8_t*>(mapped), img, out);
+            v_.vaUnmapBuffer(dev_.dpy, img.buf);
+        }
+        if (derived)
+            v_.vaDestroyImage(dev_.dpy, img.image_id);
+        return ok;
+    }
+
+    void copy_picture(const uint8_t* base, const VAImage& img, DecodedPicture* out)
+    {
+        const size_t w = sps_now_.width(), h = sps_now_.height();
+        const size_t cw = (w + 1) / 2, ch = (h + 1) / 2;
+        // the cropped picture's corner: frame_crop_left/top_offset, in pixels
+        const size_t x0 = sps_now_.frame_cropping ? 2 * sps_now_.crop_left : 0;
+        const size_t y0 = sps_now_.frame_cropping ? 2 * sps_now_.crop_top : 0;
+        std::shared_ptr<Frame> f = pool_->take(w * h + 2 * cw * ch);
+        uint8_t* y = f->data.data();
+        uint8_t* u = y + w * h;
+        uint8_t* v = u + cw * ch;
+        const uint8_t* sy = base + img.offsets[0] + y0 * img.pitches[0] + x0;
+        for (size_t r = 0; r < h; r++)
+            std::memcpy(y + r * w, sy + r * img.pitches[0], w);
+        const uint8_t* suv = base + img.offsets[1] + (y0 / 2) * img.pitches[1] + x0;
+        for (size_t r = 0; r < ch; r++)
+            split_chroma(suv + r * img.pitches[1], u + r * cw, v + r * cw, cw);
+        const bool full = range_ == VideoRange::Auto ? tagged_full_.value_or(true) : range_ == VideoRange::Full;
+        f->plane[0] = y;
+        f->plane[1] = u;
+        f->plane[2] = v;
+        f->stride[0] = static_cast<int>(w);
+        f->stride[1] = f->stride[2] = static_cast<int>(cw);
+        f->serial = next_va_serial++;
+        out->kind = DecodedPicture::Kind::I420;
+        out->width = static_cast<uint32_t>(w);
+        out->height = static_cast<uint32_t>(h);
+        out->surface = id_;
+        out->full_range = full;
+        out->bt601 = bt601_;
+        out->handle = std::static_pointer_cast<void>(std::static_pointer_cast<PlanarPicture>(f));
+    }
+
+    const Va& v_;
+    Device dev_;
+    VideoRange range_;
+    std::map<uint32_t, H264Sps> sps_;
+    std::map<uint32_t, H264Pps> pps_;
+    H264Sps sps_now_;
+    H264Pps pps_now_;
+    H264Dpb dpb_;
+    std::vector<Slice> slices_;
+    std::vector<VABufferID> buffers_;
+    bool open_ = false;
+    bool refused_ = false;
+    VAProfile profile_ = VAProfileNone;
+    VAConfigID config_ = VA_INVALID_ID;
+    VAContextID context_ = VA_INVALID_ID;
+    std::array<VASurfaceID, kSurfaces> surfaces_ = [] {
+        std::array<VASurfaceID, kSurfaces> a{};
+        a.fill(VA_INVALID_SURFACE);
+        return a;
+    }();
+    int next_surface_ = 0;
+    uint32_t coded_w_ = 0, coded_h_ = 0;
+    VAImage image_ = [] {
+        VAImage i{};
+        i.image_id = VA_INVALID_ID;
+        return i;
+    }();
+    // the surface mapped where the driver allows it, else copied by the GPU
+    // into an image; URDPC_VA_NO_DERIVE: always copied (A/B)
+    bool derive_ = std::getenv("URDPC_VA_NO_DERIVE") == nullptr;
+    uint64_t id_ = 0;
+    std::optional<bool> tagged_full_;
+    bool bt601_ = false;
+    std::shared_ptr<FramePool> pool_ = std::make_shared<FramePool>();
+};
+
+}  // namespace
+
+std::unique_ptr<VideoDecoder> make_vaapi_decoder(std::string* err, VideoRange range)
+{
+    if (std::getenv("URDPC_NO_VAAPI")) {  // A/B
+        *err = "VA-API: off (URDPC_NO_VAAPI)";
+        return nullptr;
+    }
+    if (!va().ok) {
+        *err = "VA-API: no libva (libva.so.2, libva-drm.so.2)";
+        return nullptr;
+    }
+    auto dev = find_device(err);
+    if (!dev)
+        return nullptr;
+    return std::make_unique<VaapiDecoder>(std::move(*dev), range);
+}
+
+}  // namespace urdpc

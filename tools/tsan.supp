@@ -1,0 +1,21 @@
+# ThreadSanitizer suppressions for the tests (URDPC_TSAN=ON: ctest sets TSAN_OPTIONS to this file).
+# Third party code only; every entry says why.
+
+# FFmpeg's H.264 slice threads write a slice's macroblock tables while another slice's thread reads
+# its neighbours there: FFmpeg's own design (a slice does not predict across its boundary). The
+# decoders' output is checked against references by the decoder tests.
+race:ff_h264_decode_mb_cabac
+race:ff_h264_decode_mb_cavlc
+race:decode_mb_skip
+
+# libdbus (the system's, from SDL_Init and SDL_Quit): lock order inside the library.
+deadlock:libdbus-1.so
+
+# WebKitGTK, JavaScriptCore, GLib, GIO and fontconfig (the system's, in the web dialog test): not
+# built with ThreadSanitizer, their atomics and locks are invisible to it.
+race:libwebkit2gtk-4.1.so
+race:libjavascriptcoregtk-4.1.so
+race:libglib-2.0.so
+race:libgio-2.0.so
+race:libgobject-2.0.so
+race:libfontconfig.so

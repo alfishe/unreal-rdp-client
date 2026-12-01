@@ -1,0 +1,129 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- The login form of urdpc. The host puts the initial values in place of
+     the INIT marker ({"server","error","user","remember"}) and gets the
+     answer through urdpc_answer(): a JSON object
+     {"action":"connect"|"cancel","user","password","remember"}.
+     Light and dark follow the system, also while the window is open. The page
+     has no background: the host shows its window's own through it. -->
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<style>
+  /* No background of its own: the window's (native) one shows through, so
+     the page and the window frame are one surface in light and in dark. */
+  :root {
+    color-scheme: light dark;
+    --text: #1d1d1f;
+    --muted: #6e6e73;
+    --field: rgba(255, 255, 255, .9);
+    --field-line: rgba(0, 0, 0, .14);
+    --accent: #0a66d8;
+    --focus: rgba(10, 102, 216, .4);
+    --error: #c0261d;
+    --button: rgba(255, 255, 255, .95);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --text: #f2f2f7;
+      --muted: #98989d;
+      --field: rgba(255, 255, 255, .06);
+      --field-line: rgba(255, 255, 255, .16);
+      --accent: #2f7cf6;
+      --focus: rgba(47, 124, 246, .55);
+      --error: #ff6961;
+      --button: rgba(255, 255, 255, .12);
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: transparent; }
+  body {
+    font: 13px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", system-ui,
+          "Cantarell", "Noto Sans", sans-serif;
+    color: var(--text);
+    -webkit-user-select: none; user-select: none; cursor: default;
+    -webkit-font-smoothing: antialiased;
+  }
+  form { display: flex; flex-direction: column; height: 100%; padding: 4px 20px 18px; }
+  header { display: flex; gap: 12px; align-items: center; margin-bottom: 16px; }
+  .icon {
+    flex: none; width: 40px; height: 40px; border-radius: 10px;
+    background: linear-gradient(160deg, #5aa2ff, #0a5fd0);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, .2);
+    display: grid; place-items: center;
+  }
+  .icon svg { width: 24px; height: 24px; }
+  h1 { font-size: 14px; font-weight: 600; margin: 0; }
+  .server { color: var(--muted); margin: 1px 0 0; word-break: break-all; }
+  .error { color: var(--error); margin: -6px 0 10px; }
+  .error:empty { display: none; }
+  .grid { display: grid; grid-template-columns: auto 1fr; gap: 8px 10px; align-items: center; }
+  .grid label { text-align: right; color: var(--text); }
+  input[type=text], input[type=password] {
+    width: 100%; height: 24px; padding: 0 7px;
+    font: inherit; color: var(--text); background: var(--field);
+    border: 1px solid var(--field-line); border-radius: 5px; outline: none;
+  }
+  input[type=text]:focus, input[type=password]:focus { box-shadow: 0 0 0 3px var(--focus); border-color: var(--accent); }
+  .remember { display: flex; gap: 6px; align-items: center; grid-column: 2; }
+  .remember input { margin: 0; accent-color: var(--accent); }
+  .buttons { display: flex; gap: 10px; justify-content: flex-end; margin-top: auto; }
+  button {
+    font: inherit; min-width: 80px; height: 24px; padding: 0 12px;
+    border-radius: 6px; color: var(--text); background: var(--button);
+    border: 1px solid var(--field-line); box-shadow: 0 .5px 1px rgba(0, 0, 0, .12);
+  }
+  button:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus); }
+  button.primary { background: linear-gradient(#3b8bff, #0a66d8); border-color: transparent; color: #fff; }
+  button:active { filter: brightness(.9); }
+</style>
+</head>
+<body>
+<form id="f" autocomplete="off">
+  <header>
+    <div class="icon" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"
+           stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+    </div>
+    <div>
+      <h1>Log in to the remote desktop</h1>
+      <p class="server" id="server"></p>
+    </div>
+  </header>
+  <p class="error" id="error" role="alert"></p>
+  <div class="grid">
+    <label for="user">User name:</label>
+    <input id="user" type="text" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <label for="password">Password:</label>
+    <input id="password" type="password">
+    <div class="remember"><input id="remember" type="checkbox"><label for="remember">Remember password</label></div>
+  </div>
+  <div class="buttons">
+    <button type="button" id="cancel">Cancel</button>
+    <button type="submit" class="primary">Connect</button>
+  </div>
+</form>
+<script>
+const init = /*INIT*/{};
+const $ = id => document.getElementById(id);
+$("server").textContent = init.server || "";
+$("error").textContent = init.error || "";
+$("user").value = init.user || "";
+$("remember").checked = init.remember !== false;
+let answered = false;
+function answer(action) {
+  if (answered) return;
+  answered = true;
+  urdpc_answer(JSON.stringify({action, user: $("user").value, password: $("password").value,
+                               remember: $("remember").checked}));
+}
+$("f").addEventListener("submit", e => { e.preventDefault(); answer("connect"); });
+$("cancel").addEventListener("click", () => answer("cancel"));
+document.addEventListener("keydown", e => { if (e.key === "Escape") answer("cancel"); });
+document.addEventListener("contextmenu", e => e.preventDefault());
+($("user").value ? $("password") : $("user")).focus();
+</script>
+</body>
+</html>

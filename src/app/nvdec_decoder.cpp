@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// NVIDIA's hardware decoder (NVDEC, through the driver's cuvid API), Linux.
+//
+// The driver's libraries (libcuda.so.1, libnvcuvid.so.1) are loaded when
+// the first decoder is made (3rdparty/nv-codec-headers' loader), nothing is
+// linked: urdpc runs where there is no NVIDIA driver, the other decoders
+// decode there.
+//
+// NVDEC's own parser splits the stream; a picture is shown as soon as it is
+// decoded (no display delay: RDP's AVC has no reordering). The picture, NV12
+// in the GPU's memory, is copied into memory as I420 (luma as it is, chroma
+// split while copied) for SdlPresenter and the CPU AVC444 combiner, as the
+// software decoder's.
+#include "app/nvdec_decoder.h"
+
+#include <dlfcn.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <atomic>
+#include <optional>
+#include <string>
+#include <vector>
+
+
+// the loader's messages ("Cannot load libcuda.so.1" where there is no
+// NVIDIA driver) are not ours to print
+#define FFNV_LOG_FUNC(logctx, msg, ...)
+#define FFNV_DEBUG_LOG_FUNC(logctx, msg, ...)
+#include <ffnvcodec/dynlink_loader.h>
+
+#include "app/frame_pool.h"
+#include "app/nv12.h"
+#include "codec/h264.h"
+
+namespace urdpc {
+namespace {
+
+// the driver's functions and the GPU's primary context, once per process
+struct Cuda
+{
+    CudaFunctions* cu = nullptr;
+    CuvidFunctions* cv = nullptr;
+    CUcontext ctx = nullptr;
+    std::string device;
+    std::string error;
+    // page-locked memory for the copies out of the GPU (twice as fast as
+    // into pageable memory); not in the loader's list
+    CUresult(CUDAAPI* mem_alloc_host)(void**, size_t) = nullptr;
+    CUresult(CUDAAPI* mem_free_host)(void*) = nullptr;
+};
+
+std::string cu_error(const Cuda& c, CUresult r)
+{
+    const char* n = nullptr;
+    if (c.cu && c.cu->cuGetErrorName)
+        c.cu->cuGetErrorName(r, &n);
+    return n ? n : "CUDA error " + std::to_string(static_cast<int>(r));
+}
+
+const Cuda& cuda()
+{
+    static const Cuda loaded = [] {
+        Cuda c;
+        if (cuda_load_functions(&c.cu, nullptr) < 0) {
+            c.cu = nullptr;
+            c.error = "NVDEC: no NVIDIA driver (libcuda.so.1)";
+            return c;
+        }
+        if (cuvid_load_functions(&c.cv, nullptr) < 0) {
+            c.cv = nullptr;
+            c.error = "NVDEC: the NVIDIA driver has no decoder library (libnvcuvid.so.1)";
+            return c;
+        }
+        CUresult r = c.cu->cuInit(0);
+        int count = 0;
+        if (r == CUDA_SUCCESS)
+            r = c.cu->cuDeviceGetCount(&count);
+        if (r != CUDA_SUCCESS || count < 1) {
+            c.error = "NVDEC: no NVIDIA GPU (" + (r != CUDA_SUCCESS ? cu_error(c, r) : std::string("none")) + ")";
+            return c;
+        }
+        CUdevice dev = 0;
+        r = c.cu->cuDeviceGet(&dev, 0);
+        char name[128] = {};
+        if (r == CUDA_SUCCESS)
+            c.cu->cuDeviceGetName(name, sizeof name, dev);
+        if (r == CUDA_SUCCESS)
+            r = c.cu->cuDevicePrimaryCtxRetain(&c.ctx, dev);  // held for the process' life
+        if (r != CUDA_SUCCESS) {
+            c.ctx = nullptr;
+            c.error = "NVDEC: cannot use the GPU (" + cu_error(c, r) + ")";
+            return c;
+        }
+        c.device = name;
+        if (void* lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD)) {  // loaded above
+            c.mem_alloc_host = reinterpret_cast<decltype(c.mem_alloc_host)>(dlsym(lib, "cuMemAllocHost_v2"));
+            c.mem_free_host = reinterpret_cast<decltype(c.mem_free_host)>(dlsym(lib, "cuMemFreeHost"));
+            dlclose(lib);
+        }
+        return c;
+    }();
+    return loaded;
+}
+
+// the context current on this thread while one lives
+struct CtxScope
+{
+    const Cuda& c;
+    explicit CtxScope(const Cuda& cuda) : c(cuda) { c.cu->cuCtxPushCurrent(c.ctx); }
+    ~CtxScope()
+    {
+        CUcontext popped = nullptr;
+        c.cu->cuCtxPopCurrent(&popped);
+    }
+};
+
+std::atomic<uint64_t> next_nvdec_id{1};
+std::atomic<uint64_t> next_nvdec_serial{1};
+
+class NvdecDecoder final : public VideoDecoder
+{
+public:
+    NvdecDecoder(const Cuda& c, VideoRange range) : c_(c), range_(range) {}
+
+    ~NvdecDecoder() override
+    {
+        CtxScope ctx(c_);
+        if (parser_)
+            c_.cv->cuvidDestroyVideoParser(parser_);
+        if (decoder_)
+            c_.cv->cuvidDestroyDecoder(decoder_);
+        if (staging_)
+            c_.mem_free_host(staging_);
+    }
+
+    bool open(std::string* err)
+    {
+        CUVIDPARSERPARAMS p{};
+        p.CodecType = cudaVideoCodec_H264;
+        p.ulMaxNumDecodeSurfaces = 1;  // the sequence callback says how many
+        p.ulMaxDisplayDelay = 0;       // shown as soon as decoded
+        p.pUserData = this;
+        p.pfnSequenceCallback = &NvdecDecoder::on_sequence;
+        p.pfnDecodePicture = &NvdecDecoder::on_decode;
+        p.pfnDisplayPicture = &NvdecDecoder::on_display;
+        CtxScope ctx(c_);
+        const CUresult r = c_.cv->cuvidCreateVideoParser(&parser_, &p);
+        if (r != CUDA_SUCCESS) {
+            parser_ = nullptr;
+            *err = "NVDEC: cannot make the parser (" + cu_error(c_, r) + ")";
+            return false;
+        }
+        return true;
+    }
+
+    std::string name() const override { return "NVDEC (" + c_.device + ")"; }
+
+    bool decode(ByteView annexb, DecodedPicture* out) override
+    {
+        *out = {};
+        if (annexb.empty())
+            return false;
+        for (const ByteView unit : split_annexb(annexb)) {
+            if ((unit[0] & 0x1F) == kNalSps) {
+                tagged_full_ = sps_full_range(unit);
+                const auto m = sps_matrix(unit);
+                bt601_ = m && (*m == 5 || *m == 6);  // else BT.709, as RDP's AVC is
+            }
+        }
+        CtxScope ctx(c_);
+        CUVIDSOURCEDATAPACKET pkt{};
+        pkt.payload = annexb.data();
+        pkt.payload_size = static_cast<tcu_ulong>(annexb.size());
+        pkt.flags = CUVID_PKT_ENDOFPICTURE | CUVID_PKT_TIMESTAMP;
+        pkt.timestamp = static_cast<CUvideotimestamp>(++packets_);
+        shown_ = -1;
+        failed_ = false;
+        const CUresult r = c_.cv->cuvidParseVideoData(parser_, &pkt);
+        if (r != CUDA_SUCCESS || failed_)
+            return false;
+        if (shown_ < 0)
+            return true;  // parameter sets only
+        return copy_out(shown_, out);
+    }
+
+private:
+    // a new sequence: the decoder made for its size (again if it changed)
+    static int CUDAAPI on_sequence(void* self, CUVIDEOFORMAT* f) { return static_cast<NvdecDecoder*>(self)->sequence(f); }
+    static int CUDAAPI on_decode(void* self, CUVIDPICPARAMS* p) { return static_cast<NvdecDecoder*>(self)->picture(p); }
+    static int CUDAAPI on_display(void* self, CUVIDPARSERDISPINFO* d)
+    {
+        if (d)
+            static_cast<NvdecDecoder*>(self)->shown_ = d->picture_index;
+        return 1;
+    }
+
+    int sequence(CUVIDEOFORMAT* f)
+    {
+        if (f->chroma_format != cudaVideoChromaFormat_420 || f->bit_depth_luma_minus8 != 0) {
+            std::fprintf(stderr, "urdpc: NVDEC: only 8-bit 4:2:0 is decoded\n");
+            failed_ = true;
+            return 0;
+        }
+        const unsigned surfaces = f->min_num_decode_surfaces + 1u;
+        const auto w = static_cast<unsigned>(f->display_area.right - f->display_area.left);
+        const auto h = static_cast<unsigned>(f->display_area.bottom - f->display_area.top);
+        if (decoder_ && f->coded_width == coded_w_ && f->coded_height == coded_h_ && w == width_ && h == height_ &&
+            surfaces <= surfaces_)
+            return static_cast<int>(surfaces_);
+        if (decoder_) {
+            c_.cv->cuvidDestroyDecoder(decoder_);
+            decoder_ = nullptr;
+        }
+        CUVIDDECODECREATEINFO ci{};
+        ci.ulWidth = f->coded_width;
+        ci.ulHeight = f->coded_height;
+        ci.ulMaxWidth = f->coded_width;
+        ci.ulMaxHeight = f->coded_height;
+        ci.ulNumDecodeSurfaces = surfaces;
+        ci.CodecType = cudaVideoCodec_H264;
+        ci.ChromaFormat = cudaVideoChromaFormat_420;
+        ci.ulCreationFlags = cudaVideoCreate_PreferCUVID;
+        ci.display_area.left = static_cast<short>(f->display_area.left);
+        ci.display_area.top = static_cast<short>(f->display_area.top);
+        ci.display_area.right = static_cast<short>(f->display_area.right);
+        ci.display_area.bottom = static_cast<short>(f->display_area.bottom);
+        ci.OutputFormat = cudaVideoSurfaceFormat_NV12;
+        ci.DeinterlaceMode = cudaVideoDeinterlaceMode_Weave;
+        ci.ulTargetWidth = w;
+        ci.ulTargetHeight = h;
+        ci.ulNumOutputSurfaces = 1;  // mapped only while copied
+        const CUresult r = c_.cv->cuvidCreateDecoder(&decoder_, &ci);
+        if (r != CUDA_SUCCESS) {
+            decoder_ = nullptr;
+            std::fprintf(stderr, "urdpc: NVDEC: cannot decode %ux%u (%s)\n", f->coded_width, f->coded_height,
+                         cu_error(c_, r).c_str());
+            failed_ = true;
+            return 0;
+        }
+        coded_w_ = f->coded_width;
+        coded_h_ = f->coded_height;
+        width_ = w;
+        height_ = h;
+        surfaces_ = surfaces;
+        id_ = next_nvdec_id++;
+        return static_cast<int>(surfaces);
+    }
+
+    int picture(CUVIDPICPARAMS* p)
+    {
+        if (!decoder_ || c_.cv->cuvidDecodePicture(decoder_, p) != CUDA_SUCCESS) {
+            failed_ = true;
+            return 0;
+        }
+        return 1;
+    }
+
+    bool copy_out(int index, DecodedPicture* out)
+    {
+        CUVIDPROCPARAMS pp{};
+        pp.progressive_frame = 1;
+        CUdeviceptr src = 0;
+        unsigned pitch = 0;
+        CUresult r = c_.cv->cuvidMapVideoFrame(decoder_, index, &src, &pitch, &pp);
+        if (r != CUDA_SUCCESS)
+            return false;
+        const size_t w = width_, h = height_;
+        const size_t cw = (w + 1) / 2, ch = (h + 1) / 2;
+        std::shared_ptr<Frame> f = pool_->take(w * h + 2 * cw * ch);
+        uint8_t* y = f->data.data();
+        uint8_t* u = y + w * h;
+        uint8_t* v = u + cw * ch;
+        uint8_t* uv = staging(2 * cw * ch);
+        CUDA_MEMCPY2D m{};
+        m.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+        m.srcDevice = src;
+        m.srcPitch = pitch;
+        m.dstMemoryType = CU_MEMORYTYPE_HOST;
+        m.dstHost = y;
+        m.dstPitch = w;
+        m.WidthInBytes = w;
+        m.Height = h;
+        r = c_.cu->cuMemcpy2D(&m);
+        if (r == CUDA_SUCCESS) {
+            // the chroma plane follows the luma's rows, rounded up to even
+            m.srcDevice = src + static_cast<CUdeviceptr>(pitch) * ((h + 1) & ~size_t{1});
+            m.dstHost = uv;
+            m.dstPitch = 2 * cw;
+            m.WidthInBytes = 2 * cw;
+            m.Height = ch;
+            r = c_.cu->cuMemcpy2D(&m);
+        }
+        c_.cv->cuvidUnmapVideoFrame(decoder_, src);
+        if (r != CUDA_SUCCESS) {
+            std::fprintf(stderr, "urdpc: NVDEC: cannot copy the picture (%s)\n", cu_error(c_, r).c_str());
+            return false;
+        }
+        split_chroma(uv, u, v, cw * ch);
+        const bool full = range_ == VideoRange::Auto ? tagged_full_.value_or(true) : range_ == VideoRange::Full;
+        f->plane[0] = y;
+        f->plane[1] = u;
+        f->plane[2] = v;
+        f->stride[0] = static_cast<int>(w);
+        f->stride[1] = f->stride[2] = static_cast<int>(cw);
+        f->serial = next_nvdec_serial++;
+        out->kind = DecodedPicture::Kind::I420;
+        out->width = static_cast<uint32_t>(w);
+        out->height = static_cast<uint32_t>(h);
+        out->surface = id_;
+        out->full_range = full;
+        out->bt601 = bt601_;
+        out->handle = std::static_pointer_cast<void>(std::static_pointer_cast<PlanarPicture>(f));
+        return true;
+    }
+
+    // the chroma's way out of the GPU: page-locked if the driver gives it
+    uint8_t* staging(size_t bytes)
+    {
+        if (c_.mem_alloc_host && c_.mem_free_host && staging_bytes_ < bytes) {
+            if (staging_)
+                c_.mem_free_host(staging_);
+            staging_ = nullptr;
+            staging_bytes_ = 0;
+            if (c_.mem_alloc_host(&staging_, bytes) == CUDA_SUCCESS)
+                staging_bytes_ = bytes;
+            else
+                staging_ = nullptr;
+        }
+        if (staging_)
+            return static_cast<uint8_t*>(staging_);
+        uv_.resize(bytes);
+        return uv_.data();
+    }
+
+    const Cuda& c_;
+    VideoRange range_;
+    CUvideoparser parser_ = nullptr;
+    CUvideodecoder decoder_ = nullptr;
+    unsigned coded_w_ = 0, coded_h_ = 0, width_ = 0, height_ = 0, surfaces_ = 0;
+    uint64_t id_ = 0;
+    uint64_t packets_ = 0;
+    int shown_ = -1;
+    bool failed_ = false;
+    std::optional<bool> tagged_full_;
+    bool bt601_ = false;
+    std::vector<uint8_t> uv_;  // where there is no page-locked memory
+    void* staging_ = nullptr;
+    size_t staging_bytes_ = 0;
+    std::shared_ptr<FramePool> pool_ = std::make_shared<FramePool>();
+};
+
+}  // namespace
+
+std::unique_ptr<VideoDecoder> make_nvdec_decoder(std::string* err, VideoRange range)
+{
+    if (std::getenv("URDPC_NO_NVDEC")) {  // A/B
+        *err = "NVDEC: off (URDPC_NO_NVDEC)";
+        return nullptr;
+    }
+    const Cuda& c = cuda();
+    if (!c.ctx) {
+        *err = c.error;
+        return nullptr;
+    }
+    auto d = std::make_unique<NvdecDecoder>(c, range);
+    if (!d->open(err))
+        return nullptr;
+    return d;
+}
+
+}  // namespace urdpc

@@ -1,0 +1,15 @@
+/build*/
+/.cache/
+compile_commands.json
+*.h264
+crash-*
+leak-*
+oom-*
+timeout-*
+/corpus/
+/seeds/
+__pycache__/
+/scratch/
+!tests/data/h264/*.h264
+!tests/data/avc444/*.h264
+!tests/data/h264dpb/*.h264

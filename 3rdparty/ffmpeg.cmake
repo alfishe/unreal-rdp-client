@@ -1,0 +1,107 @@
+# FFmpeg's H.264 decoder (3rdparty/ffmpeg, LGPL 2.1+) as the shared library
+# urdpc-lavc, loaded at run time by src/app/lavc_decoder.cpp: the faster
+# software decoder, OpenH264 where it is not there. Only the shim's
+# functions (src/lavc/lavc_shim.h) are exported.
+#
+# FFmpeg's configure ran once per platform (3rdparty/ffmpeg/README.md); its
+# config.h is in config/<system>-<cpu>, and the build has the assembly that
+# config says it has (x86-64 needs nasm). Without a config for the target,
+# or without nasm on x86-64, there is no urdpc-lavc (URDPC_LAVC_TARGET unset).
+set(URDPC_FFMPEG ${CMAKE_CURRENT_LIST_DIR}/ffmpeg)
+set(URDPC_FFMPEG_SRC ${URDPC_FFMPEG}/src)
+include(${URDPC_FFMPEG}/sources.cmake)
+
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _ff_cpu)
+if(CMAKE_OSX_ARCHITECTURES)
+  string(TOLOWER "${CMAKE_OSX_ARCHITECTURES}" _ff_cpu)
+endif()
+if(_ff_cpu MATCHES "^(arm64|aarch64)$")
+  set(_ff_cpu arm64)
+elseif(_ff_cpu MATCHES "^(x86_64|amd64)$")
+  set(_ff_cpu x86_64)
+endif()
+if(APPLE)
+  set(_ff_sys darwin)
+elseif(WIN32)
+  set(_ff_sys windows)
+else()
+  string(TOLOWER "${CMAKE_SYSTEM_NAME}" _ff_sys)
+endif()
+set(_ff_config ${URDPC_FFMPEG}/config/${_ff_sys}-${_ff_cpu})
+
+unset(URDPC_LAVC_TARGET)
+set(_ff_sources ${URDPC_FFMPEG_AVCODEC} ${URDPC_FFMPEG_AVUTIL})
+set(_ff_ok FALSE)
+if(NOT EXISTS ${_ff_config}/config.h)
+  message(STATUS "FFmpeg H.264 decoder: no configuration for ${_ff_sys}-${_ff_cpu}, OpenH264 only")
+elseif(_ff_cpu STREQUAL "arm64")
+  enable_language(ASM)
+  list(APPEND _ff_sources ${URDPC_FFMPEG_AVCODEC_AARCH64} ${URDPC_FFMPEG_AVUTIL_AARCH64})
+  set(_ff_ok TRUE)
+elseif(_ff_cpu STREQUAL "x86_64")
+  include(CheckLanguage)
+  check_language(ASM_NASM)
+  if(CMAKE_ASM_NASM_COMPILER)
+    enable_language(ASM_NASM)
+    set(_ff_nasm ${URDPC_FFMPEG_AVCODEC_X86_ASM} ${URDPC_FFMPEG_AVUTIL_X86_ASM})
+    if(WIN32)
+      list(APPEND _ff_nasm ${URDPC_FFMPEG_AVUTIL_X86_ASM_WIN})
+    endif()
+    set(_ff_nasm_opts -I${URDPC_FFMPEG_SRC}/ -I${URDPC_FFMPEG_SRC}/libavutil/x86/ -P${_ff_config}/config.asm)
+    if(APPLE)
+      list(APPEND _ff_nasm_opts -DPREFIX)
+    endif()
+    foreach(_f ${_ff_nasm})
+      get_filename_component(_d ${_f} DIRECTORY)
+      set_source_files_properties(${_f} PROPERTIES COMPILE_OPTIONS "${_ff_nasm_opts};-I${_d}/")
+    endforeach()
+    list(APPEND _ff_sources ${URDPC_FFMPEG_AVCODEC_X86_C} ${URDPC_FFMPEG_AVUTIL_X86_C} ${_ff_nasm})
+    set(_ff_ok TRUE)
+  else()
+    message(STATUS "FFmpeg H.264 decoder: no nasm, OpenH264 only")
+  endif()
+else()
+  message(STATUS "FFmpeg H.264 decoder: no assembly list for ${_ff_cpu}, OpenH264 only")
+endif()
+
+if(_ff_ok)
+  add_library(urdpc_lavc SHARED ${_ff_sources} ${CMAKE_CURRENT_LIST_DIR}/../src/lavc/lavc_shim.c)
+  set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/../src/lavc/lavc_shim.c PROPERTIES COMPILE_DEFINITIONS URDPC_LAVC_BUILDING)
+  set_target_properties(urdpc_lavc PROPERTIES OUTPUT_NAME urdpc-lavc C_STANDARD 17 C_EXTENSIONS OFF
+                                              C_VISIBILITY_PRESET hidden)
+  target_include_directories(urdpc_lavc PRIVATE ${_ff_config} ${URDPC_FFMPEG}/config/common ${URDPC_FFMPEG_SRC})
+  target_compile_definitions(urdpc_lavc PRIVATE
+      $<$<COMPILE_LANGUAGE:C,ASM>:HAVE_AV_CONFIG_H _ISOC11_SOURCE _FILE_OFFSET_BITS=64 _LARGEFILE_SOURCE PIC>)
+  if(WIN32)
+    target_compile_definitions(urdpc_lavc PRIVATE $<$<COMPILE_LANGUAGE:C>:WIN32_LEAN_AND_MEAN _USE_MATH_DEFINES
+        _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS _WIN32_WINNT=0x0600>)
+    target_include_directories(urdpc_lavc PRIVATE ${URDPC_FFMPEG_SRC}/compat/atomics/win32 ${URDPC_FFMPEG_SRC}/compat/stdbit)
+    target_link_libraries(urdpc_lavc PRIVATE user32 bcrypt ole32)
+  elseif(NOT APPLE)
+    target_compile_definitions(urdpc_lavc PRIVATE $<$<COMPILE_LANGUAGE:C,ASM>:_POSIX_C_SOURCE=200112 _XOPEN_SOURCE=600>)
+  endif()
+  # each FFmpeg library's own sources say which they are (their exports)
+  set_source_files_properties(${URDPC_FFMPEG_AVCODEC} ${URDPC_FFMPEG_AVCODEC_AARCH64} ${URDPC_FFMPEG_AVCODEC_X86_C}
+                              PROPERTIES COMPILE_DEFINITIONS BUILDING_avcodec)
+  set_source_files_properties(${URDPC_FFMPEG_AVUTIL} ${URDPC_FFMPEG_AVUTIL_AARCH64} ${URDPC_FFMPEG_AVUTIL_X86_C}
+                              PROPERTIES COMPILE_DEFINITIONS BUILDING_avutil)
+  if(MSVC)
+    # as FFmpeg's configure compiles with MSVC; one library here, so its
+    # cross-library imports are local (LNK4217, LNK4286 are expected)
+    target_compile_options(urdpc_lavc PRIVATE $<$<COMPILE_LANGUAGE:C>:/W0 /O2 /utf-8>)
+    target_link_options(urdpc_lavc PRIVATE /ignore:4217 /ignore:4286)
+  else()
+    # FFmpeg's own: always optimised (its inline assembly needs it), its warnings not ours
+    target_compile_options(urdpc_lavc PRIVATE
+        $<$<COMPILE_LANGUAGE:C>:-w -O3 -fno-math-errno -fno-signed-zeros -fomit-frame-pointer -fno-common>)
+    if(APPLE)
+      target_link_options(urdpc_lavc PRIVATE -Wl,-exported_symbol,_urdpc_lavc_*)
+    else()
+      target_link_options(urdpc_lavc PRIVATE -Wl,-Bsymbolic)
+      find_package(Threads REQUIRED)
+      target_link_libraries(urdpc_lavc PRIVATE Threads::Threads m)
+    endif()
+  endif()
+  set(URDPC_LAVC_TARGET urdpc_lavc)
+  message(STATUS "FFmpeg H.264 decoder: urdpc-lavc (${_ff_sys}-${_ff_cpu})")
+endif()

@@ -1,0 +1,755 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- The connection manager of urdpc: the saved connections as icons or a
+     list. A click connects; the context menu connects, disconnects, edits,
+     duplicates and deletes; the settings are a modal form. Talks to the host
+     (src/app/manager.h has the messages): urdpc_post(JSON text) to it,
+     urdpc_receive(JSON text) from it. Light and dark follow the system; no
+     background of its own (the window's shows through). The functions of
+     the "logic" part have no DOM and are tested with node
+     (tests/test_manager_page.js). -->
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<style>
+  :root {
+    color-scheme: light dark;
+    --text: #1d1d1f;
+    --muted: #6e6e73;
+    --line: rgba(0, 0, 0, .1);
+    --field: rgba(255, 255, 255, .9);
+    --field-line: rgba(0, 0, 0, .14);
+    --accent: #0a66d8;
+    --focus: rgba(10, 102, 216, .4);
+    --hover: rgba(0, 0, 0, .05);
+    --selected: rgba(10, 102, 216, .14);
+    --error: #c0261d;
+    --ok: #26a34a;
+    --button: rgba(255, 255, 255, .95);
+    --menu: rgba(246, 246, 246, .98);
+    --sheet: #f4f4f6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --text: #f2f2f7;
+      --muted: #98989d;
+      --line: rgba(255, 255, 255, .1);
+      --field: rgba(255, 255, 255, .06);
+      --field-line: rgba(255, 255, 255, .16);
+      --accent: #2f7cf6;
+      --focus: rgba(47, 124, 246, .55);
+      --hover: rgba(255, 255, 255, .06);
+      --selected: rgba(47, 124, 246, .25);
+      --error: #ff6961;
+      --ok: #32d74b;
+      --button: rgba(255, 255, 255, .12);
+      --menu: rgba(44, 44, 46, .98);
+      --sheet: #2a2a2c;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: transparent; }
+  body {
+    display: flex; flex-direction: column;
+    font: 13px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", system-ui,
+          "Cantarell", "Noto Sans", sans-serif;
+    color: var(--text);
+    -webkit-user-select: none; user-select: none; cursor: default;
+    -webkit-font-smoothing: antialiased;
+  }
+  /* toolbar */
+  .bar { display: flex; align-items: center; gap: 6px; padding: 2px 12px 8px; border-bottom: 1px solid var(--line); }
+  .bar h1 { font-size: 13px; font-weight: 600; margin: 0 auto 0 0; }
+  .tool {
+    width: 28px; height: 24px; padding: 0; display: grid; place-items: center;
+    border: 1px solid transparent; border-radius: 6px; background: none; color: var(--text);
+  }
+  .tool:hover { background: var(--hover); }
+  .tool[aria-pressed=true] { background: var(--selected); }
+  .tool:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus); }
+  .tool:disabled { opacity: .4; }
+  .tool svg { width: 16px; height: 16px; }
+  .notice { margin: 8px 12px 0; padding: 6px 10px; border-radius: 6px; color: var(--error);
+            border: 1px solid var(--error); }
+  .notice:empty { display: none; }
+  /* the machines */
+  main { flex: 1; overflow: auto; padding: 10px; outline: none; }
+  /* status bar: the machine under the pointer or focus, else the totals */
+  .status { display: flex; gap: 12px; padding: 3px 12px 4px; border-top: 1px solid var(--line);
+            color: var(--muted); font-size: 11px; white-space: nowrap; }
+  .status #status-text { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  .status .err { color: var(--error); }
+  .empty { margin: 60px auto; text-align: center; color: var(--muted); }
+  .icons { display: grid; grid-template-columns: repeat(auto-fill, 112px); gap: 6px; align-content: start; }
+  .item {
+    position: relative; display: flex; color: var(--text); font: inherit; text-align: left;
+    border: 1px solid transparent; border-radius: 8px; background: none; padding: 0;
+  }
+  .item:hover { background: var(--hover); }
+  .item:focus-visible { outline: none; background: var(--selected); box-shadow: 0 0 0 2px var(--focus); }
+  .item.menu-open { background: var(--selected); }
+  .icons .item { flex-direction: column; align-items: center; padding: 10px 4px 8px; min-height: 112px; }
+  .pc { position: relative; flex: none; display: grid; place-items: center; }
+  .icons .pc { width: 48px; height: 48px; margin-bottom: 6px; }
+  .pc svg { width: 100%; height: 100%; }
+  .dot { position: absolute; right: -2px; bottom: 2px; width: 11px; height: 11px; border-radius: 50%;
+         background: var(--ok); border: 2px solid var(--sheet); display: none; }
+  .running .dot { display: block; }
+  .failed .pc::after { content: "!"; position: absolute; right: -3px; bottom: 0; width: 14px; height: 14px;
+                       border-radius: 50%; background: var(--error); color: #fff; font: bold 10px/14px sans-serif;
+                       text-align: center; }
+  .name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+  .icons .name { text-align: center; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+                 white-space: normal; overflow-wrap: anywhere; flex: none; line-height: 16px; max-height: 32px; }
+  .sub { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+         max-width: 100%; }
+  .icons .sub { text-align: center; }
+  .err { color: var(--error); }
+  .list { display: flex; flex-direction: column; gap: 1px; }
+  .list .item { align-items: center; gap: 10px; padding: 5px 8px; border-radius: 6px; }
+  .list .pc { width: 26px; height: 26px; }
+  .list .dot { width: 9px; height: 9px; right: -3px; bottom: 0; }
+  .list .text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+  .list .state { color: var(--muted); font-size: 11px; flex: none; }
+  .running .state { color: var(--ok); }
+  /* context menu */
+  .menu {
+    position: fixed; z-index: 10; min-width: 170px; padding: 4px; display: none;
+    background: var(--menu); border: 1px solid var(--line); border-radius: 7px;
+    box-shadow: 0 6px 24px rgba(0, 0, 0, .25);
+  }
+  .menu.open { display: block; }
+  .menu button {
+    display: block; width: 100%; text-align: left; font: inherit; color: var(--text);
+    border: 0; background: none; padding: 3px 10px; border-radius: 4px;
+  }
+  .menu button:hover, .menu button:focus { outline: none; background: var(--accent); color: #fff; }
+  .menu button:disabled { opacity: .4; background: none; color: var(--text); }
+  .menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 6px; }
+  .menu .danger { color: var(--error); }
+  /* modal sheets */
+  .veil { position: fixed; inset: 0; z-index: 20; display: none; background: rgba(0, 0, 0, .25);
+          align-items: flex-start; justify-content: center; padding-top: 24px; }
+  .veil.open { display: flex; }
+  .sheet { width: min(440px, calc(100vw - 24px)); max-height: calc(100vh - 36px); overflow: auto;
+           background: var(--sheet); border: 1px solid var(--line); border-radius: 10px; padding: 16px 20px;
+           box-shadow: 0 12px 40px rgba(0, 0, 0, .35); }
+  .sheet h2 { font-size: 14px; font-weight: 600; margin: 0 0 12px; }
+  .sheet p { margin: 0 0 14px; }
+  .grid { display: grid; grid-template-columns: auto 1fr; gap: 6px 10px; align-items: center; }
+  .grid label.k { text-align: right; }
+  .grid .wide { grid-column: 2; display: flex; gap: 6px; align-items: center; }
+  .grid .sep { grid-column: 1 / 3; border-top: 1px solid var(--line); margin: 4px 0; }
+  .grid .hint { grid-column: 2; color: var(--muted); font-size: 11px; margin-top: -4px; }
+  .hint:empty { display: none; }
+  input[type=text], input[type=password], input[type=number], select {
+    width: 100%; height: 24px; padding: 0 7px; font: inherit; color: var(--text); background: var(--field);
+    border: 1px solid var(--field-line); border-radius: 5px; outline: none;
+  }
+  input[type=number] { width: 80px; }
+  input:disabled, select:disabled { opacity: .45; }
+  .size input { width: 74px; }
+  input:focus, select:focus { box-shadow: 0 0 0 3px var(--focus); border-color: var(--accent); }
+  input[type=checkbox] { margin: 0; accent-color: var(--accent); }
+  .row { display: flex; gap: 6px; align-items: center; }
+  .error { color: var(--error); margin: 10px 0 0; }
+  .error:empty { display: none; }
+  /* the settings' tabs */
+  [hidden] { display: none !important; }
+  /* the settings: title, tabs and buttons stay, the content scrolls */
+  #edit { display: flex; flex-direction: column; overflow: hidden; padding: 0; }
+  #edit > h2, #edit > .tabs { flex: none; margin-left: 20px; margin-right: 20px; }
+  #edit > h2 { margin-top: 16px; }
+  #edit .body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 2px 20px 4px; }
+  #edit > .foot { flex: none; padding: 0 20px 16px; border-top: 1px solid var(--line); }
+  #edit > .foot .buttons { margin-top: 12px; }
+  .tabs { display: flex; gap: 2px; margin: -4px 0 12px; border-bottom: 1px solid var(--line); }
+  .tabs button { font: inherit; color: var(--muted); background: none; border: 0; padding: 4px 10px 6px;
+                 border-bottom: 2px solid transparent; margin-bottom: -1px; }
+  .tabs button[aria-selected=true] { color: var(--text); border-bottom-color: var(--accent); }
+  .tabs button:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus); border-radius: 4px; }
+  .grid .group { grid-column: 1 / 3; font-weight: 600; margin: 8px 0 0; }
+  .grid .group:first-child { margin-top: 0; }
+  .codecs { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+  .codecs label { display: flex; gap: 4px; align-items: center; }
+  .reset { grid-column: 2; justify-self: start; font: inherit; color: var(--accent); background: none; border: 0;
+           padding: 0; margin-top: 6px; }
+  .buttons { display: flex; gap: 10px; justify-content: flex-end; margin-top: 16px; }
+  .buttons button {
+    font: inherit; min-width: 80px; height: 24px; padding: 0 12px; border-radius: 6px; color: var(--text);
+    background: var(--button); border: 1px solid var(--field-line); box-shadow: 0 .5px 1px rgba(0, 0, 0, .12);
+  }
+  .buttons button:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--focus); }
+  .buttons button.primary { background: linear-gradient(#3b8bff, #0a66d8); border-color: transparent; color: #fff; }
+  .buttons button.danger { background: #d7372c; border-color: transparent; color: #fff; }
+  .buttons button:active { filter: brightness(.9); }
+</style>
+</head>
+<body>
+<div class="bar">
+  <h1>Remote desktops</h1>
+  <button class="tool" id="add" title="New connection" aria-label="New connection">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+      <path d="M8 3v10M3 8h10"/></svg>
+  </button>
+  <button class="tool" id="view-icons" title="Icons" aria-label="Icons">
+    <svg viewBox="0 0 16 16" fill="currentColor"><rect x="2" y="2" width="5" height="5" rx="1"/>
+      <rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/>
+      <rect x="9" y="9" width="5" height="5" rx="1"/></svg>
+  </button>
+  <button class="tool" id="view-list" title="List" aria-label="List">
+    <svg viewBox="0 0 16 16" fill="currentColor"><rect x="2" y="3" width="12" height="2" rx="1"/>
+      <rect x="2" y="7" width="12" height="2" rx="1"/><rect x="2" y="11" width="12" height="2" rx="1"/></svg>
+  </button>
+</div>
+<div class="notice" id="notice" role="alert"></div>
+<main id="machines" tabindex="-1"></main>
+<footer class="status" role="status"><span id="status-text"></span><span id="status-count"></span></footer>
+
+<div class="menu" id="menu" role="menu">
+  <button id="m-connect" role="menuitem">Connect</button>
+  <button id="m-disconnect" role="menuitem">Disconnect</button>
+  <hr>
+  <button id="m-edit" role="menuitem">Settings…</button>
+  <button id="m-duplicate" role="menuitem">Duplicate</button>
+  <button id="m-delete" role="menuitem" class="danger">Delete</button>
+</div>
+<div class="menu" id="menu-bg" role="menu">
+  <button id="mb-add" role="menuitem">New connection…</button>
+  <hr>
+  <button id="mb-icons" role="menuitem">View as icons</button>
+  <button id="mb-list" role="menuitem">View as list</button>
+</div>
+
+<div class="veil" id="edit-veil">
+  <form class="sheet" id="edit" autocomplete="off" role="dialog" aria-modal="true" aria-labelledby="edit-title">
+    <h2 id="edit-title">Connection</h2>
+    <div class="tabs" role="tablist">
+      <button type="button" role="tab" id="tab-general" aria-controls="pane-general">General</button>
+      <button type="button" role="tab" id="tab-advanced" aria-controls="pane-advanced">Advanced</button>
+    </div>
+    <div class="body">
+    <div class="grid" id="pane-general" role="tabpanel">
+      <label class="k" for="f-host">Computer:</label>
+      <input id="f-host" type="text" placeholder="host name or address" autocapitalize="off" autocorrect="off"
+             spellcheck="false">
+      <label class="k" for="f-port">Port:</label>
+      <div class="row"><input id="f-port" type="number" min="1" max="65535" placeholder="3389"></div>
+      <label class="k" for="f-name">Name:</label>
+      <input id="f-name" type="text" placeholder="as the computer" spellcheck="false">
+      <div class="sep"></div>
+      <label class="k" for="f-user">User name:</label>
+      <input id="f-user" type="text" autocapitalize="off" autocorrect="off" spellcheck="false">
+      <label class="k" for="f-domain">Domain:</label>
+      <input id="f-domain" type="text" autocapitalize="off" autocorrect="off" spellcheck="false">
+      <label class="k" for="f-password">Password:</label>
+      <input id="f-password" type="password">
+      <div class="hint" id="f-password-hint"></div>
+      <div class="wide" id="f-forget-row"><input id="f-forget" type="checkbox">
+        <label for="f-forget">Forget the saved password</label></div>
+      <div class="sep"></div>
+      <label class="k" for="f-size">Window:</label>
+      <div class="row size">
+        <select id="f-size" style="width:auto">
+          <option value="default">Default size</option>
+          <option value="custom">Size:</option>
+        </select>
+        <input id="f-width" type="number" min="100" max="16384" aria-label="Width">
+        <span>×</span>
+        <input id="f-height" type="number" min="100" max="16384" aria-label="Height">
+      </div>
+      <div class="wide"><input id="f-fullscreen" type="checkbox"><label for="f-fullscreen">Full screen</label></div>
+      <div class="wide"><input id="f-resize" type="checkbox">
+        <label for="f-resize">Resize the remote desktop with the window</label></div>
+      <div class="sep"></div>
+      <div class="wide"><input id="f-audio" type="checkbox"><label for="f-audio">Play sound here</label></div>
+      <div class="wide"><input id="f-clipboard" type="checkbox"><label for="f-clipboard">Share the clipboard</label></div>
+      <label class="k" for="f-cert">Certificate:</label>
+      <select id="f-cert">
+        <option value="default">As in the settings file</option>
+        <option value="verify">Check it</option>
+        <option value="trust">Accept any (self-signed at home)</option>
+      </select>
+    </div>
+    <div class="grid" id="pane-advanced" role="tabpanel" hidden></div>
+    </div>
+    <div class="foot">
+      <p class="error" id="edit-error" role="alert"></p>
+      <div class="buttons">
+        <button type="button" id="edit-cancel">Cancel</button>
+        <button type="submit" class="primary" id="edit-save">Save</button>
+      </div>
+    </div>
+  </form>
+</div>
+
+<div class="veil" id="delete-veil">
+  <form class="sheet" id="delete" role="alertdialog" aria-modal="true" aria-labelledby="delete-text">
+    <h2>Delete the connection?</h2>
+    <p id="delete-text"></p>
+    <div class="buttons">
+      <button type="button" id="delete-cancel">Cancel</button>
+      <button type="submit" class="danger" id="delete-ok">Delete</button>
+    </div>
+  </form>
+</div>
+
+<script>
+"use strict";
+// ---- logic (no DOM) ----
+const Logic = {
+  title(p) { return p.name || p.host; },
+  // "host", "host:port"; an IPv6 address only in brackets with a port
+  splitHost(text) {
+    const t = text.trim();
+    const m = /^([^:\s]+):(\d{1,5})$/.exec(t);
+    if (m) return { host: m[1], port: Number(m[2]) };
+    return { host: t, port: null };
+  },
+  // the line under a machine: its address, user, and state
+  subtitle(p) {
+    const addr = p.port && p.port !== 3389 ? p.host + ":" + p.port : p.host;
+    return p.user ? p.user + " @ " + addr : addr;
+  },
+  stateText(p) {
+    if (p.running) return "Connected";
+    if (p.error) return p.error;
+    return "";
+  },
+  // the status bar: [text, is it an error] for a machine; the totals
+  statusFor(p) {
+    const addr = Logic.subtitle(p);
+    if (p.running) return [Logic.title(p) + " \u2014 connected to " + addr, false];
+    if (p.error) return [Logic.title(p) + " \u2014 " + p.error, true];
+    return [Logic.title(p) + " \u2014 " + addr, false];
+  },
+  statusCount(profiles) {
+    const n = profiles.length, on = profiles.filter(p => p.running).length;
+    if (!n) return "";
+    return (n === 1 ? "1 connection" : n + " connections") + (on ? ", " + on + " connected" : "");
+  },
+  // the form's values as a profile for the host; {error} if they cannot be
+  formToProfile(v, base, table) {
+    const hp = Logic.splitHost(v.host || "");
+    if (!hp.host) return { error: "Enter the computer to connect to." };
+    let port = hp.port;
+    const portText = String(v.port || "").trim();
+    if (portText !== "") {
+      if (!/^\d+$/.test(portText)) return { error: "The port is a number from 1 to 65535." };
+      if (hp.port === null) port = Number(portText);
+    }
+    if (port === null) port = 3389;
+    if (port < 1 || port > 65535) return { error: "The port is a number from 1 to 65535." };
+    let width = 0, height = 0;
+    if (v.size === "custom") {
+      width = Number(v.width); height = Number(v.height);
+      if (!Number.isInteger(width) || !Number.isInteger(height) || width < 100 || height < 100 ||
+          width > 16384 || height > 16384)
+        return { error: "The window size is 100 to 16384 each way." };
+    }
+    const adv = Logic.formToAdvanced(v.advanced || {}, table);
+    if (adv.error) return { error: adv.error };
+    return { profile: {
+      id: base && base.id ? base.id : "",
+      name: (v.name || "").trim(), host: hp.host, port,
+      user: (v.user || "").trim(), domain: (v.domain || "").trim(),
+      width, height, fullscreen: !!v.fullscreen, audio: !!v.audio, clipboard: !!v.clipboard,
+      remote_resize: !!v.resize,
+      trust_any_cert: v.cert === "trust" ? true : v.cert === "verify" ? false : null,
+      advanced: adv.advanced,
+    } };
+  },
+  // the Advanced tab's values (key: text, codecs: an array of names) as the
+  // profile's advanced settings by the table; empty ones are the defaults
+  formToAdvanced(values, table) {
+    const out = {};
+    for (const s of table || []) {
+      let v = values[s.key];
+      if (s.kind === "codecs" && Array.isArray(v)) v = v.join(",");
+      v = String(v === undefined || v === null ? "" : v).trim();
+      if (v === "") continue;
+      if (s.kind === "number") {
+        if (v.toLowerCase() === "auto" && s.auto) v = "auto";
+        else if (!/^-?\d+$/.test(v) || Number(v) < s.min || Number(v) > s.max)
+          return { error: s.label + ": a whole number from " + s.min + " to " + s.max + (s.auto ? ", or auto" : "") + "." };
+        else v = String(Number(v));
+      } else if (s.kind === "choice") {
+        if (!s.choices.some(c => c[0] === v)) return { error: s.label + ": not one of the choices." };
+      } else if (s.kind === "switch") {
+        if (!s.choices.includes(v)) return { error: s.label + ": not one of the choices." };
+      }
+      out[s.key] = v;
+    }
+    return { advanced: out };
+  },
+  // how many advanced settings differ from the defaults
+  advancedCount(p) { return p && p.advanced ? Object.keys(p.advanced).length : 0; },
+  profileToForm(p) {
+    p = p || {};
+    return {
+      host: p.host || "", port: p.port && p.port !== 3389 ? String(p.port) : "", name: p.name || "",
+      user: p.user || "", domain: p.domain || "",
+      size: p.width && p.height ? "custom" : "default",
+      width: p.width ? String(p.width) : "1280", height: p.height ? String(p.height) : "800",
+      fullscreen: !!p.fullscreen, audio: p.audio !== false, clipboard: p.clipboard !== false,
+      resize: p.remote_resize !== false,
+      cert: p.trust_any_cert === true ? "trust" : p.trust_any_cert === false ? "verify" : "default",
+      advanced: Object.assign({}, p.advanced || {}),
+    };
+  },
+  // where a menu of size w x h opens for a click at x, y in a view of vw x vh
+  menuAt(x, y, w, h, vw, vh) {
+    return { left: Math.max(4, Math.min(x, vw - w - 4)), top: Math.max(4, Math.min(y, vh - h - 4)) };
+  },
+};
+if (typeof module !== "undefined") module.exports = Logic;
+
+// ---- the page ----
+if (typeof document !== "undefined") (function () {
+  const $ = id => document.getElementById(id);
+  const post = msg => window.urdpc_post && window.urdpc_post(JSON.stringify(msg));
+  let state = { view: "icons", profiles: [], writable: true, notice: "" };
+  let menuFor = null;    // the profile id of the open context menu
+  let editing = null;    // the profile being edited, {} for a new one, null: no form
+  let deleting = null;
+  let lastFocus = null;
+
+  const pcIcon = () => {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 48 48");
+    const add = (tag, attrs) => {
+      const e = document.createElementNS(ns, tag);
+      for (const k in attrs) e.setAttribute(k, attrs[k]);
+      svg.appendChild(e);
+    };
+    add("rect", { x: 4, y: 7, width: 40, height: 28, rx: 3, fill: "#2b6fd6" });
+    add("rect", { x: 7, y: 10, width: 34, height: 22, rx: 1.5, fill: "#7fb6ff" });
+    add("path", { d: "M7 26l9-8 7 6 5-4 13 10v2H7z", fill: "#cfe4ff", opacity: ".9" });
+    add("rect", { x: 20, y: 35, width: 8, height: 5, fill: "#8a8f98" });
+    add("rect", { x: 14, y: 40, width: 20, height: 3, rx: 1.5, fill: "#a7acb4" });
+    return svg;
+  };
+
+  let statusId = null;   // the machine shown in the status bar
+  function renderStatus() {
+    const p = statusId && state.profiles.find(q => q.id === statusId);
+    const t = $("status-text");
+    const [text, err] = p ? Logic.statusFor(p) : [state.writable ? "" : "Settings are read only", false];
+    t.textContent = text;
+    t.className = err ? "err" : "";
+    t.title = text;
+    $("status-count").textContent = Logic.statusCount(state.profiles);
+  }
+  const showStatus = id => { statusId = id; renderStatus(); };
+
+  function render() {
+    const main = $("machines");
+    const focused = document.activeElement && document.activeElement.dataset
+      ? document.activeElement.dataset.id : null;
+    main.textContent = "";
+    main.className = state.view === "list" ? "list" : "icons";
+    $("view-icons").setAttribute("aria-pressed", state.view !== "list");
+    $("view-list").setAttribute("aria-pressed", state.view === "list");
+    $("add").disabled = !state.writable;
+    $("notice").textContent = state.notice || "";
+    renderStatus();
+    if (!state.profiles.length) {
+      main.className = "";
+      const e = document.createElement("div");
+      e.className = "empty";
+      e.textContent = state.writable ? "No saved connections. Add one with +." : "No saved connections.";
+      main.appendChild(e);
+      return;
+    }
+    for (const p of state.profiles) {
+      const b = document.createElement("button");
+      b.className = "item" + (p.running ? " running" : "") + (p.error && !p.running ? " failed" : "");
+      b.dataset.id = p.id;
+      b.title = p.error && !p.running ? p.error : Logic.subtitle(p);
+      const pc = document.createElement("div");
+      pc.className = "pc";
+      pc.appendChild(pcIcon());
+      const dot = document.createElement("span");
+      dot.className = "dot";
+      pc.appendChild(dot);
+      b.appendChild(pc);
+      const text = document.createElement("div");
+      text.className = "text";
+      const name = document.createElement("div");
+      name.className = "name";
+      name.textContent = Logic.title(p);
+      text.appendChild(name);
+      const sub = document.createElement("div");
+      sub.className = "sub";
+      if (state.view === "list" || !(p.error && !p.running)) sub.textContent = Logic.subtitle(p);
+      else { sub.textContent = p.error; sub.classList.add("err"); }
+      text.appendChild(sub);
+      if (state.view === "icons") { b.appendChild(name); b.appendChild(sub); }
+      else b.appendChild(text);
+      if (state.view === "list") {
+        const st = document.createElement("div");
+        st.className = "state" + (p.error && !p.running ? " err" : "");
+        st.textContent = Logic.stateText(p);
+        b.appendChild(st);
+      }
+      b.addEventListener("mouseenter", () => showStatus(p.id));
+      b.addEventListener("mouseleave", () => showStatus(document.activeElement && document.activeElement.dataset
+        ? document.activeElement.dataset.id || null : null));
+      b.addEventListener("focus", () => showStatus(p.id));
+      b.addEventListener("blur", () => showStatus(null));
+      // connects, or brings a running connection to the front
+      b.addEventListener("click", () => { closeMenus(); post({ cmd: "connect", id: p.id }); });
+      b.addEventListener("contextmenu", e => { e.preventDefault(); e.stopPropagation(); openMenu(p, e.clientX, e.clientY, b); });
+      b.addEventListener("keydown", e => {
+        if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); askDelete(p); }
+        else if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+          e.preventDefault();
+          const r = b.getBoundingClientRect();
+          openMenu(p, r.left + 10, r.bottom - 6, b);
+        }
+      });
+      main.appendChild(b);
+      if (p.id === focused) b.focus();
+    }
+  }
+
+  function place(menu, x, y) {
+    menu.classList.add("open");
+    const at = Logic.menuAt(x, y, menu.offsetWidth, menu.offsetHeight, window.innerWidth, window.innerHeight);
+    menu.style.left = at.left + "px";
+    menu.style.top = at.top + "px";
+  }
+  function openMenu(p, x, y, item) {
+    closeMenus();
+    menuFor = p.id;
+    lastFocus = item;
+    item.classList.add("menu-open");
+    $("m-connect").textContent = p.running ? "Show" : "Connect";
+    $("m-disconnect").disabled = !p.running;
+    $("m-edit").disabled = !state.writable;
+    $("m-duplicate").disabled = !state.writable;
+    $("m-delete").disabled = !state.writable;
+    place($("menu"), x, y);
+    const first = [...$("menu").querySelectorAll("button")].find(b => !b.disabled);
+    if (first) first.focus();
+  }
+  function closeMenus() {
+    for (const m of document.querySelectorAll(".menu")) m.classList.remove("open");
+    for (const i of document.querySelectorAll(".menu-open")) i.classList.remove("menu-open");
+    menuFor = null;
+  }
+  const profileOf = id => state.profiles.find(p => p.id === id);
+  function menuAction(fn) {
+    return () => { const p = profileOf(menuFor); closeMenus(); if (p) fn(p); };
+  }
+  $("m-connect").addEventListener("click", menuAction(p => post({ cmd: "connect", id: p.id })));
+  $("m-disconnect").addEventListener("click", menuAction(p => post({ cmd: "disconnect", id: p.id })));
+  $("m-edit").addEventListener("click", menuAction(p => openEdit(p)));
+  $("m-duplicate").addEventListener("click", menuAction(p => post({ cmd: "duplicate", id: p.id })));
+  $("m-delete").addEventListener("click", menuAction(p => askDelete(p)));
+  $("mb-add").addEventListener("click", () => { closeMenus(); openEdit(null); });
+  $("mb-icons").addEventListener("click", () => { closeMenus(); post({ cmd: "view", mode: "icons" }); });
+  $("mb-list").addEventListener("click", () => { closeMenus(); post({ cmd: "view", mode: "list" }); });
+  $("machines").addEventListener("contextmenu", e => {
+    e.preventDefault();
+    closeMenus();
+    $("mb-add").disabled = !state.writable;
+    place($("menu-bg"), e.clientX, e.clientY);
+  });
+  document.addEventListener("contextmenu", e => e.preventDefault());
+  document.addEventListener("mousedown", e => { if (!e.target.closest(".menu")) closeMenus(); });
+  window.addEventListener("blur", closeMenus);
+  window.addEventListener("resize", closeMenus);
+  // arrow keys inside a menu
+  for (const m of document.querySelectorAll(".menu"))
+    m.addEventListener("keydown", e => {
+      const items = [...m.querySelectorAll("button")].filter(b => !b.disabled);
+      const i = items.indexOf(document.activeElement);
+      if (e.key === "ArrowDown") { e.preventDefault(); items[(i + 1) % items.length].focus(); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
+      else if (e.key === "Escape") { e.preventDefault(); closeMenus(); if (lastFocus) lastFocus.focus(); }
+    });
+
+  $("add").addEventListener("click", () => openEdit(null));
+  $("view-icons").addEventListener("click", () => post({ cmd: "view", mode: "icons" }));
+  $("view-list").addEventListener("click", () => post({ cmd: "view", mode: "list" }));
+
+  // ---- the settings form ----
+  const fields = ["host", "port", "name", "user", "domain", "size", "width", "height", "fullscreen", "audio",
+                  "clipboard", "resize", "cert"];
+  function sizeEnabled() {
+    const custom = $("f-size").value === "custom";
+    $("f-width").disabled = $("f-height").disabled = !custom;
+  }
+  $("f-size").addEventListener("change", sizeEnabled);
+  // ---- the Advanced tab: built from the host's table ----
+  function showTab(name) {
+    for (const t of ["general", "advanced"]) {
+      $("tab-" + t).setAttribute("aria-selected", t === name);
+      $("pane-" + t).hidden = t !== name;
+    }
+    document.querySelector("#edit .body").scrollTop = 0;
+  }
+  $("tab-general").addEventListener("click", () => showTab("general"));
+  $("tab-advanced").addEventListener("click", () => showTab("advanced"));
+  function advancedTabLabel(n) { $("tab-advanced").textContent = n ? "Advanced (" + n + ")" : "Advanced"; }
+  function buildAdvanced(values) {
+    const pane = $("pane-advanced");
+    pane.textContent = "";
+    let group = null;
+    const el = (tag, props) => Object.assign(document.createElement(tag), props || {});
+    for (const s of state.advanced_settings || []) {
+      if (s.group !== group) {
+        group = s.group;
+        pane.appendChild(el("div", { className: "group", textContent: group }));
+      }
+      const id = "a-" + s.key;
+      const label = el("label", { className: "k", textContent: s.label + ":", htmlFor: id });
+      pane.appendChild(label);
+      const v = values[s.key] || "";
+      let input;
+      if (s.kind === "codecs") {
+        input = el("div", { className: "codecs", id });
+        const on = v ? v.split(",") : [];
+        for (const c of s.choices) {
+          const l = el("label");
+          const cb = el("input", { type: "checkbox", value: c, checked: on.includes(c) });
+          cb.dataset.codec = s.key;
+          l.appendChild(cb);
+          l.appendChild(document.createTextNode(c));
+          input.appendChild(l);
+        }
+      } else if (s.kind === "number") {
+        input = el("input", { type: "text", id, value: v, placeholder: s.auto ? "auto" : "default",
+                              inputMode: "numeric", spellcheck: false });
+        input.style.width = "90px";
+      } else {
+        input = el("select", { id });
+        input.appendChild(el("option", { value: "", textContent: "Default" }));
+        const choices = s.kind === "switch" ? s.choices.map(c => [c, c === "on" ? "On" : "Off"]) : s.choices;
+        for (const [val, text] of choices) input.appendChild(el("option", { value: val, textContent: text }));
+        input.value = v;
+      }
+      pane.appendChild(input);
+      if (s.hint) pane.appendChild(el("div", { className: "hint", textContent: s.hint }));
+    }
+    const reset = el("button", { type: "button", className: "reset", textContent: "Reset all to defaults" });
+    reset.addEventListener("click", () => { buildAdvanced({}); advancedTabLabel(0); });
+    pane.appendChild(reset);
+  }
+  function readAdvanced() {
+    const v = {};
+    for (const s of state.advanced_settings || []) {
+      if (s.kind === "codecs")
+        v[s.key] = [...document.querySelectorAll("input[data-codec='" + s.key + "']")].filter(c => c.checked).map(c => c.value);
+      else v[s.key] = $("a-" + s.key).value;
+    }
+    return v;
+  }
+
+  function openEdit(p) {
+    closeMenus();
+    if (!state.writable) return;
+    lastFocus = document.activeElement;
+    editing = p || {};
+    $("edit-title").textContent = p ? "Settings of " + Logic.title(p) : "New connection";
+    const v = Logic.profileToForm(p);
+    for (const f of fields) {
+      const e = $("f-" + f);
+      if (e.type === "checkbox") e.checked = v[f]; else e.value = v[f];
+    }
+    $("f-password").value = "";
+    $("f-forget").checked = false;
+    const saved = p && p.has_password;
+    $("f-password").placeholder = saved ? "saved (type to change)" : "asked when connecting";
+    $("f-password-hint").textContent = p && p.running ? "Changes apply from the next connection." : "";
+    $("f-forget-row").style.display = saved ? "" : "none";
+    $("edit-error").textContent = "";
+    $("edit-save").disabled = false;
+    buildAdvanced(v.advanced);
+    advancedTabLabel(Logic.advancedCount(p));
+    showTab("general");
+    sizeEnabled();
+    $("edit-veil").classList.add("open");
+    $("f-host").focus();
+  }
+  function closeEdit() {
+    editing = null;
+    $("edit-veil").classList.remove("open");
+    if (lastFocus && document.contains(lastFocus)) lastFocus.focus();
+  }
+  $("edit-cancel").addEventListener("click", closeEdit);
+  $("edit").addEventListener("submit", e => {
+    e.preventDefault();
+    const v = {};
+    for (const f of fields) {
+      const el = $("f-" + f);
+      v[f] = el.type === "checkbox" ? el.checked : el.value;
+    }
+    v.advanced = readAdvanced();
+    const r = Logic.formToProfile(v, editing, state.advanced_settings);
+    if (r.error) { $("edit-error").textContent = r.error; return; }
+    $("edit-error").textContent = "";
+    post({ cmd: "save", profile: r.profile, password: $("f-password").value, forget_password: $("f-forget").checked });
+  });
+
+  // ---- deleting ----
+  function askDelete(p) {
+    closeMenus();
+    if (!state.writable) return;
+    lastFocus = document.activeElement;
+    deleting = p.id;
+    $("delete-text").textContent = "“" + Logic.title(p) + "” is removed from the list" +
+      (p.running ? " and disconnected" : "") + (p.has_password ? ", with its saved password." : ".");
+    $("delete-veil").classList.add("open");
+    $("delete-cancel").focus();
+  }
+  function closeDelete() {
+    deleting = null;
+    $("delete-veil").classList.remove("open");
+    if (lastFocus && document.contains(lastFocus)) lastFocus.focus();
+  }
+  $("delete-cancel").addEventListener("click", closeDelete);
+  $("delete").addEventListener("submit", e => {
+    e.preventDefault();
+    if (deleting) post({ cmd: "delete", id: deleting });
+    closeDelete();
+  });
+
+  // modal: Escape closes, Tab stays inside, clicks outside do nothing
+  document.addEventListener("keydown", e => {
+    const open = document.querySelector(".veil.open");
+    if (!open) return;
+    if (e.key === "Escape") { e.preventDefault(); open.id === "edit-veil" ? closeEdit() : closeDelete(); return; }
+    if (e.key === "Tab") {
+      const els = [...open.querySelectorAll("input,select,button")].filter(x => !x.disabled && x.offsetParent);
+      if (!els.length) return;
+      const i = els.indexOf(document.activeElement);
+      if (e.shiftKey && i <= 0) { e.preventDefault(); els[els.length - 1].focus(); }
+      else if (!e.shiftKey && i === els.length - 1) { e.preventDefault(); els[0].focus(); }
+    }
+  });
+
+  // ---- from the host ----
+  window.urdpc_receive = text => {
+    let m;
+    try { m = JSON.parse(text); } catch (err) { return; }
+    if (m.type === "state") {
+      state = m;
+      render();
+      if (deleting && !profileOf(deleting)) closeDelete();
+    } else if (m.type === "saved") {
+      if (editing) closeEdit();
+    } else if (m.type === "form_error") {
+      if (editing) $("edit-error").textContent = m.text;
+    }
+  };
+  render();
+  post({ cmd: "ready" });
+})();
+</script>
+</body>
+</html>

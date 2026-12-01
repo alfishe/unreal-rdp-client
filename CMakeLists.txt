@@ -1,0 +1,505 @@
+cmake_minimum_required(VERSION 3.20)
+# macOS: the oldest system the app runs on (Info.plist's LSMinimumSystemVersion
+# says the same); without it the binary needs the building Mac's
+set(CMAKE_OSX_DEPLOYMENT_TARGET 14.0 CACHE STRING "Oldest macOS to run on (CADisplayLink)")
+project(unreal-rdp-client VERSION 0.1.0 LANGUAGES C CXX)
+if(APPLE)
+    enable_language(OBJCXX)  # the web view host of the dialogs
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+# Without a build type CMake compiles without optimisation; a client that
+# decodes 4K at 120 fps must not be built that way by accident.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
+
+option(URDPC_BUILD_TOOLS "Build urdpc-probe" ON)
+option(URDPC_BUILD_TESTS "Build unit tests" ON)
+option(URDPC_FUZZ "Build libFuzzer targets (clang)" OFF)
+option(URDPC_SANITIZE "Build with AddressSanitizer and UBSan" OFF)
+# AAC through Fraunhofer FDK AAC (3rdparty/fdk-aac). Its license is not compatible with the GPL:
+# a binary built with it may not be distributed. Off: no AAC, the other sound formats stay.
+option(URDPC_FDK_AAC "AAC sound (Fraunhofer FDK AAC, not GPL compatible)" OFF)
+option(URDPC_TSAN "Build with ThreadSanitizer (not with URDPC_SANITIZE)" OFF)
+# the application decodes with the platform's decoder or OpenH264 (every platform)
+if(NOT URDPC_FUZZ)
+    set(URDPC_APP_DEFAULT ON)
+else()
+    set(URDPC_APP_DEFAULT OFF)
+endif()
+option(URDPC_BUILD_APP "Build the urdpc application (SDL3, vendored)" ${URDPC_APP_DEFAULT})
+
+# (C and C++ only: NASM takes no such options, OpenH264's x86 routines)
+if(URDPC_SANITIZE OR URDPC_FUZZ)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-fsanitize=address,undefined;-fno-omit-frame-pointer;-fno-sanitize-recover=undefined>")
+    add_link_options(-fsanitize=address,undefined)
+endif()
+if(URDPC_TSAN)
+    if(URDPC_SANITIZE OR URDPC_FUZZ)
+        message(FATAL_ERROR "URDPC_TSAN does not go with URDPC_SANITIZE or URDPC_FUZZ")
+    endif()
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-fsanitize=thread;-fno-omit-frame-pointer>")
+    add_link_options(-fsanitize=thread)
+endif()
+if(URDPC_FUZZ)
+    # instrument everything so the fuzzer sees coverage in the libraries too
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-fsanitize=fuzzer-no-link>")
+endif()
+
+# ---- vendored mbedTLS (static, default configuration) ----
+file(GLOB MBEDTLS_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/mbedtls/library/*.c)
+add_library(urdpc_mbedtls STATIC ${MBEDTLS_SOURCES})
+target_include_directories(urdpc_mbedtls SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/mbedtls/include)
+target_include_directories(urdpc_mbedtls PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/mbedtls/library)
+if(MSVC)
+    target_compile_options(urdpc_mbedtls PRIVATE /W0)
+    target_link_libraries(urdpc_mbedtls PUBLIC bcrypt)
+else()
+    target_compile_options(urdpc_mbedtls PRIVATE -w)
+endif()
+
+set(URDPC_WARNINGS)
+if(MSVC)
+    set(URDPC_WARNINGS /W4)
+else()
+    set(URDPC_WARNINGS -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
+endif()
+
+# ---- protocol core: no I/O, no platform code ----
+add_library(urdpc_proto STATIC
+    src/proto/buffer.cpp
+    src/proto/x224.cpp
+    src/proto/mcs.cpp
+    src/proto/rdp.cpp
+    src/proto/fastpath.cpp
+    src/proto/dvc.cpp
+    src/proto/zgfx.cpp
+    src/proto/gfx.cpp
+    src/proto/disp.cpp
+    src/proto/rdpsnd.cpp
+    src/proto/audio_codec.cpp
+    src/proto/audio_codec_ext.cpp
+    src/proto/clip_formats.cpp
+    src/proto/cliprdr.cpp
+    src/client/rdp_client.cpp)
+target_include_directories(urdpc_proto PUBLIC src)
+# sound codecs, vendored (3rdparty/README.md)
+include(3rdparty/audio_codecs.cmake)
+# clipboard images (stb, vendored)
+include(3rdparty/stb.cmake)
+target_link_libraries(urdpc_proto PUBLIC urdp3p_opus urdp3p_minimp3 urdp3p_stb)
+if(URDPC_FDK_AAC)
+    target_link_libraries(urdpc_proto PUBLIC urdp3p_fdkaac)
+    target_compile_definitions(urdpc_proto PUBLIC URDPC_AAC=1)
+endif()
+target_compile_options(urdpc_proto PRIVATE ${URDPC_WARNINGS})
+
+# ---- codec helpers: platform-free parts of the decoders ----
+add_library(urdpc_codec STATIC
+    src/codec/avc444.cpp
+    src/codec/h264.cpp
+    src/codec/h264_dpb.cpp
+    src/codec/h264_syntax.cpp)
+target_link_libraries(urdpc_codec PUBLIC urdpc_proto)
+target_compile_options(urdpc_codec PRIVATE ${URDPC_WARNINGS})
+
+# ---- pages of the web dialogs, embedded ----
+file(READ src/app/ui/login.html URDPC_LOGIN_HTML)
+file(READ src/app/ui/manager.html URDPC_MANAGER_HTML)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/app/ui/login.html src/app/ui/manager.html)
+configure_file(src/app/web_pages.cpp.in ${CMAKE_CURRENT_BINARY_DIR}/generated/web_pages.cpp @ONLY)
+
+# ---- platform-free parts of the application ----
+add_library(urdpc_appcore STATIC
+    src/app/keymap.cpp
+    src/app/resize_policy.cpp
+    src/app/texture_cache.cpp
+    src/app/bitrate.cpp
+    src/app/options.cpp
+    src/app/config.cpp
+    src/app/known_hosts.cpp
+    src/app/credentials.cpp
+    src/app/flat_json.cpp
+    src/app/json.cpp
+    src/app/private_file.cpp
+    src/app/profiles.cpp
+    src/app/manager.cpp
+    src/app/login.cpp
+    src/app/av_sync.cpp
+    ${CMAKE_CURRENT_BINARY_DIR}/generated/web_pages.cpp
+    src/app/sdl_hints.cpp)
+if(NOT WIN32)
+    # the clipboard shared with the server (POSIX file system calls)
+    target_sources(urdpc_appcore PRIVATE src/app/clip_sync.cpp src/app/launcher_posix.cpp)
+endif()
+target_link_libraries(urdpc_appcore PUBLIC urdpc_proto)
+# the present core: portable, no graphics API, no transport
+add_library(urdpc_present STATIC src/present/low_latency_pacer.cpp)
+target_include_directories(urdpc_present PUBLIC src)
+target_compile_options(urdpc_present PRIVATE ${URDPC_WARNINGS})
+# SDL headers only (hint names), no SDL library
+target_include_directories(urdpc_appcore SYSTEM PRIVATE 3rdparty/SDL/include)
+target_compile_options(urdpc_appcore PRIVATE ${URDPC_WARNINGS})
+
+# ---- native transport: TCP + TLS ----
+add_library(urdpc_net STATIC
+    src/net/socket.cpp
+    src/net/tls.cpp
+    src/client/native_connection.cpp)
+target_link_libraries(urdpc_net PUBLIC urdpc_proto urdpc_mbedtls)
+target_compile_options(urdpc_net PRIVATE ${URDPC_WARNINGS})
+if(WIN32)
+    target_link_libraries(urdpc_net PUBLIC ws2_32)
+endif()
+
+find_package(Threads REQUIRED)
+
+if(URDPC_BUILD_TOOLS)
+    add_executable(urdpc-probe tools/probe.cpp)
+    add_executable(urdpc-avc444-split tools/avc444_split.cpp)
+    target_link_libraries(urdpc-avc444-split PRIVATE urdpc_codec)
+    target_compile_options(urdpc-avc444-split PRIVATE ${URDPC_WARNINGS})
+    target_include_directories(urdpc-avc444-split PRIVATE tests)
+    target_link_libraries(urdpc-probe PRIVATE urdpc_net urdpc_appcore Threads::Threads)
+    target_compile_options(urdpc-probe PRIVATE ${URDPC_WARNINGS})
+    if(APPLE)
+        # --decode: the platform decoder, as in urdpc
+        target_sources(urdpc-probe PRIVATE src/app/vt_decoder.cpp)
+        target_link_libraries(urdpc-probe PRIVATE urdpc_codec "-framework VideoToolbox" "-framework IOSurface"
+                                                  "-framework CoreMedia" "-framework CoreVideo" "-framework CoreFoundation")
+        target_compile_definitions(urdpc-probe PRIVATE URDPC_PROBE_DECODE)
+    endif()
+endif()
+
+if(URDPC_BUILD_APP)
+    # vendored SDL3, static, only what a remote desktop client needs
+    set(SDL_SHARED OFF)
+    set(SDL_STATIC ON)
+    set(SDL_TEST_LIBRARY OFF)
+    set(SDL_TESTS OFF)
+    set(SDL_EXAMPLES OFF)
+    set(SDL_INSTALL OFF)
+    set(SDL_UNINSTALL OFF)
+    set(SDL_CAMERA OFF)
+    set(SDL_DIALOG OFF)
+    set(SDL_GPU OFF)
+    add_subdirectory(3rdparty/SDL EXCLUDE_FROM_ALL SYSTEM)
+
+    include(3rdparty/openh264.cmake)
+    include(3rdparty/ffmpeg.cmake)
+    # the decoders: OpenH264 everywhere, FFmpeg's (loaded at run time) where it builds,
+    # the platform's hardware one where there is one
+    add_library(urdpc_decode STATIC src/app/openh264_decoder.cpp src/app/lavc_decoder.cpp
+                                    src/app/avc444_combiner_cpu.cpp)
+    target_link_libraries(urdpc_decode PUBLIC urdpc_codec urdpc_present Threads::Threads PRIVATE urdp3p_openh264
+                                              ${CMAKE_DL_LIBS})
+    target_compile_options(urdpc_decode PRIVATE ${URDPC_WARNINGS})
+    if(URDPC_LAVC_TARGET)
+        # built with whatever decodes, found next to it at run time
+        add_dependencies(urdpc_decode ${URDPC_LAVC_TARGET})
+    endif()
+    if(APPLE)
+        target_sources(urdpc_decode PRIVATE src/app/vt_decoder.cpp src/app/sw_surfaces_apple.mm
+                                            src/app/avc444_combiner_apple.mm)
+        set_source_files_properties(src/app/sw_surfaces_apple.mm src/app/avc444_combiner_apple.mm
+                                    PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        target_link_libraries(urdpc_decode PUBLIC "-framework VideoToolbox" "-framework IOSurface" "-framework Metal"
+                                                  "-framework CoreMedia" "-framework CoreVideo" "-framework CoreFoundation"
+                                                  "-framework Foundation")
+    else()
+        target_sources(urdpc_decode PRIVATE src/app/sw_surfaces_none.cpp src/app/avc444_combiner_none.cpp)
+        if(UNIX)
+            # NVDEC and VA-API: the NVIDIA driver's libraries and libva are loaded at run time, nothing linked
+            target_sources(urdpc_decode PRIVATE src/app/platform_decoder_linux.cpp src/app/nvdec_decoder.cpp
+                                                src/app/vaapi_decoder.cpp)
+            target_include_directories(urdpc_decode SYSTEM PRIVATE 3rdparty/nv-codec-headers/include
+                                                                   3rdparty/libva-headers/include)
+            target_link_libraries(urdpc_decode PRIVATE ${CMAKE_DL_LIBS})
+        else()
+            target_sources(urdpc_decode PRIVATE src/app/platform_decoder_none.cpp)
+        endif()
+    endif()
+
+    # the sound output; macOS: an output AudioUnit (SDL's static library brings the frameworks)
+    set(URDPC_AUDIO_SOURCES src/app/audio_player.cpp)
+    if(APPLE)
+        list(APPEND URDPC_AUDIO_SOURCES src/app/audio_output_apple.cpp)
+    endif()
+    set(URDPC_APP_SOURCES
+        src/app/main.cpp
+        ${URDPC_AUDIO_SOURCES}
+        src/app/session.cpp
+        src/app/decode_pool.cpp
+        src/app/picture_texture.cpp
+        src/app/sdl_presenter.cpp)
+    if(APPLE)
+        list(APPEND URDPC_APP_SOURCES src/app/picture_texture_apple.cpp
+                                      src/app/web_dialog_apple.mm src/app/system_clipboard_apple.mm
+                                      src/app/metal_presenter.mm src/app/layer_tree_apple.mm
+                                      src/app/metal_draw_apple.mm)
+    else()
+        list(APPEND URDPC_APP_SOURCES src/app/picture_texture_none.cpp
+                                      src/app/system_clipboard_sdl.cpp src/app/native_presenter_none.cpp)
+        if(UNIX)
+            # WebKitGTK, loaded at run time if installed (no build dependency)
+            list(APPEND URDPC_APP_SOURCES src/app/web_dialog_gtk.cpp)
+        else()
+            list(APPEND URDPC_APP_SOURCES src/app/web_dialog_none.cpp)
+        endif()
+    endif()
+    if(URDPC_BUILD_TOOLS)
+        add_executable(urdpc-decode-bench tools/decode_bench.cpp)
+        target_link_libraries(urdpc-decode-bench PRIVATE urdpc_decode)
+        target_compile_options(urdpc-decode-bench PRIVATE ${URDPC_WARNINGS})
+    endif()
+    add_executable(urdpc MACOSX_BUNDLE ${URDPC_APP_SOURCES})
+    target_link_libraries(urdpc PRIVATE urdpc_net urdpc_codec urdpc_appcore urdpc_present urdpc_decode
+                                        SDL3::SDL3-static Threads::Threads ${CMAKE_DL_LIBS})
+    target_compile_options(urdpc PRIVATE ${URDPC_WARNINGS})
+    if(APPLE)
+        target_link_libraries(urdpc PRIVATE "-framework AppKit" "-framework WebKit" "-framework Metal" "-framework QuartzCore")
+        set_source_files_properties(src/app/web_dialog_apple.mm src/app/system_clipboard_apple.mm src/app/metal_presenter.mm
+                                    src/app/layer_tree_apple.mm src/app/metal_draw_apple.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        set_target_properties(urdpc PROPERTIES
+            MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/src/app/Info.plist.in
+            MACOSX_BUNDLE_BUNDLE_NAME urdpc
+            MACOSX_BUNDLE_GUI_IDENTIFIER org.unreal-rdp.urdpc
+            MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
+            MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION})
+        if(URDPC_LAVC_TARGET)
+            add_custom_command(TARGET urdpc POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_BUNDLE_CONTENT_DIR:urdpc>/Frameworks
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:${URDPC_LAVC_TARGET}>
+                        $<TARGET_BUNDLE_CONTENT_DIR:urdpc>/Frameworks/)
+        endif()
+    endif()
+endif()
+
+if(URDPC_BUILD_TESTS)
+    enable_testing()
+    foreach(t buffer x224 mcs rdp fastpath dvc zgfx gfx disp rdpsnd audio_codec clip_formats cliprdr h264 avc444 rdp_client)
+        add_executable(test_${t} tests/test_${t}.cpp)
+        target_link_libraries(test_${t} PRIVATE urdpc_codec)
+        target_include_directories(test_${t} PRIVATE tests)
+        add_test(NAME ${t} COMMAND test_${t})
+    endforeach()
+    target_compile_definitions(test_audio_codec PRIVATE URDPC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+    add_executable(test_tls tests/test_tls.cpp)
+    target_link_libraries(test_tls PRIVATE urdpc_net)
+    target_include_directories(test_tls PRIVATE tests src)
+    add_test(NAME tls COMMAND test_tls)
+    # an optimised build unless asked for Debug
+    add_executable(test_build_type tests/test_build_type.cpp)
+    target_compile_definitions(test_build_type PRIVATE URDPC_BUILD_TYPE="${CMAKE_BUILD_TYPE}")
+    add_test(NAME build_type COMMAND test_build_type)
+    # needs only the SDL scancode header, not the library
+    add_executable(test_app_core tests/test_app_core.cpp)
+    target_link_libraries(test_app_core PRIVATE urdpc_appcore)
+    target_include_directories(test_app_core PRIVATE tests)
+    target_include_directories(test_app_core SYSTEM PRIVATE 3rdparty/SDL/include)
+    add_test(NAME app_core COMMAND test_app_core)
+    add_executable(test_present_core tests/test_present_core.cpp)
+    target_link_libraries(test_present_core PRIVATE urdpc_present urdpc_proto)
+    target_include_directories(test_present_core PRIVATE tests)
+    add_test(NAME present_core COMMAND test_present_core)
+    add_executable(test_arrival_jitter tests/test_arrival_jitter.cpp)
+    target_include_directories(test_arrival_jitter PRIVATE tests src)
+    add_test(NAME arrival_jitter COMMAND test_arrival_jitter)
+    add_executable(test_frame_sync tests/test_frame_sync.cpp)
+    target_include_directories(test_frame_sync PRIVATE tests src)
+    add_test(NAME frame_sync COMMAND test_frame_sync)
+    add_executable(test_precise_waker tests/test_precise_waker.cpp)
+    target_include_directories(test_precise_waker PRIVATE tests src)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_precise_waker PRIVATE Threads::Threads)
+    add_test(NAME precise_waker COMMAND test_precise_waker)
+    add_executable(test_present_handoff tests/test_present_handoff.cpp)
+    target_include_directories(test_present_handoff PRIVATE tests src)
+    target_link_libraries(test_present_handoff PRIVATE Threads::Threads)
+    add_test(NAME present_handoff COMMAND test_present_handoff)
+    add_executable(test_manager tests/test_manager.cpp)
+    target_link_libraries(test_manager PRIVATE urdpc_appcore)
+    target_include_directories(test_manager PRIVATE tests)
+    add_test(NAME manager COMMAND test_manager)
+    # the logic of the manager's page, where node is installed
+    find_program(URDPC_NODE node)
+    if(URDPC_NODE)
+        add_test(NAME manager_page COMMAND ${URDPC_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_manager_page.js
+                                           ${CMAKE_CURRENT_SOURCE_DIR}/src/app/ui/manager.html)
+    endif()
+    if(NOT WIN32)
+        add_executable(test_clip_sync tests/test_clip_sync.cpp)
+        target_link_libraries(test_clip_sync PRIVATE urdpc_appcore Threads::Threads)
+        target_include_directories(test_clip_sync PRIVATE tests)
+        add_test(NAME clip_sync COMMAND test_clip_sync)
+    endif()
+    if(URDPC_BUILD_APP)
+        # real time on SDL's dummy output, no device needed
+        add_executable(test_audio_player tests/test_audio_player.cpp ${URDPC_AUDIO_SOURCES})
+        target_link_libraries(test_audio_player PRIVATE urdpc_appcore SDL3::SDL3-static)
+        target_include_directories(test_audio_player PRIVATE tests)
+        add_test(NAME audio_player COMMAND test_audio_player)
+        if(APPLE)
+            add_executable(test_audio_output_apple tests/test_audio_output_apple.cpp src/app/audio_output_apple.cpp)
+            target_link_libraries(test_audio_output_apple PRIVATE SDL3::SDL3-static)
+            target_include_directories(test_audio_output_apple PRIVATE tests src)
+            add_test(NAME audio_output_apple COMMAND test_audio_output_apple)
+        endif()
+        if(NOT WIN32)
+            # the clipboard through SDL's (Linux's system clipboard); on SDL's
+            # dummy video everywhere, against xclip on X11 where there are both
+            add_executable(test_system_clipboard_sdl tests/test_system_clipboard_sdl.cpp src/app/system_clipboard_sdl.cpp)
+            target_link_libraries(test_system_clipboard_sdl PRIVATE urdpc_appcore SDL3::SDL3-static Threads::Threads)
+            target_include_directories(test_system_clipboard_sdl PRIVATE tests)
+            target_compile_options(test_system_clipboard_sdl PRIVATE ${URDPC_WARNINGS})
+            add_test(NAME system_clipboard_sdl COMMAND test_system_clipboard_sdl)
+            find_program(URDPC_XVFB_RUN xvfb-run)
+            find_program(URDPC_XCLIP xclip)
+            if(URDPC_XVFB_RUN AND URDPC_XCLIP AND NOT APPLE)
+                add_test(NAME system_clipboard_x11
+                         COMMAND ${URDPC_XVFB_RUN} -a $<TARGET_FILE:test_system_clipboard_sdl> --x11)
+            endif()
+            if(NOT APPLE)
+                # the login dialog in WebKitGTK; skipped where it is not installed
+                add_executable(test_web_dialog_gtk tests/test_web_dialog_gtk.cpp src/app/web_dialog_gtk.cpp)
+                target_link_libraries(test_web_dialog_gtk PRIVATE urdpc_appcore ${CMAKE_DL_LIBS})
+                target_include_directories(test_web_dialog_gtk PRIVATE tests)
+                target_compile_options(test_web_dialog_gtk PRIVATE ${URDPC_WARNINGS})
+                if(URDPC_XVFB_RUN)
+                    add_test(NAME web_dialog_gtk COMMAND ${URDPC_XVFB_RUN} -a $<TARGET_FILE:test_web_dialog_gtk>)
+                    # no accessibility bridge: under Xvfb the AT-SPI bus may not answer, and
+                    # WebKitGTK 2.52 then crashes registering the page with it
+                    set_tests_properties(web_dialog_gtk PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT NO_AT_BRIDGE=1)
+                endif()
+            endif()
+        endif()
+        add_executable(test_openh264_decoder tests/test_openh264_decoder.cpp)
+        target_link_libraries(test_openh264_decoder PRIVATE urdpc_decode)
+        target_include_directories(test_openh264_decoder PRIVATE tests)
+        target_compile_definitions(test_openh264_decoder PRIVATE URDPC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+        add_test(NAME openh264_decoder COMMAND test_openh264_decoder)
+        if(UNIX AND NOT APPLE)
+            # NVDEC and VA-API against OpenH264 on the same streams; skipped without their GPUs
+            add_executable(test_linux_hw_decoders tests/test_linux_hw_decoders.cpp)
+            target_link_libraries(test_linux_hw_decoders PRIVATE urdpc_decode)
+            target_include_directories(test_linux_hw_decoders PRIVATE tests)
+            target_compile_definitions(test_linux_hw_decoders PRIVATE URDPC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+            add_test(NAME linux_hw_decoders COMMAND test_linux_hw_decoders)
+            # a driver may hang in vaSyncSurface (seen with nvidia-vaapi-driver while
+            # another process used the GPU): fail instead of blocking ctest
+            set_tests_properties(linux_hw_decoders PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+        endif()
+        add_executable(test_openh264_simd tests/test_openh264_simd.cpp)
+        target_link_libraries(test_openh264_simd PRIVATE urdp3p_openh264 urdpc_proto)
+        target_include_directories(test_openh264_simd PRIVATE tests
+            3rdparty/openh264/codec/api/wels 3rdparty/openh264/codec/common/inc
+            3rdparty/openh264/codec/decoder/core/inc 3rdparty/openh264/codec/decoder/plus/inc)
+        add_test(NAME openh264_simd COMMAND test_openh264_simd)
+        # the pool with the real decoders, every mode and pool size
+        add_executable(test_decode_pool_streams tests/test_decode_pool_streams.cpp src/app/decode_pool.cpp)
+        target_link_libraries(test_decode_pool_streams PRIVATE urdpc_decode Threads::Threads)
+        target_include_directories(test_decode_pool_streams PRIVATE tests)
+        target_compile_definitions(test_decode_pool_streams PRIVATE
+            URDPC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+        add_test(NAME decode_pool_streams COMMAND test_decode_pool_streams)
+        # the session with a fake decoder: every platform
+        add_executable(test_session tests/test_session.cpp src/app/session.cpp src/app/decode_pool.cpp
+                       ${URDPC_AUDIO_SOURCES})
+        target_link_libraries(test_session PRIVATE urdpc_appcore SDL3::SDL3-static Threads::Threads)
+        target_include_directories(test_session PRIVATE tests)
+        add_test(NAME session COMMAND test_session)
+        add_executable(test_decode_pool tests/test_decode_pool.cpp src/app/decode_pool.cpp)
+        target_link_libraries(test_decode_pool PRIVATE urdpc_appcore Threads::Threads)
+        target_include_directories(test_decode_pool PRIVATE tests)
+        add_test(NAME decode_pool COMMAND test_decode_pool)
+        # AVC444's two views combined on the CPU, against the CPU reference
+        add_executable(test_avc444_combine_cpu tests/test_avc444_combine_cpu.cpp)
+        target_link_libraries(test_avc444_combine_cpu PRIVATE urdpc_decode)
+        target_include_directories(test_avc444_combine_cpu PRIVATE tests)
+        target_compile_definitions(test_avc444_combine_cpu PRIVATE URDPC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+        add_test(NAME avc444_combine_cpu COMMAND test_avc444_combine_cpu)
+        # FFmpeg's decoder against OpenH264: every platform its library builds on
+        add_executable(test_lavc_decoder tests/test_lavc_decoder.cpp)
+        target_link_libraries(test_lavc_decoder PRIVATE urdpc_decode)
+        target_include_directories(test_lavc_decoder PRIVATE tests)
+        target_compile_definitions(test_lavc_decoder PRIVATE URDPC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data"
+                                   $<$<BOOL:${URDPC_LAVC_TARGET}>:URDPC_LAVC_BUILT>)
+        add_test(NAME lavc_decoder COMMAND test_lavc_decoder)
+        set_tests_properties(lavc_decoder PROPERTIES SKIP_RETURN_CODE 77)
+        # H.264 syntax and the decoded picture buffer VA-API is driven with: every platform
+        add_executable(test_h264_dpb tests/test_h264_dpb.cpp)
+        target_link_libraries(test_h264_dpb PRIVATE urdpc_codec)
+        target_include_directories(test_h264_dpb PRIVATE tests)
+        target_compile_definitions(test_h264_dpb PRIVATE URDPC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+        add_test(NAME h264_dpb COMMAND test_h264_dpb)
+    endif()
+    if(APPLE)
+        # on a private pasteboard, never the user's
+        add_executable(test_system_clipboard_apple tests/test_system_clipboard_apple.mm src/app/system_clipboard_apple.mm)
+        target_link_libraries(test_system_clipboard_apple PRIVATE urdpc_appcore "-framework AppKit")
+        target_include_directories(test_system_clipboard_apple PRIVATE tests)
+        target_compile_options(test_system_clipboard_apple PRIVATE -fobjc-arc)
+        add_test(NAME system_clipboard_apple COMMAND test_system_clipboard_apple)
+    endif()
+    if(URDPC_BUILD_APP AND APPLE)
+        add_executable(test_vt_decoder tests/test_vt_decoder.cpp src/app/vt_decoder.cpp)
+        target_link_libraries(test_vt_decoder PRIVATE urdpc_codec "-framework VideoToolbox" "-framework IOSurface" "-framework CoreMedia"
+                                                      "-framework CoreVideo" "-framework CoreFoundation")
+        target_include_directories(test_vt_decoder PRIVATE tests)
+        add_test(NAME vt_decoder COMMAND test_vt_decoder)
+        # what the presenter's two ways draw of the pictures, offscreen
+        add_executable(test_present_pictures tests/test_present_pictures.mm src/app/layer_tree_apple.mm
+                                             src/app/metal_draw_apple.mm)
+        target_link_libraries(test_present_pictures PRIVATE urdpc_decode "-framework Metal" "-framework QuartzCore"
+                                                            "-framework CoreGraphics" "-framework Foundation")
+        target_include_directories(test_present_pictures PRIVATE tests)
+        target_compile_options(test_present_pictures PRIVATE -fobjc-arc ${URDPC_WARNINGS})
+        target_compile_definitions(test_present_pictures PRIVATE URDPC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+        add_test(NAME present_pictures COMMAND test_present_pictures)
+        # AVC444's two views combined on the GPU, against the CPU reference
+        add_executable(test_avc444_combine tests/test_avc444_combine.mm)
+        target_link_libraries(test_avc444_combine PRIVATE urdpc_decode "-framework Foundation")
+        target_include_directories(test_avc444_combine PRIVATE tests)
+        target_compile_options(test_avc444_combine PRIVATE -fobjc-arc ${URDPC_WARNINGS})
+        target_compile_definitions(test_avc444_combine PRIVATE URDPC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+        add_test(NAME avc444_combine COMMAND test_avc444_combine)
+    endif()
+    # seed corpora for the fuzz targets, from the scripted server
+    add_executable(urdpc-make-seeds fuzz/make_seeds.cpp)
+    target_link_libraries(urdpc-make-seeds PRIVATE urdpc_proto)
+    target_include_directories(urdpc-make-seeds PRIVATE tests)
+endif()
+
+if(URDPC_FUZZ)
+    foreach(f x224 mcs rdp fastpath dvc zgfx gfx disp rdpsnd h264 rdp_client cliprdr)
+        add_executable(fuzz_${f} fuzz/fuzz_${f}.cpp)
+        target_link_libraries(fuzz_${f} PRIVATE urdpc_codec)
+        target_link_options(fuzz_${f} PRIVATE -fsanitize=fuzzer)
+    endforeach()
+    add_executable(fuzz_json fuzz/fuzz_json.cpp)
+    target_link_libraries(fuzz_json PRIVATE urdpc_appcore)
+    target_link_options(fuzz_json PRIVATE -fsanitize=fuzzer)
+    if(NOT WIN32)
+        add_executable(fuzz_manager fuzz/fuzz_manager.cpp)
+        target_link_libraries(fuzz_manager PRIVATE urdpc_appcore)
+        target_link_options(fuzz_manager PRIVATE -fsanitize=fuzzer)
+        add_executable(fuzz_clip_sync fuzz/fuzz_clip_sync.cpp)
+        target_link_libraries(fuzz_clip_sync PRIVATE urdpc_appcore Threads::Threads)
+        target_link_options(fuzz_clip_sync PRIVATE -fsanitize=fuzzer)
+    endif()
+endif()
+
+# ThreadSanitizer: the third party suppressions for every test (tools/tsan.supp says why each),
+# and no NVDEC: libnvcuvid's threads call the old pthread_cond_timedwait@GLIBC_2.2.5, on which
+# TSan's interceptor crashes (VA-API and the software decoders are still tested)
+if(URDPC_TSAN AND URDPC_BUILD_TESTS)
+    get_property(urdpc_tests DIRECTORY PROPERTY TESTS)
+    foreach(t IN LISTS urdpc_tests)
+        set_property(TEST ${t} APPEND PROPERTY ENVIRONMENT
+                     "TSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tools/tsan.supp" "URDPC_NO_NVDEC=1")
+    endforeach()
+endif()
