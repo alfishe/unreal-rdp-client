@@ -1,95 +1,98 @@
 # unreal-rdp-client
 
-A fast RDP client with its own protocol stack, written in C++20: a
-clean-room implementation of RDP from Microsoft's open specifications,
-aimed at high frame rates, low latency and maximum compatibility. It
-decodes AVC444v2 full-colour video with multi-surface (banded) streams,
-presents pictures in step with the display, and plays sound in step with
-the server's clock. It is the counterpart of the
-[unreal-rdp](https://github.com/alfishe/unreal-rdp) server, and also works
-with other RDP servers that accept TLS security and send H.264 over the
-graphics pipeline (FreeRDP's server, for example).
+**An RDP client built around the frame: every picture on its own refresh
+of your display, full 4:4:4 colour, sound in step with the picture, and
+nothing between the decoder and the screen. 4K at 113-118 fps on a 120 Hz
+Mac, about 20 ms from the server's compositor to your screen on a LAN.**
+
+A remote desktop feels local only when motion is even, colours are sharp
+and the sound matches the picture. A picture shown whenever it arrives
+judders on a 60 or 120 Hz display; 4:2:0 colour smears coloured text.
+`urdpc` tracks every frame: when it was drawn on the server, when it
+arrived, when the display can take it, and when its sound plays. It works
+with any RDP server that accepts TLS and sends H.264, and gets the most
+out of the companion server [unreal-rdp](https://github.com/alfishe/unreal-rdp).
+
+It is a clean-room implementation in C++20 from Microsoft's open
+specifications: its own protocol stack, no code from FreeRDP or any other
+RDP implementation.
 
 Status: v0.1.0, first public release.
 
 | Platform | State |
 |---|---|
-| macOS | Complete: VideoToolbox decoding, Metal / Core Animation presentation straight from the decoder's surfaces, AVC444 combined on the GPU, login form and connection manager in the system's web view, clipboard, sound. |
-| Linux | SDL3 (X11 and Wayland). NVDEC or VA-API decoding (loaded at run time), else software. Login form and connection manager in WebKitGTK, clipboard, sound. |
+| macOS | Complete: VideoToolbox decoding, presentation on the display's refresh through Metal / Core Animation straight from the decoder's surfaces, AVC444 combined on the GPU, login form and connection manager in the system's web view, clipboard, sound. |
+| Linux | SDL3 (X11 and Wayland), presentation through SDL's renderer. NVDEC or VA-API decoding (loaded at run time), else software. Login form and connection manager in WebKitGTK, clipboard, sound. |
 | Windows | Early: SDL3, software decoding, login in the terminal. |
 
-## Works best together
+Servers: unreal-rdp, and FreeRDP's server in AVC mode. NLA (CredSSP) and
+the codecs a Windows host sends besides H.264 come next.
 
-unreal-rdp-client is one of three projects:
+## What you get
+
+| | Why it matters | How |
+|---|---|---|
+| **Smooth motion, no judder** | Scrolling, dragging and video move in even steps, even when the network delivers frames unevenly. | On macOS, each refresh gets the newest picture, handed to the system compositor just in time. A jitter buffer absorbs uneven arrival. |
+| **~18 ms faster from pointer to picture than an SDL renderer on vsync** | A drag follows the pointer closely. Input never waits behind a UI thread blocked in present. | The macOS presenter times presents to the display. Its UI thread spends 0.3 ms per frame presenting, not 14-15 ms. |
+| **4K at high frame rates** | 113-118 fps at 4K, 1440p and 1080p on a 120 Hz Mac with unreal-rdp. | Banded streams decoded in parallel; VideoToolbox's surfaces presented as they are, with no copies. |
+| **Full colour (4:4:4)** | Coloured text, syntax highlighting and thin lines stay sharp. | AVC444 and AVC444v2, combined on the GPU with the specification's reverse filter on macOS, on the CPU elsewhere. |
+| **The lowest latency the link allows** | Pictures go to the screen as soon as they are decoded. | No waiting for sound unless asked (`--av-sync`). Frames are acknowledged when decoded, so the server's flow control sees the network, not your display. |
+| **Sound in step, never late for good** | No lip-sync drift. A network hiccup does not leave the sound behind for the rest of the session. | Sound and pictures carry the server's clock. A 40 ms cushion, back to it after a burst, clock drift followed through the playback speed. |
+| **Your display's refresh rate on the server** | With unreal-rdp, a 120 Hz or 144 Hz display gets a 120 Hz or 144 Hz desktop, each frame sent to arrive just before a refresh. | Two small extensions. Other servers ignore them. |
+| **Fast software decoding** | No hardware decoder? 4K still decodes 2.5-5.5× faster than with OpenH264. | FFmpeg's H.264 decoder with slice threads, loaded at run time. |
+| **Safe with servers you do not fully trust** | A hostile server cannot write outside the clipboard cache or fill the disk, and a changed certificate is caught. | Every clipboard name, size and chunk is checked. Certificates pinned on first use (`known_hosts`). Every parser fuzzed and mutation tested. |
+| **Colours that look right** | No washed-out or over-contrasty pictures. | BT.709 full range, as RDP specifies, read from the stream and passed on to hardware decoders. |
+
+## Benchmarks
+
+| Measurement | Result |
+|---|---|
+| Frame rate from unreal-rdp, Apple M-series Mac at 120 Hz, LAN | 1080p and 1440p: 118 fps; 4K: 113 fps; decoding 4-6 ms a frame |
+| End to end, 4K, LAN, GTX 980 Ti server, Apple M-series client | ~20 ms from the server's compositor to the screen; the client's part: decoding 4.6 ms, decoded to on screen < 1 ms |
+| Pointer move to picture presented, 60 Hz Mac, p50 / p95 | native presenter 31.9 / 33.7 ms; SDL renderer on vsync 49.5 / 50.5 ms |
+| Software decoding at 4K, FFmpeg vs OpenH264, 8 threads | macOS 2.8 vs 13.1 ms; Linux 12.2 vs 31.0 ms; Windows 3.7 vs 20.4 ms |
+| TLS on Apple Silicon | ~0.4 % of a core (ARMv8 AES instructions), against ~3 % in Windows App 11.4.5 |
+
+Pointer to picture includes the server's part (unreal-rdp at 144 Hz). On
+a 60 Hz display the macOS compositor composes a full refresh ahead: that
+refresh is a floor for every client. The SDL renderer adds to it by
+blocking its thread in present for 14-15 ms of every 16.7 ms refresh, so
+input leaves in bursts once per refresh. `--stats` shows decoding and
+decoded-to-screen times on your own machine.
+
+## Compared with other clients
+
+- **FreeRDP** is the reference open-source stack, with a far wider feature
+  set (NLA, smart cards, RemoteApp, many codecs). urdpc goes deeper on
+  the streaming path: presentation on the display's refresh, A/V sync
+  from the server's timestamps, QoE reports, and a per-frame log to find a
+  late frame. In our tests, FreeRDP 3.10's SIMD AVC444 combine showed
+  dotted lines that urdpc does not.
+- **Microsoft's clients** are closed and differ across platforms. On
+  macOS, Windows App 11.4.5 copies every decoded picture into a texture on
+  the CPU, and its TLS runs without the CPU's AES instructions. urdpc
+  presents the decoder's surfaces as they are.
+- **Moonlight** is excellent for games, and its frame pacer inspired
+  urdpc's. It needs a Sunshine server and its own protocol. urdpc brings
+  that pacing to RDP and to a full desktop: login, clipboard with files,
+  resizing.
+
+## Works best together
 
 | Project | Role |
 |---|---|
 | [unreal-rdp](https://github.com/alfishe/unreal-rdp) | The RDP server for GNOME on Wayland (Linux) |
 | [unreal-rdp-client](https://github.com/alfishe/unreal-rdp-client) | The RDP client, `urdpc` (macOS, Linux, Windows) |
-| [mutter-rt](https://github.com/alfishe/mutter-rt) | The compositor for the server's headless sessions: applications keep every frame while GNOME's UI stalls (Linux) |
+| [mutter-rt](https://github.com/alfishe/mutter-rt) | Real-time GNOME compositor: GNOME Shell's JavaScript and GC can no longer cost applications a frame (Linux) |
 
-urdpc works with any RDP server that accepts TLS and sends H.264. With
-unreal-rdp it also asks for a server monitor at its display's refresh
-rate and tells the server when to send so each picture arrives just before
-a refresh. It reports its frame timings to the server (QoE), and its sound
-blocks and pictures share the server's clock. With mutter-rt on the
-server, the GNOME shell cannot delay the applications' frames.
+With unreal-rdp, the server's monitor runs at your display's refresh
+rate, each picture is sent to arrive just before a refresh, sound and
+pictures share the server's clock, and the client's frame timings show in
+the server's log (QoE). With mutter-rt on the server, GNOME Shell cannot
+delay your applications' frames.
 
-Installing the server side on Ubuntu 24.04 LTS (the only supported
-release for now), with or without mutter-rt:
+Installing the server side on Ubuntu 24.04 LTS, with or without mutter-rt:
 [install-ubuntu-24.04.md](https://github.com/alfishe/unreal-rdp/blob/main/docs/user/install-ubuntu-24.04.md).
-
-## Goals
-
-- **Own stack, clean room.** Written from the specifications. No code from
-  FreeRDP or any other RDP implementation, and no RDP library underneath.
-  Other clients and servers serve only as interoperability partners in
-  tests.
-- **Every frame on time.** Pictures are presented on the display's
-  refresh, each the newest one, handed over just early enough for the
-  system compositor. Frame pacing, jitter buffering and A/V sync are
-  measured per frame, not guessed.
-- **Lowest latency the link allows.** Decoded pictures go to the screen
-  at once, without waiting for sound unless asked (`--av-sync`). Frames are
-  acknowledged when decoded, so the server's flow control sees the network
-  and not the display.
-- **Maximum compatibility on the H.264 path.** Graphics pipeline 8.0 to
-  10.7 with AVC420, AVC444 and AVC444v2, every message parsed and checked,
-  Wave and Wave2 sound, the whole clipboard. Where real servers differ from
-  the letter of the specification, the client takes what they send.
-- **Hard to break.** Every parser has unit tests with specification
-  examples and malformed input, a libFuzzer target and mutation testing.
-  The protocol core is sans-IO. Every bug fixed gets a regression test.
-
-## Problems and how they are solved
-
-| Problem | Solution |
-|---|---|
-| RDP clients show 4:2:0 colour, so text and thin coloured lines smear | AVC444 and AVC444v2: the main and auxiliary views are decoded and combined into 4:4:4, on the GPU on macOS (Metal, with the specification's reverse filter) and on the CPU elsewhere. |
-| Servers that split the frame into bands (several surfaces per frame) need the surfaces decoded side by side | A decode pool decodes the surfaces in parallel (`--decode-threads`), and the frame is shown when all its surfaces are ready. |
-| Copying decoded pictures costs CPU and memory bandwidth | macOS draws straight from VideoToolbox's IOSurfaces, and the software decoder's buffers are shown as they are (`--no-sw-zero-copy` to compare). |
-| Pictures that arrive unevenly (encoder, network) miss their refresh: a repeated frame, then two in one (a jerk) | A jitter buffer shows each picture a fixed delay after the server drew it, the delay pictures took lately (p99.5 over 10 s), within a cap. The presenter hands each refresh the newest picture just in time. |
-| The server's sending rhythm drifts against the client's display | With unreal-rdp the client asks for a monitor at its display's refresh rate (`urhz`) and tells the server how to shift its sending grid (`urvsync`). Standard servers ignore both. |
-| Sound late, in bursts, or drifting from the picture | Wave2 blocks carry the server's time of play. The player keeps a small cushion (40 ms), drops back to it after a burst, follows clock drift through the playback speed (up to 0.5 %), and widens its limit only when the sound arrives unevenly. With `--av-sync` each picture waits for its sound. |
-| Washed out or too contrasty colours | RDP's AVC is BT.709 full range. The range is read from the stream's SPS, and an untagged stream is taken as full range, as Windows clients do. Hardware decoders are given an SPS that says so. |
-| Self-signed server certificates and no CA to check them against | The first certificate of a server is remembered (`known_hosts`), and a changed one is refused with both fingerprints. |
-| Remote clipboards that can exhaust disk or write outside their place | Everything from the server is checked: safe relative names, sizes (at most 4 GB in all), chunk lengths. Nothing is followed through links or overwritten. Data is fetched only when something pastes. |
-
-## Compared with other clients
-
-- **FreeRDP** is the reference open-source stack, with a wide feature set
-  (NLA, smart cards, RemoteApp, many codecs). unreal-rdp-client covers the
-  desktop-streaming path and goes deeper on timing: presentation on the
-  display's refresh with a jitter buffer, A/V sync from the server's
-  timestamps, QoE reports, and per-frame timing logs to find a late frame.
-  It also decodes AVC444v2 correctly where FreeRDP's SIMD combine (3.10)
-  showed dotted lines in our tests.
-- **Microsoft's clients** (mstsc, Windows App) are closed and uneven
-  across platforms. In our measurements, Windows App on macOS copied every
-  frame on the CPU into a texture and took considerably more CPU under
-  video than urdpc.
-- **Moonlight** is excellent at game streaming, but needs a Sunshine
-  server and its own protocol. unreal-rdp-client speaks RDP.
 
 ## Features
 
