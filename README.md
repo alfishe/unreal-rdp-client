@@ -21,7 +21,7 @@ Status: v0.1.0, first public release.
 
 | Platform | State |
 |---|---|
-| macOS | Complete: VideoToolbox decoding, presentation on the display's refresh through Metal / Core Animation straight from the decoder's surfaces, AVC444 combined on the GPU, login form and connection manager in the system's web view, clipboard, sound. |
+| macOS | Complete: its own AppKit window and UI loop (an SDL3 build as well), VideoToolbox decoding, presentation on the display's refresh through Metal / Core Animation straight from the decoder's surfaces, AVC444 combined on the GPU, login form and connection manager in the system's web view, clipboard, sound. |
 | Linux | SDL3 (X11 and Wayland), presentation through SDL's renderer. NVDEC or VA-API decoding (loaded at run time), else software. Login form and connection manager in WebKitGTK, clipboard, sound. |
 | Windows | Early: SDL3, software decoding, login in the terminal. |
 
@@ -51,6 +51,7 @@ the codecs a Windows host sends besides H.264 come next.
 | End to end, 4K, LAN, GTX 980 Ti server, Apple M-series client | ~20 ms from the server's compositor to the screen; the client's part: decoding 4.6 ms, decoded to on screen < 1 ms |
 | Pointer move to picture presented, 60 Hz Mac, p50 / p95 | native presenter 31.9 / 33.7 ms; SDL renderer on vsync 49.5 / 50.5 ms |
 | Software decoding at 4K, FFmpeg vs OpenH264, 8 threads | macOS 2.8 vs 13.1 ms; Linux 12.2 vs 31.0 ms; Windows 3.7 vs 20.4 ms |
+| CPU of the whole client, AppKit vs SDL3 frontend, 1280x720 at 60 fps, 100 s, mean of 2 runs | AVC420 20.7 vs 27.0 s (-23 %); AVC444v2 28.4 vs 36.1 s (-21 %) |
 | TLS on Apple Silicon | ~0.4 % of a core (ARMv8 AES instructions), against ~3 % in Windows App 11.4.5 |
 
 Pointer to picture includes the server's part (unreal-rdp at 144 Hz). On
@@ -143,6 +144,7 @@ development packages, and the login form uses WebKitGTK 4.1 if installed.
 | Option | Default | |
 |---|---|---|
 | `URDPC_BUILD_APP` | ON | `urdpc`, the application (SDL3 from `3rdparty/SDL`) |
+| `URDPC_FRONTEND` | both (macOS) | The window and its UI loop: `native` (AppKit), `sdl` (SDL3) or `both` (AppKit, SDL3 with `URDPC_FRONTEND=sdl` in the environment). Other platforms: SDL3. |
 | `URDPC_BUILD_TOOLS` | ON | `urdpc-probe` and the decode benchmark |
 | `URDPC_BUILD_TESTS` | ON | Unit tests |
 | `URDPC_FDK_AAC` | OFF | AAC sound through Fraunhofer FDK AAC. Its licence is not compatible with the GPL, so binaries built with it may not be distributed. Without it, AAC is not offered. |

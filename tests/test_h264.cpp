@@ -381,6 +381,21 @@ static void test_sps_full_range()
     CHECK(sps_full_range(test::from_hex("6742c00a000003")) == std::nullopt);
 }
 
+// fuzz_h264: an SPS whose signal flag sits off a word boundary, where
+// libc++'s vector<bool> insert shifted by 64 (UBSan); the range set must
+// read back and setting it again change nothing
+static void test_sps_signal_unaligned()
+{
+    const Bytes sps = {0xa7, 0xff, 0xff, 0xff, 0x3f, 0x03, 0xff, 0xff, 0x01};
+    for (const bool f : {true, false}) {
+        const Bytes t = sps_with_full_range(sps, f);
+        if (t.empty())
+            continue;
+        CHECK(sps_full_range(t) == f);
+        CHECK_BYTES(sps_with_full_range(t, f), t);
+    }
+}
+
 static void test_sps_with_signal()
 {
     // a colour description in place: primaries and transfer unspecified, the matrix given
@@ -489,5 +504,6 @@ int main()
     test_sps_matrix();
     test_sps_with_full_range();
     test_sps_with_signal();
+    test_sps_signal_unaligned();
     return test::result();
 }

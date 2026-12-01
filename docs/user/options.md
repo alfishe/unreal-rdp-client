@@ -99,6 +99,7 @@ The configuration directory (`CONFIG_DIR`) is `$URDPC_CONFIG_DIR`, else:
 | `URDPC_NO_LAVC=1` | Software decoding with OpenH264 instead of FFmpeg's decoder. |
 | `URDPC_LAVC_LIB=PATH` | Where `urdpc-lavc` is (default: next to the executable, or in the bundle's `Contents/Frameworks`). |
 | `URDPC_LAVC_THREADS=N` | Threads of FFmpeg's decoder (default: one per core, at most 8). |
+| `URDPC_FRONTEND=sdl` | macOS builds with both frontends: SDL3's window and UI loop instead of AppKit's. `--presenter sdl` and the software decoder without system surfaces use SDL3 anyway. |
 | `URDPC_NO_WEB_DIALOGS=1` | No web view forms (login in the terminal). |
 | `URDPC_NO_JITTER_BUFFER=1` | Show pictures as they come, without the jitter buffer. |
 | `URDPC_FRAME_LOG=FILE` | Write per-frame timings (receive, decode, present) to FILE. Join them with the server's `URDP_FRAME_LOG` using `tools/frame_corr.py`. |

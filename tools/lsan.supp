@@ -1,0 +1,16 @@
+# LeakSanitizer suppressions for the tests (URDPC_SANITIZE=ON: ctest sets LSAN_OPTIONS to this file).
+# Third party code only; every entry says why. Leaks in this project's code always fail a test.
+
+# The CUDA driver keeps its global state from cuInit (NVDEC, and NVIDIA's VA-API driver
+# nvidia_drv_video, which runs on it) until the process ends: there is no call that frees it.
+# Blocks it points to (libva's driver context of a display of that driver) show as indirect leaks.
+leak:libcuda.so
+
+# WebKitGTK, JavaScriptCore and the font stack under them (the system's, in the web dialog test):
+# caches and interned strings kept for the life of the process.
+leak:libjavascriptcoregtk-4.1.so
+leak:libwebkit2gtk-4.1.so
+leak:libfontconfig.so
+leak:libpangoft2-1.0.so
+leak:libpangocairo-1.0.so
+leak:libcairo.so

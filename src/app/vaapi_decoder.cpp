@@ -172,10 +172,10 @@ std::optional<Device> open_device(const std::string& path, bool nvdec_wrapper_ok
     if (v.vaSetInfoCallback)  // libva's chatter ("libva info: ...") is not ours to print
         v.vaSetInfoCallback(d.dpy, [](void*, const char*) {}, nullptr);
     int major = 0, minor = 0;
-    if (v.vaInitialize(d.dpy, &major, &minor) != VA_STATUS_SUCCESS) {
-        d.dpy = nullptr;  // not initialised: nothing to terminate
+    // failed (no driver for the GPU, a driver that cannot start): the display
+    // is still libva's to free, by vaTerminate in ~Device
+    if (v.vaInitialize(d.dpy, &major, &minor) != VA_STATUS_SUCCESS)
         return std::nullopt;
-    }
     if (const char* s = v.vaQueryVendorString(d.dpy))
         d.vendor = s;
     if (!nvdec_wrapper_ok && vaapi_is_nvdec_wrapper(d.vendor))

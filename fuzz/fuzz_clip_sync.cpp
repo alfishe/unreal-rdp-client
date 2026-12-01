@@ -124,9 +124,12 @@ std::optional<ClipData> server_data(Input& in, ClipKind asked)
     return d;
 }
 
-// the system clipboard, in memory; its files are paths into the fixture
+// the system clipboard, in memory; its files are paths into the fixture.
+// read() and file_paths() run on ClipSync's reader thread (LocalClipboard's
+// contract), the rest on the UI thread: `mx` guards what both touch.
 struct FakeLocal : LocalClipboard
 {
+    std::mutex mx;
     uint64_t count = 1;
     std::vector<ClipKind> held;
     std::vector<std::string> paths;
@@ -134,10 +137,15 @@ struct FakeLocal : LocalClipboard
     size_t items = 0;
 
     uint64_t change_count() override { return count; }
-    std::vector<ClipKind> kinds() override { return held; }
+    std::vector<ClipKind> kinds() override
+    {
+        std::lock_guard lk(mx);
+        return held;
+    }
     std::optional<ClipData> read(ClipKind kind) override
     {
         MUST(kind != ClipKind::Files);
+        std::lock_guard lk(mx);
         if (std::find(held.begin(), held.end(), kind) == held.end())
             return std::nullopt;
         ClipData d;
@@ -146,10 +154,15 @@ struct FakeLocal : LocalClipboard
         d.bytes = {1, 2, 3};
         return d;
     }
-    std::vector<std::string> file_paths() override { return paths; }
+    std::vector<std::string> file_paths() override
+    {
+        std::lock_guard lk(mx);
+        return paths;
+    }
     uint64_t offer(const std::vector<ClipKind>& k, size_t n, ClipProvider* p) override
     {
         MUST(!k.empty());
+        std::lock_guard lk(mx);
         held = k;
         items = n;
         provider = p;
@@ -158,10 +171,20 @@ struct FakeLocal : LocalClipboard
     }
     uint64_t clear() override
     {
+        std::lock_guard lk(mx);
         held.clear();
         paths.clear();
         provider = nullptr;
         return ++count;
+    }
+    // the user copies something here
+    void copy(std::vector<ClipKind> k, std::vector<std::string> p)
+    {
+        std::lock_guard lk(mx);
+        held = std::move(k);
+        paths = std::move(p);
+        provider = nullptr;
+        count++;
     }
 };
 
@@ -455,10 +478,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         }
         case 9:
             // copied here
-            local.held = some_kinds(ops);
-            local.paths = some_paths(ops);
-            local.provider = nullptr;
-            local.count++;
+            local.copy(some_kinds(ops), some_paths(ops));
             break;
         case 10:
             s->detach(local);
@@ -480,6 +500,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
             break;
         }
     }
+    // `local` ends with this call: the reader thread must be done with it
+    // (the fake answers at once; in the app the clipboard outlives ClipSync)
+    MUST(s->wait_reads(10000));
     s->close();
     io->finish();
     sync.reset();

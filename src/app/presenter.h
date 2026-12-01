@@ -13,6 +13,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -136,5 +137,18 @@ std::unique_ptr<Presenter> make_sdl_presenter(SDL_Window* window, bool vsync, st
 std::unique_ptr<Presenter> make_native_presenter(SDL_Window* window, NativeMode mode, std::string* err);
 // The SDL window flag the native presenter needs (0: there is none).
 SDL_WindowFlags native_presenter_window_flag();
+
+// A view the platform's presenter draws in, as a frontend has it (macOS: an
+// NSView whose layer is a CAMetalLayer). The functions are called on the UI
+// thread.
+struct NativeView
+{
+    void* view = nullptr;
+    std::function<void(int* width, int* height)> pixel_size;
+    std::function<float()> pixel_density;  // pixels per point
+    std::function<void()> release;         // when the presenter goes (may be empty)
+};
+// The platform's own presenter in `v`, null where there is none.
+std::unique_ptr<Presenter> make_view_presenter(NativeView v, NativeMode mode, std::string* err);
 
 }  // namespace urdpc

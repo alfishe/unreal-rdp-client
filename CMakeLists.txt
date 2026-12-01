@@ -32,6 +32,18 @@ else()
     set(URDPC_APP_DEFAULT OFF)
 endif()
 option(URDPC_BUILD_APP "Build the urdpc application (SDL3, vendored)" ${URDPC_APP_DEFAULT})
+# The window, its events and the UI loop (src/app/frontend.h): the platform's
+# own (macOS: AppKit), SDL's, or both (the native one runs unless
+# URDPC_FRONTEND=sdl is set in the environment). Elsewhere SDL's only.
+if(APPLE)
+    set(URDPC_FRONTEND "both" CACHE STRING "urdpc frontends: native, sdl or both")
+    set_property(CACHE URDPC_FRONTEND PROPERTY STRINGS native sdl both)
+else()
+    set(URDPC_FRONTEND "sdl")
+endif()
+if(NOT URDPC_FRONTEND MATCHES "^(native|sdl|both)$")
+    message(FATAL_ERROR "URDPC_FRONTEND must be native, sdl or both, not '${URDPC_FRONTEND}'")
+endif()
 
 # (C and C++ only: NASM takes no such options, OpenH264's x86 routines)
 if(URDPC_SANITIZE OR URDPC_FUZZ)
@@ -116,6 +128,7 @@ configure_file(src/app/web_pages.cpp.in ${CMAKE_CURRENT_BINARY_DIR}/generated/we
 # ---- platform-free parts of the application ----
 add_library(urdpc_appcore STATIC
     src/app/keymap.cpp
+    src/app/mac_input.cpp
     src/app/resize_policy.cpp
     src/app/texture_cache.cpp
     src/app/bitrate.cpp
@@ -236,6 +249,16 @@ if(URDPC_BUILD_APP)
         src/app/decode_pool.cpp
         src/app/picture_texture.cpp
         src/app/sdl_presenter.cpp)
+    if(URDPC_FRONTEND STREQUAL "native")
+        list(APPEND URDPC_APP_SOURCES src/app/frontend_sdl_none.cpp)
+    else()
+        list(APPEND URDPC_APP_SOURCES src/app/frontend_sdl.cpp)
+    endif()
+    if(URDPC_FRONTEND STREQUAL "sdl")
+        list(APPEND URDPC_APP_SOURCES src/app/frontend_native_none.cpp)
+    else()
+        list(APPEND URDPC_APP_SOURCES src/app/frontend_apple.mm)
+    endif()
     if(APPLE)
         list(APPEND URDPC_APP_SOURCES src/app/picture_texture_apple.cpp
                                       src/app/web_dialog_apple.mm src/app/system_clipboard_apple.mm
@@ -261,9 +284,11 @@ if(URDPC_BUILD_APP)
                                         SDL3::SDL3-static Threads::Threads ${CMAKE_DL_LIBS})
     target_compile_options(urdpc PRIVATE ${URDPC_WARNINGS})
     if(APPLE)
-        target_link_libraries(urdpc PRIVATE "-framework AppKit" "-framework WebKit" "-framework Metal" "-framework QuartzCore")
+        target_link_libraries(urdpc PRIVATE "-framework AppKit" "-framework WebKit" "-framework Metal" "-framework QuartzCore"
+                                            "-framework Carbon" "-framework CoreVideo")
         set_source_files_properties(src/app/web_dialog_apple.mm src/app/system_clipboard_apple.mm src/app/metal_presenter.mm
-                                    src/app/layer_tree_apple.mm src/app/metal_draw_apple.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+                                    src/app/layer_tree_apple.mm src/app/metal_draw_apple.mm src/app/frontend_apple.mm
+                                    PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
         set_target_properties(urdpc PROPERTIES
             MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/src/app/Info.plist.in
             MACOSX_BUNDLE_BUNDLE_NAME urdpc
@@ -480,6 +505,9 @@ if(URDPC_FUZZ)
         target_link_libraries(fuzz_${f} PRIVATE urdpc_codec)
         target_link_options(fuzz_${f} PRIVATE -fsanitize=fuzzer)
     endforeach()
+    add_executable(fuzz_mac_input fuzz/fuzz_mac_input.cpp)
+    target_link_libraries(fuzz_mac_input PRIVATE urdpc_appcore)
+    target_link_options(fuzz_mac_input PRIVATE -fsanitize=fuzzer)
     add_executable(fuzz_json fuzz/fuzz_json.cpp)
     target_link_libraries(fuzz_json PRIVATE urdpc_appcore)
     target_link_options(fuzz_json PRIVATE -fsanitize=fuzzer)
@@ -501,5 +529,15 @@ if(URDPC_TSAN AND URDPC_BUILD_TESTS)
     foreach(t IN LISTS urdpc_tests)
         set_property(TEST ${t} APPEND PROPERTY ENVIRONMENT
                      "TSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tools/tsan.supp" "URDPC_NO_NVDEC=1")
+    endforeach()
+endif()
+
+# AddressSanitizer: LeakSanitizer's third party suppressions for every test (tools/lsan.supp says
+# why each); leaks in this project's code still fail
+if(URDPC_SANITIZE AND URDPC_BUILD_TESTS)
+    get_property(urdpc_tests DIRECTORY PROPERTY TESTS)
+    foreach(t IN LISTS urdpc_tests)
+        set_property(TEST ${t} APPEND PROPERTY ENVIRONMENT
+                     "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tools/lsan.supp")
     endforeach()
 endif()

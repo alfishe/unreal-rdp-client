@@ -6,6 +6,10 @@
 // Session. Decoded pictures go to the renderer as textures over the
 // decoder's memory, and the GPU scales them to the window.
 //
+// The logic here is the same on every platform. The window, its events and
+// the UI thread's run loop are the frontend's (app/frontend.h): AppKit on
+// macOS, SDL3 elsewhere (and on macOS for comparison).
+//
 // Window size changes: when the server offers display control, the desktop
 // follows the window (and full screen) once the size settles; until then,
 // and on servers without it, the picture is scaled to the window.
@@ -32,6 +36,7 @@
 #include "app/av_sync.h"
 #include "app/bitrate.h"
 #include "app/clip_sync.h"
+#include "app/frontend.h"
 #include "app/config.h"
 #include "app/known_hosts.h"
 #include "app/launcher.h"
@@ -65,6 +70,27 @@ uint64_t now_ms()
     return static_cast<uint64_t>(SDL_GetTicks());
 }
 
+// The native presenters draw system surfaces only: the software decoder's
+// I420 pictures (where there are none) need SDL's renderer.
+bool software_needs_sdl(const Options& o)
+{
+    return !software_surfaces() && (o.decoder == DecoderChoice::Software || o.decoder == DecoderChoice::SoftwareC);
+}
+
+// The platform's own frontend unless URDPC_FRONTEND=sdl (A/B), the presenter
+// is SDL's (--presenter sdl) or the pictures need it.
+bool use_native_frontend(const Options& o)
+{
+    if (!native_frontend_built())
+        return false;
+    if (!sdl_frontend_built())
+        return true;  // its presenter only: --presenter sdl and the software decoder fail to start
+    if (!o.native_presenter || software_needs_sdl(o))
+        return false;
+    const char* f = std::getenv("URDPC_FRONTEND");
+    return !(f && std::string(f) == "sdl");
+}
+
 // ClipSync's side of the connection: RdpClient's clipboard, on the I/O thread
 struct RdpClipLink : ClipLink
 {
@@ -80,17 +106,10 @@ struct RdpClipLink : ClipLink
     }
 };
 
-Size pixel_size(SDL_Window* w)
-{
-    int pw = 0, ph = 0;
-    SDL_GetWindowSizeInPixels(w, &pw, &ph);
-    return {static_cast<uint32_t>(std::max(pw, 0)), static_cast<uint32_t>(std::max(ph, 0))};
-}
-
-class App
+class App final : public Frontend::Driver
 {
 public:
-    explicit App(Options o) : opt_(std::move(o)) {}
+    App(Options o, bool native_frontend) : opt_(std::move(o)), native_frontend_(native_frontend) {}
 
     // Certificate checks: trust on first use with a known_hosts file, or none
     // at all with "trust any certificate" (command line over urdpc.conf).
@@ -119,30 +138,32 @@ public:
     bool logged_in() const { return logged_in_; }
     bool denied() const { return denied_; }
 
-    // SDL must be initialized (main() does it, also for the login form).
+    // SDL must be initialized (main() does it, with its video for the SDL
+    // frontend).
     int run()
     {
-        wake_event_ = SDL_RegisterEvents(1);
+        frontend_ = native_frontend_ ? make_native_frontend() : make_sdl_frontend(opt_.native_presenter);
+        if (!frontend_) {
+            std::fprintf(stderr, "urdpc: no frontend\n");
+            return 1;
+        }
+        std::fprintf(stderr, "urdpc: frontend %s\n", frontend_->name().c_str());
         parse_script(opt_.script, &script_);
         script_start_ = now_ms();
+        title_at_ = now_ms() + 1000;
+        last_stats_ms_ = now_ms();
         const int w = opt_.width ? opt_.width : 1280;
         const int h = opt_.height ? opt_.height : 720;
-        SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-        if (opt_.fullscreen)
-            flags |= SDL_WINDOW_FULLSCREEN;
-        if (opt_.native_presenter)
-            flags |= native_presenter_window_flag();
-        window_ = SDL_CreateWindow(("urdpc - " + target_label(opt_)).c_str(), w, h, flags);
-        if (!window_) {
-            std::fprintf(stderr, "urdpc: SDL_CreateWindow: %s\n", SDL_GetError());
+        std::string err;
+        if (!frontend_->open("urdpc - " + target_label(opt_), w, h, opt_.fullscreen, &err)) {
+            std::fprintf(stderr, "urdpc: %s\n", err.c_str());
             return 1;
         }
         if (!make_presenter())
             return 1;
-        SDL_SyncWindow(window_);  // full screen is asynchronous on some systems
 
         // the desktop starts at the window's size in pixels, so it maps 1:1
-        const Size start = ResizePolicy::normalize(pixel_size(window_));
+        const Size start = ResizePolicy::normalize(pixel_size());
         if (opt_.audio && (SDL_WasInit(SDL_INIT_AUDIO) || SDL_InitSubSystem(SDL_INIT_AUDIO))) {
             AudioSettings as;
             // always: without it a burst (after the network or the host
@@ -167,7 +188,7 @@ public:
         cfg.domain = opt_.domain;
         cfg.width = static_cast<uint16_t>(start.width);
         cfg.height = static_cast<uint16_t>(start.height);
-        const float scale = SDL_GetWindowDisplayScale(window_);
+        const float scale = frontend_->display_scale();
         cfg.desktop_scale = static_cast<uint32_t>(std::lround(std::clamp(scale, 1.0f, 5.0f) * 100));
         cfg.device_scale = 100;
         // AVC444 where its two views can be combined (on the GPU from system
@@ -204,7 +225,7 @@ public:
         cfg.now_ms = now_ms;
         desktop_ = start;
         policy_.remote_size(start);
-        policy_.window_size(pixel_size(window_), now_ms());
+        policy_.window_size(pixel_size(), now_ms());
         set_presentation();
 
         if (!std::getenv("URDPC_AB_NO_PRECISE_WAKE"))  // A/B: hand-overs on the event wait's timeout only
@@ -246,7 +267,7 @@ public:
                             !ok);
         });
 
-        loop();
+        frontend_->run(*this);
 
         if (clip_)
             clip_->close();  // a paste waiting for the server fails now
@@ -265,45 +286,44 @@ public:
         present_thread_.reset();  // no present after the presenter, none of a window going away
         waker_.reset();  // no wakes posted to a window going away
         presenter_.reset();  // the pictures it holds go back before the decoders
-        if (cursor_)
-            SDL_DestroyCursor(cursor_);
-        SDL_DestroyWindow(window_);
+        frontend_->close();
         return exit_code_;
     }
 
-private:
-    void loop()
+    bool running() const override { return running_; }
+
+    // Frontend::Driver: the work of one turn of the UI loop, after its events;
+    // returns when to come again
+    uint64_t on_turn() override
     {
-        uint64_t title_at = now_ms() + 1000;
-        uint64_t last_stats_ms = now_ms();
-        SessionStats last_stats;
-        while (running_) {
-            loops_++;
-            // the system tells no one of clipboard changes: look often
-            uint64_t wake_at = now_ms() + (clip_ ? 250 : 1000);
-            if (const auto d = policy_.due())
-                wake_at = std::min(wake_at, *d);
-            if (!script_.empty())
-                wake_at = std::min(wake_at, script_start_ + script_.front().at_ms);
-            if (next_frame_at_)
-                wake_at = std::min(wake_at, next_frame_at_);
-            if (dirty_ && next_present_at_)
-                wake_at = std::min(wake_at, next_present_at_);
-            if (probe_ && probe_moves_)
-                wake_at = std::min(wake_at, probe_move_at_);
-            if (const auto d = window_sync_.next_due_ns()) {
-                const int64_t ms = (*d - steady_ns()) / 1'000'000 + 1;
-                wake_at = std::min(wake_at, now_ms() + static_cast<uint64_t>(std::max<int64_t>(ms, 0)));
-            }
-            const int timeout = static_cast<int>(wake_at > now_ms() ? wake_at - now_ms() : 0);
-            SDL_Event e;
-            if (SDL_WaitEventTimeout(&e, timeout)) {
-                handle(e);
-                while (running_ && SDL_PollEvent(&e))
-                    handle(e);
-            }
-            if (!running_)
-                break;
+        if (running_)
+            turn();
+        loops_++;
+        // the system tells no one of clipboard changes: look often
+        uint64_t wake_at = now_ms() + (clip_ ? 250 : 1000);
+        if (const auto d = policy_.due())
+            wake_at = std::min(wake_at, *d);
+        if (!script_.empty())
+            wake_at = std::min(wake_at, script_start_ + script_.front().at_ms);
+        if (next_frame_at_)
+            wake_at = std::min(wake_at, next_frame_at_);
+        if (dirty_ && next_present_at_)
+            wake_at = std::min(wake_at, next_present_at_);
+        if (probe_ && probe_moves_)
+            wake_at = std::min(wake_at, probe_move_at_);
+        if (const auto d = window_sync_.next_due_ns()) {
+            const int64_t ms = (*d - steady_ns()) / 1'000'000 + 1;
+            wake_at = std::min(wake_at, now_ms() + static_cast<uint64_t>(std::max<int64_t>(ms, 0)));
+        }
+        return wake_at;
+    }
+
+private:
+    Size pixel_size() const { return frontend_->pixel_size(); }
+
+    void turn()
+    {
+        {
             apply(session_->take());
             if (clip_)
                 clip_->poll(*clipboard_);
@@ -321,12 +341,12 @@ private:
             if (dirty_)
                 present_when_due();
             window_sync_.run_overdue(steady_ns());  // no picture came for them
-            if (now_ms() >= title_at) {
+            if (now_ms() >= title_at_) {
                 const uint64_t now = now_ms();
-                title_at = now + 1000;
+                title_at_ = now + 1000;
                 const SessionStats st = session_->stats();
-                const std::string rate = format_bitrate(st.bytes - last_stats.bytes, now - last_stats_ms);
-                last_stats_ms = now;
+                const std::string rate = format_bitrate(st.bytes - last_stats_.bytes, now - last_stats_ms_);
+                last_stats_ms_ = now;
                 // what is sent now: the video mode and the sound format
                 std::string codecs;
                 for (const std::string* c : {&st.video, &st.audio})
@@ -335,17 +355,17 @@ private:
                 char t[384];
                 std::snprintf(t, sizeof t, "urdpc - %s - %ux%u%s - %llu fps - %s%s", target_label(opt_).c_str(),
                               desktop_.width, desktop_.height, codecs.c_str(),
-                              static_cast<unsigned long long>(st.frames - last_stats.frames), rate.c_str(),
+                              static_cast<unsigned long long>(st.frames - last_stats_.frames), rate.c_str(),
                               scaled() ? " - scaled" : "");
                 const int64_t title_t0 = steady_ns();
                 static const bool no_title = std::getenv("URDPC_AB_NO_TITLE") != nullptr;  // A/B: no title updates
                 static const bool title_alone = std::getenv("URDPC_AB_TITLE_ALONE") != nullptr;  // A/B: not with a picture
                 if (no_title) {
                 } else if (title_alone) {
-                    SDL_SetWindowTitle(window_, t);
+                    frontend_->set_title(t);
                 } else {
                     static const bool title_in = std::getenv("URDPC_AB_TITLE_IN_PRESENT") != nullptr;  // A/B
-                    window_sync_.post("title", [w = window_, s = std::string(t)] { SDL_SetWindowTitle(w, s.c_str()); },
+                    window_sync_.post("title", [f = frontend_.get(), s = std::string(t)] { f->set_title(s); },
                                       steady_ns(), FrameSync::kMaxWait,
                                       title_in ? FrameSync::Phase::InTransaction : FrameSync::Phase::AfterPresent);
                 }
@@ -353,17 +373,17 @@ private:
                     std::fprintf(frame_log_, "T %lld %lld\n", static_cast<long long>(title_t0),
                                  static_cast<long long>(steady_ns()));
                 if (opt_.stats) {
-                    const Size px = pixel_size(window_);
-                    const uint64_t n = st.frames - last_stats.frames;
+                    const Size px = pixel_size();
+                    const uint64_t n = st.frames - last_stats_.frames;
                     std::fprintf(stderr,
                                  "stats fps %llu rate %s decode_ms %.2f combine_ms %.2f errors %llu desktop %ux%u window %ux%u "
                                  "%s present_ms %.1f/%.1f refresh %.2f lead_ms %.0f late %llu drains %llu%s ui loops %llu "
                                  "wakes session %llu presented %llu timer %llu other %llu\n",
                                  static_cast<unsigned long long>(n), rate.c_str(),
-                                 n ? static_cast<double>(st.decode_us - last_stats.decode_us) / 1000.0 / static_cast<double>(n) : 0.0,
-                                 st.combines > last_stats.combines
-                                     ? static_cast<double>(st.combine_us - last_stats.combine_us) / 1000.0 /
-                                           static_cast<double>(st.combines - last_stats.combines)
+                                 n ? static_cast<double>(st.decode_us - last_stats_.decode_us) / 1000.0 / static_cast<double>(n) : 0.0,
+                                 st.combines > last_stats_.combines
+                                     ? static_cast<double>(st.combine_us - last_stats_.combine_us) / 1000.0 /
+                                           static_cast<double>(st.combines - last_stats_.combines)
                                      : 0.0,
                                  static_cast<unsigned long long>(st.decode_errors), desktop_.width, desktop_.height,
                                  px.width, px.height, presenter_->stats_text().c_str(),
@@ -428,7 +448,7 @@ private:
                         av_late_max_ = 0;
                     }
                 }
-                last_stats = st;
+                last_stats_ = st;
             }
         }
     }
@@ -442,9 +462,9 @@ private:
             if (a.what == "size") {
                 int w = 0, h = 0;
                 if (std::sscanf(a.arg.c_str(), "%dx%d", &w, &h) == 2)
-                    SDL_SetWindowSize(window_, w, h);
+                    frontend_->set_size(w, h);
             } else if (a.what == "fullscreen" || a.what == "window") {
-                SDL_SetWindowFullscreen(window_, a.what == "fullscreen");
+                frontend_->set_fullscreen(a.what == "fullscreen");
             } else if (a.what == "snapshot") {
                 snapshot_ = a.arg;
                 dirty_ = true;
@@ -462,7 +482,7 @@ private:
 
     bool scaled() const
     {
-        const Size px = pixel_size(window_);
+        const Size px = pixel_size();
         return px != desktop_;
     }
 
@@ -573,22 +593,14 @@ private:
     }
 
     // The display backend: the platform's own unless --presenter sdl, SDL's
-    // renderer where there is none or it fails.
+    // renderer where there is none or it fails (the SDL frontend).
     bool make_presenter()
     {
         std::string err;
-        // the native presenters draw system surfaces only: the software
-        // decoder's I420 pictures (where there are none) go to SDL
-        if (opt_.native_presenter && !software_surfaces() &&
-            (opt_.decoder == DecoderChoice::Software || opt_.decoder == DecoderChoice::SoftwareC))
+        const bool native = opt_.native_presenter && !software_needs_sdl(opt_);
+        if (opt_.native_presenter && !native)
             std::fprintf(stderr, "urdpc: the software decoder's pictures go through SDL's renderer\n");
-        else if (opt_.native_presenter) {
-            presenter_ = make_native_presenter(window_, opt_.native_mode, &err);
-            if (!presenter_)
-                std::fprintf(stderr, "urdpc: native presenter: %s; SDL's renderer instead\n", err.c_str());
-        }
-        if (!presenter_)
-            presenter_ = make_sdl_presenter(window_, opt_.vsync, &err);
+        presenter_ = frontend_->make_presenter(native, opt_.native_mode, opt_.vsync, &err);
         if (!presenter_) {
             std::fprintf(stderr, "urdpc: %s\n", err.c_str());
             return false;
@@ -649,7 +661,9 @@ private:
         j.refresh_ns = slot.refresh_ns;
         j.frame = layers_frame_;
         j.ts = layers_ts_;
-        SDL_GetWindowSizeInPixels(window_, &j.width, &j.height);
+        const Size px = pixel_size();
+        j.width = static_cast<int>(px.width);
+        j.height = static_cast<int>(px.height);
         off_slot_ = slot;
         if (!handoff_.arm(std::move(j)))
             return false;
@@ -682,9 +696,7 @@ private:
     void wake_ui(Wake w = Wake::Other)
     {
         wakes_[static_cast<int>(w)].fetch_add(1, std::memory_order_relaxed);
-        SDL_Event e{};
-        e.type = wake_event_;
-        SDL_PushEvent(&e);
+        frontend_->wake();
     }
 
     std::string jitter_label() const
@@ -799,28 +811,6 @@ private:
             next_present_at_ = now + static_cast<uint64_t>(std::ceil(wait));
     }
 
-    // a mouse event's window coordinates to desktop pixels
-    void to_desktop(SDL_Event* e) const
-    {
-        float* x = nullptr;
-        float* y = nullptr;
-        switch (e->type) {
-        case SDL_EVENT_MOUSE_MOTION:
-            x = &e->motion.x, y = &e->motion.y;
-            break;
-        case SDL_EVENT_MOUSE_BUTTON_DOWN:
-        case SDL_EVENT_MOUSE_BUTTON_UP:
-            x = &e->button.x, y = &e->button.y;
-            break;
-        case SDL_EVENT_MOUSE_WHEEL:
-            x = &e->wheel.mouse_x, y = &e->wheel.mouse_y;
-            break;
-        default:
-            return;
-        }
-        presenter_->window_to_desktop(*x, *y, x, y);
-    }
-
     // `slot`: the refresh it is for (the low-latency pacer's), none: at once
     void present(const std::optional<LowLatencyPacer::Slot>& slot = std::nullopt)
     {
@@ -891,80 +881,73 @@ private:
         }
     }
 
-    void handle(const SDL_Event& ev)
+public:
+    // Frontend::Driver
+    void on_event(const UiEvent& ev) override
     {
-        if (ev.type == wake_event_)
-            return;
-        SDL_Event e = ev;
-        switch (e.type) {
-        case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
-        case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
-        case SDL_EVENT_DISPLAY_ADDED:
-        case SDL_EVENT_DISPLAY_REMOVED:
+        UiEvent e = ev;
+        switch (e.kind) {
+        case UiEvent::Kind::DisplayChanged:
             refresh_hz_ = 0;
             break;
-        case SDL_EVENT_QUIT:
-        case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+        case UiEvent::Kind::Quit:
             running_ = false;
             break;
-        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
-            policy_.window_size(pixel_size(window_), now_ms());
+        case UiEvent::Kind::PixelSize:
+            policy_.window_size(pixel_size(), now_ms());
             dirty_ = true;
             break;
-        case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
-        case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
-            policy_.window_size(pixel_size(window_), now_ms(), true);
+        case UiEvent::Kind::Fullscreen:
+            policy_.window_size(pixel_size(), now_ms(), true);
             dirty_ = true;
             break;
-        case SDL_EVENT_WINDOW_EXPOSED:
+        case UiEvent::Kind::Exposed:
             dirty_ = true;
             break;
-        case SDL_EVENT_WINDOW_MINIMIZED:
+        case UiEvent::Kind::Minimized:
             conn_->post([](RdpClient& c) { c.set_output(false); });
             break;
-        case SDL_EVENT_WINDOW_RESTORED:
+        case UiEvent::Kind::Restored:
             conn_->post([](RdpClient& c) { c.set_output(true); });
             break;
-        case SDL_EVENT_WINDOW_FOCUS_LOST:
+        case UiEvent::Kind::FocusLost:
             release_keys();
             break;
-        case SDL_EVENT_WINDOW_FOCUS_GAINED:
+        case UiEvent::Kind::FocusGained:
             sync_locks();
             break;
-        case SDL_EVENT_KEY_DOWN:
-        case SDL_EVENT_KEY_UP:
+        case UiEvent::Kind::Key:
             jitter_.input(steady_ms());
-            key(e.key);
+            key(e);
             break;
-        case SDL_EVENT_MOUSE_MOTION:
-        case SDL_EVENT_MOUSE_BUTTON_DOWN:
-        case SDL_EVENT_MOUSE_BUTTON_UP:
-        case SDL_EVENT_MOUSE_WHEEL:
+        case UiEvent::Kind::Motion:
+        case UiEvent::Kind::Button:
+        case UiEvent::Kind::Wheel:
             // the pointer is drawn here: moving it needs no picture soon,
             // dragging, clicking and scrolling do
-            if (e.type != SDL_EVENT_MOUSE_MOTION || e.motion.state)
+            if (e.kind != UiEvent::Kind::Motion || e.buttons)
                 jitter_.input(steady_ms());
-            to_desktop(&e);
+            // window coordinates to desktop pixels
+            presenter_->window_to_desktop(e.x, e.y, &e.x, &e.y);
             mouse(e);
-            break;
-        default:
             break;
         }
     }
 
+private:
     void send(std::vector<InputEvent> ev)
     {
         if (!ev.empty())
             conn_->post([ev = std::move(ev)](RdpClient& c) { c.send_input(ev); });
     }
 
-    void key(const SDL_KeyboardEvent& k)
+    void key(const UiEvent& k)
     {
         // Ctrl+Alt+Enter: full screen, not sent
-        const bool ctrl_alt = (k.mod & SDL_KMOD_CTRL) && (k.mod & SDL_KMOD_ALT);
+        const bool ctrl_alt = (k.mods & kModCtrl) && (k.mods & kModAlt);
         if (k.scancode == SDL_SCANCODE_RETURN && ctrl_alt) {
             if (k.down && !k.repeat)
-                SDL_SetWindowFullscreen(window_, !(SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN));
+                frontend_->set_fullscreen(!frontend_->fullscreen());
             return;
         }
         if (k.down)
@@ -999,11 +982,11 @@ private:
 
     void sync_locks()
     {
-        const SDL_Keymod m = SDL_GetModState();
+        const uint32_t m = frontend_->lock_mods();
         InputEvent e;
         e.kind = InputEvent::Kind::Sync;
-        e.flags = static_cast<uint8_t>(((m & SDL_KMOD_SCROLL) ? 0x01 : 0) | ((m & SDL_KMOD_NUM) ? 0x02 : 0) |
-                                       ((m & SDL_KMOD_CAPS) ? 0x04 : 0));
+        e.flags = static_cast<uint8_t>(((m & kModScroll) ? 0x01 : 0) | ((m & kModNum) ? 0x02 : 0) |
+                                       ((m & kModCaps) ? 0x04 : 0));
         send({e});
     }
 
@@ -1022,31 +1005,30 @@ private:
         return static_cast<uint16_t>(static_cast<uint16_t>(std::clamp(v, -256, 255)) & 0x1FF);
     }
 
-    void mouse(const SDL_Event& e)
+    void mouse(const UiEvent& e)
     {
         InputEvent m;
         m.kind = InputEvent::Kind::Mouse;
-        switch (e.type) {
-        case SDL_EVENT_MOUSE_MOTION:
-            mouse_x_ = clamp_x(e.motion.x);
-            mouse_y_ = clamp_y(e.motion.y);
+        switch (e.kind) {
+        case UiEvent::Kind::Motion:
+            mouse_x_ = clamp_x(e.x);
+            mouse_y_ = clamp_y(e.y);
             m.pointer_flags = kPtrMove;
             break;
-        case SDL_EVENT_MOUSE_BUTTON_DOWN:
-        case SDL_EVENT_MOUSE_BUTTON_UP: {
-            mouse_x_ = clamp_x(e.button.x);
-            mouse_y_ = clamp_y(e.button.y);
-            const bool down = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+        case UiEvent::Kind::Button: {
+            mouse_x_ = clamp_x(e.x);
+            mouse_y_ = clamp_y(e.y);
+            const bool down = e.down;
             uint16_t b = 0;
-            switch (e.button.button) {
-            case SDL_BUTTON_LEFT: b = kPtrButton1; break;
-            case SDL_BUTTON_RIGHT: b = kPtrButton2; break;
-            case SDL_BUTTON_MIDDLE: b = kPtrButton3; break;
-            case SDL_BUTTON_X1:
-            case SDL_BUTTON_X2:
+            switch (e.button) {
+            case kButtonLeft: b = kPtrButton1; break;
+            case kButtonRight: b = kPtrButton2; break;
+            case kButtonMiddle: b = kPtrButton3; break;
+            case kButtonX1:
+            case kButtonX2:
                 m.kind = InputEvent::Kind::MouseX;
                 m.pointer_flags = static_cast<uint16_t>((down ? kPtrXDown : 0) |
-                                                        (e.button.button == SDL_BUTTON_X1 ? kPtrXButton1 : kPtrXButton2));
+                                                        (e.button == kButtonX1 ? kPtrXButton1 : kPtrXButton2));
                 break;
             default: return;
             }
@@ -1058,11 +1040,11 @@ private:
             }
             break;
         }
-        case SDL_EVENT_MOUSE_WHEEL: {
+        case UiEvent::Kind::Wheel: {
             std::vector<InputEvent> ev;
             // trackpads scroll in fractions of a notch: keep the remainder
-            wheel_y_ += e.wheel.y * 120;
-            wheel_x_ += e.wheel.x * 120;
+            wheel_y_ += e.wheel_y * 120;
+            wheel_x_ += e.wheel_x * 120;
             for (auto [acc, flag] : {std::pair<float*, uint16_t>{&wheel_y_, kPtrWheel}, {&wheel_x_, kPtrHWheel}}) {
                 while (std::fabs(*acc) >= 1) {
                     const int v = static_cast<int>(std::clamp(*acc, -255.0f, 255.0f));
@@ -1089,17 +1071,17 @@ private:
     {
         switch (p.kind) {
         case PointerEvent::Kind::Hidden:
-            SDL_HideCursor();
+            frontend_->hide_pointer();
             return;
         case PointerEvent::Kind::Default:
-            set_cursor(SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT));
+            frontend_->default_pointer();
             return;
         case PointerEvent::Kind::Position: {
-            if (!(SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS))
+            if (!frontend_->focused())
                 return;
             float wx = 0, wy = 0;
             presenter_->desktop_to_window(p.x, p.y, &wx, &wy);
-            SDL_WarpMouseInWindow(window_, wx, wy);
+            frontend_->warp_pointer(wx, wy);
             return;
         }
         case PointerEvent::Kind::Shape:
@@ -1107,56 +1089,17 @@ private:
         }
         if (!p.width || !p.height || p.bgra.size() != size_t{p.width} * p.height * 4)
             return;
-        // premultiplied BGRA in memory is ARGB8888 on little-endian; SDL wants
-        // straight alpha
-        SDL_Surface* s = SDL_CreateSurface(p.width, p.height, SDL_PIXELFORMAT_ARGB8888);
-        if (!s)
-            return;
-        for (uint32_t y = 0; y < p.height; y++) {
-            const uint8_t* in = p.bgra.data() + size_t{y} * p.width * 4;
-            uint8_t* out = static_cast<uint8_t*>(s->pixels) + size_t{y} * static_cast<size_t>(s->pitch);
-            for (uint32_t x = 0; x < p.width; x++, in += 4, out += 4) {
-                const uint8_t a = in[3];
-                for (int c = 0; c < 3; c++)
-                    out[c] = a == 0 || a == 255 ? in[c] : static_cast<uint8_t>(std::min(255, in[c] * 255 / a));
-                out[3] = a;
-            }
-        }
-        // the cursor follows the desktop scale: one desktop pixel is
+        // the pointer follows the desktop scale: one desktop pixel is
         // `points` window points
-        const float points = presenter_->desktop_scale() / SDL_GetWindowPixelDensity(window_);
-        SDL_Cursor* c = nullptr;
-        int hx = p.hot_x, hy = p.hot_y;
-        if (std::fabs(points - 1) > 0.01f) {
-            const int w = std::max(1, static_cast<int>(std::lround(p.width * points)));
-            const int h = std::max(1, static_cast<int>(std::lround(p.height * points)));
-            SDL_Surface* base = SDL_ScaleSurface(s, w, h, SDL_SCALEMODE_LINEAR);
-            if (base) {
-                SDL_AddSurfaceAlternateImage(base, s);  // the full resolution for dense displays
-                hx = static_cast<int>(p.hot_x * points);
-                hy = static_cast<int>(p.hot_y * points);
-                c = SDL_CreateColorCursor(base, std::min(hx, w - 1), std::min(hy, h - 1));
-                SDL_DestroySurface(base);
-            }
-        }
-        if (!c)
-            c = SDL_CreateColorCursor(s, hx, hy);
-        SDL_DestroySurface(s);
-        set_cursor(c);
-    }
-
-    void set_cursor(SDL_Cursor* c)
-    {
-        if (!c)
-            return;
-        SDL_SetCursor(c);
-        SDL_ShowCursor();
-        if (cursor_)
-            SDL_DestroyCursor(cursor_);
-        cursor_ = c;
+        frontend_->shape_pointer(p, presenter_->desktop_scale() / frontend_->pixel_density());
     }
 
     Options opt_;
+    const bool native_frontend_;
+    std::unique_ptr<Frontend> frontend_;
+    uint64_t title_at_ = 0;       // the next title and stats update
+    uint64_t last_stats_ms_ = 0;  // the last one
+    SessionStats last_stats_;
     std::vector<Action> script_;
     uint64_t script_start_ = 0;
     std::string snapshot_;
@@ -1177,16 +1120,8 @@ private:
     // event (asking AppKit for the window's display on every loop was 1.5% of the client's CPU)
     double refresh_hz() const
     {
-        if (refresh_hz_ > 0)
-            return refresh_hz_;
-        const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window_));
-        if (!m)
-            return 0;
-        // exact (59.94 is not 60: a little too fast fills the drawables up)
-        if (m->refresh_rate_numerator > 0 && m->refresh_rate_denominator > 0)
-            refresh_hz_ = static_cast<double>(m->refresh_rate_numerator) / m->refresh_rate_denominator;
-        else
-            refresh_hz_ = static_cast<double>(m->refresh_rate);
+        if (refresh_hz_ <= 0)
+            refresh_hz_ = frontend_->refresh_hz();
         return refresh_hz_;
     }
     mutable double refresh_hz_ = 0;  // 0: ask again
@@ -1260,7 +1195,6 @@ private:
             probe_.reset();
         }
     }
-    SDL_Window* window_ = nullptr;
     std::unique_ptr<Presenter> presenter_;
     FrameSync window_sync_;  // window changes, with the next present
     std::unique_ptr<PreciseWaker> waker_;  // hand-overs on time
@@ -1276,8 +1210,6 @@ private:
     uint64_t probe_present_ = 0;  // the present that carried the probe's change
     static constexpr uint64_t kHiddenPollMs = 100;
     static constexpr uint64_t kPresentRetryMs = 5;
-    SDL_Cursor* cursor_ = nullptr;
-    uint32_t wake_event_ = 0;
     // the clipboard outlives the connection (its tasks point to it)
     std::unique_ptr<LocalClipboard> clipboard_;
     std::unique_ptr<ClipSync> clip_;
@@ -1421,7 +1353,9 @@ int main(int argc, char** argv)
     // which (~43 ms at 48 kHz) are always ahead of what is heard
     if (o.audio_device_frames > 0)
         SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, std::to_string(o.audio_device_frames).c_str());
-    if (!SDL_Init(SDL_INIT_VIDEO)) {
+    const bool native = use_native_frontend(o);
+    // SDL without its video under the native frontend: the sound and the clock
+    if (!SDL_Init(native ? 0 : SDL_INIT_VIDEO)) {
         std::fprintf(stderr, "urdpc: SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
@@ -1453,7 +1387,7 @@ int main(int argc, char** argv)
         Options run = o;
         run.user = login->user;
         run.password = login->password;
-        App app(std::move(run));
+        App app(std::move(run), native);
         code = app.run();
         after_login(lc, *login, app.logged_in(), app.denied());
         if (!app.denied())

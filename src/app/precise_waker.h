@@ -131,13 +131,16 @@ private:
     int64_t at_ns_ = 0;
     uint64_t wakes_ = 0;
     int64_t last_wake_ns_ = 0;
+#if defined(__APPLE__)
+    // set by the thread itself (make_real_time); declared before it, or its
+    // initializer would run after the thread started and zero what it set
+    mach_timebase_info_data_t tb_{};
+#endif
     std::thread thread_;  // last: starts after the rest is set
 
     static constexpr int64_t kLastStretch = 1'000'000;  // waited without the condition variable
 
 #if defined(__APPLE__)
-    mach_timebase_info_data_t tb_{};
-
     uint64_t to_abs(int64_t ns) const { return static_cast<uint64_t>(ns) * tb_.denom / tb_.numer; }
 
     // a real-time thread: the work asked for within its constraint of a wake

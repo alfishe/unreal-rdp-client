@@ -26,6 +26,7 @@
 #include "app/web_dialog.h"
 #include "app/known_hosts.h"
 #include "app/keymap.h"
+#include "app/mac_input.h"
 #include "app/options.h"
 #include "app/quality.h"
 #include "app/resize_policy.h"
@@ -1329,6 +1330,113 @@ static void test_phase_lock()
     CHECK(!none.report(9000));
 }
 
+// the macOS frontend's keys: SDL's Cocoa table and its event rules
+static void test_mac_scancodes()
+{
+    CHECK_EQ(mac_scancode(0, false), SDL_SCANCODE_A);
+    CHECK_EQ(mac_scancode(36, false), SDL_SCANCODE_RETURN);
+    CHECK_EQ(mac_scancode(55, false), SDL_SCANCODE_LGUI);
+    CHECK_EQ(mac_scancode(54, false), SDL_SCANCODE_RGUI);
+    CHECK_EQ(mac_scancode(123, false), SDL_SCANCODE_LEFT);
+    CHECK_EQ(mac_scancode(76, false), SDL_SCANCODE_KP_ENTER);
+    CHECK_EQ(mac_scancode(66, false), 0);  // no key
+    CHECK_EQ(mac_scancode(200, false), 0);
+    // ISO: the section key and the grave key trade places
+    CHECK_EQ(mac_scancode(10, false), SDL_SCANCODE_NONUSBACKSLASH);
+    CHECK_EQ(mac_scancode(50, false), SDL_SCANCODE_GRAVE);
+    CHECK_EQ(mac_scancode(10, true), SDL_SCANCODE_GRAVE);
+    CHECK_EQ(mac_scancode(50, true), SDL_SCANCODE_NONUSBACKSLASH);
+    CHECK_EQ(mac_scancode(0, true), SDL_SCANCODE_A);
+}
+
+static void test_mac_wheel()
+{
+    // a wheel: whole notches away from zero, x as SDL negates it
+    WheelNotches w = mac_wheel(false, 0.2, -0.3, 0, 0);
+    CHECK_EQ(w.x, -1.0f);
+    CHECK_EQ(w.y, -1.0f);
+    w = mac_wheel(false, -2.5, 1.0, 0, 0);
+    CHECK_EQ(w.x, 3.0f);
+    CHECK_EQ(w.y, 1.0f);
+    w = mac_wheel(false, 0, 0, 5, 5);
+    CHECK_EQ(w.x, 0.0f);
+    CHECK_EQ(w.y, 0.0f);
+    // a trackpad: a tenth of the precise deltas, fractions kept
+    w = mac_wheel(true, 9, 9, 3, -4);
+    CHECK(std::fabs(w.x + 0.3f) < 1e-6f);
+    CHECK(std::fabs(w.y + 0.4f) < 1e-6f);
+}
+
+static void test_mac_keys()
+{
+    std::vector<UiEvent> ev;
+    MacKeys k([&](const UiEvent& u) { ev.push_back(u); });
+    // a press, a held press (a repeat), a release, a stray release
+    k.key(SDL_SCANCODE_A, true);
+    k.key(SDL_SCANCODE_A, true);
+    k.key(SDL_SCANCODE_A, false);
+    k.key(SDL_SCANCODE_A, false);
+    CHECK_EQ(ev.size(), size_t{3});
+    CHECK(ev[0].down && !ev[0].repeat);
+    CHECK(ev[1].down && ev[1].repeat);
+    CHECK(!ev[2].down);
+    k.key(0, true);  // unknown keys are dropped
+    CHECK_EQ(ev.size(), size_t{3});
+
+    // left Control then right Option: each once, mods include the key itself
+    ev.clear();
+    k.flags_changed(kMacControl | kMacDevLCtl);
+    k.flags_changed(kMacControl | kMacDevLCtl);
+    k.flags_changed(kMacControl | kMacDevLCtl | kMacOption | kMacDevRAlt);
+    CHECK_EQ(ev.size(), size_t{2});
+    CHECK_EQ(ev[0].scancode, SDL_SCANCODE_LCTRL);
+    CHECK_EQ(ev[0].mods, uint32_t{kModCtrl});
+    CHECK_EQ(ev[1].scancode, SDL_SCANCODE_RALT);
+    CHECK_EQ(ev[1].mods, uint32_t{kModCtrl | kModAlt});
+    k.key(SDL_SCANCODE_RETURN, true);
+    CHECK_EQ(ev.back().mods, uint32_t{kModCtrl | kModAlt});  // Ctrl+Alt+Enter is seen as such
+    // device bits that disagree with the flag: the flag wins (SDL)
+    ev.clear();
+    k.flags_changed(kMacDevLShift);  // Control and Option gone from the flags: released
+    CHECK(!k.held(SDL_SCANCODE_LCTRL) && !k.held(SDL_SCANCODE_RALT));
+    CHECK(!k.held(SDL_SCANCODE_LSHIFT));
+    k.flags_changed(kMacShift);
+    CHECK(k.held(SDL_SCANCODE_LSHIFT) && k.held(SDL_SCANCODE_RSHIFT));
+    // focus lost: every held key released, nothing left
+    ev.clear();
+    k.release_all();
+    CHECK_EQ(ev.size(), size_t{3});  // RETURN, LSHIFT, RSHIFT, each once
+    for (const auto& u : ev)
+        CHECK(!u.down);
+    CHECK_EQ(k.mods(), uint32_t{0});
+
+    // caps lock: its state only, a press and release when it changes
+    ev.clear();
+    k.flags_changed(kMacCapsLock);
+    CHECK_EQ(ev.size(), size_t{2});
+    CHECK(ev[0].down && ev[0].scancode == SDL_SCANCODE_CAPSLOCK && !ev[1].down);
+    CHECK_EQ(k.lock_mods(), uint32_t{kModCaps});
+    k.flags_changed(kMacCapsLock);
+    CHECK_EQ(ev.size(), size_t{2});
+    k.flags_changed(0);
+    CHECK_EQ(ev.size(), size_t{4});
+    CHECK_EQ(k.lock_mods(), uint32_t{0});
+    // caps lock held by a key event when the flags change: still in step
+    ev.clear();
+    k.key(SDL_SCANCODE_CAPSLOCK, true);  // toggles on
+    CHECK_EQ(k.lock_mods(), uint32_t{kModCaps});
+    k.flags_changed(0);  // the system says off
+    CHECK_EQ(k.lock_mods(), uint32_t{0});
+    CHECK(!k.held(SDL_SCANCODE_CAPSLOCK));
+    k.flags_changed(kMacCapsLock);
+    CHECK_EQ(k.lock_mods(), uint32_t{kModCaps});
+    k.flags_changed(0);
+    // the keypad's Clear toggles num lock, as SDL
+    k.key(SDL_SCANCODE_NUMLOCKCLEAR, true);
+    k.key(SDL_SCANCODE_NUMLOCKCLEAR, false);
+    CHECK_EQ(k.lock_mods(), uint32_t{kModNum});
+}
+
 int main()
 {
     test_phase_lock();
@@ -1357,6 +1465,9 @@ int main()
     test_availability();
     test_keymap();
     test_key_events();
+    test_mac_scancodes();
+    test_mac_wheel();
+    test_mac_keys();
     test_texture_cache_reuse();
     test_texture_cache_failure();
     test_texture_cache_uncached();

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The presenter on macOS: the SDL window's
-// CAMetalLayer, the view's CADisplayLink for the refresh ticks, and each
+// The presenter on macOS: the window view's
+// CAMetalLayer (the AppKit frontend's view, or SDL's Metal view), the view's CADisplayLink for the refresh ticks, and each
 // drawable's presentedTime for the screen times. Two ways to draw:
 //
 // - layers (the default): each picture's IOSurface is a Core Animation
@@ -17,8 +17,8 @@
 // Neither has a colour space: the values go to the display as they are, as
 // SDL's renderer leaves them.
 //
-// The display link runs on the main run loop (the UI thread, which SDL's
-// event wait spins), in its common modes so it ticks through live resizes;
+// The display link runs on the main run loop (the UI thread, which the
+// frontend's event wait spins), in its common modes so it ticks through live resizes;
 // its ticks give the grid of refreshes. It is paused while nobody wants them.
 // A present asked for a time goes through presentDrawable:atTime:. Presented
 // handlers run on Metal's threads and only queue screen times, under a lock,
@@ -95,14 +95,12 @@ constexpr CGFloat kProbeSize = 16;  // the layers mode's drawable, scaled up
 class MetalPresenter final : public Presenter
 {
 public:
-    MetalPresenter(SDL_Window* window, SDL_MetalView view, bool layers)
-        : window_(window), view_(view), layers_mode_(layers)
-    {
-    }
+    MetalPresenter(NativeView v, bool layers) : host_(std::move(v)), view_(host_.view), layers_mode_(layers) {}
 
     bool init(std::string* err)
     {
-        layer_ = (__bridge CAMetalLayer*)SDL_Metal_GetLayer(view_);
+        id l = ((__bridge NSView*)view_).layer;
+        layer_ = [l isKindOfClass:[CAMetalLayer class]] ? (CAMetalLayer*)l : nil;
         device_ = MTLCreateSystemDefaultDevice();
         if (!layer_ || !device_) {
             *err = "no Metal device or layer";
@@ -153,7 +151,8 @@ public:
         }
         if (activity_)
             [NSProcessInfo.processInfo endActivity:activity_];
-        SDL_Metal_DestroyView(view_);
+        if (host_.release)
+            host_.release();
     }
 
     bool queues_presents() const override { return !layers_mode_; }
@@ -194,7 +193,7 @@ public:
             return present_layers(layers, number, snapshot);
         @autoreleasepool {
             int pw = 0, ph = 0;
-            SDL_GetWindowSizeInPixels(window_, &pw, &ph);
+            host_.pixel_size(&pw, &ph);
             if (pw <= 0 || ph <= 0)
                 return false;
             const CGSize size = CGSizeMake(pw, ph);
@@ -250,7 +249,7 @@ public:
 
     void window_to_desktop(float wx, float wy, float* x, float* y) const override
     {
-        const float d = SDL_GetWindowPixelDensity(window_);
+        const float d = host_.pixel_density();
         const Viewport v = viewport();
         *x = v.to_desktop_x(wx * d);
         *y = v.to_desktop_y(wy * d);
@@ -258,7 +257,7 @@ public:
 
     void desktop_to_window(float x, float y, float* wx, float* wy) const override
     {
-        const float d = SDL_GetWindowPixelDensity(window_);
+        const float d = host_.pixel_density();
         const Viewport v = viewport();
         *wx = v.to_drawable_x(x) / d;
         *wy = v.to_drawable_y(y) / d;
@@ -354,7 +353,7 @@ private:
     bool present_layers(const std::vector<Layer>& layers, uint64_t number, const std::string& snapshot)
     {
         int pw = 0, ph = 0;
-        SDL_GetWindowSizeInPixels(window_, &pw, &ph);
+        host_.pixel_size(&pw, &ph);
         if (!present_layers_core(layers, number, pw, ph, true, &marks_))
             return false;
         draw_late_window_changes();
@@ -471,8 +470,8 @@ private:
         SDL_DestroySurface(s);
     }
 
-    SDL_Window* window_;
-    SDL_MetalView view_;
+    NativeView host_;
+    void* view_;  // the NSView
     bool layers_mode_;
     std::unique_ptr<LayerTree> tree_;  // the layers mode
     id<NSObject> activity_ = nil;
@@ -516,6 +515,14 @@ private:
     }
 };
 
+std::unique_ptr<Presenter> make_view_presenter(NativeView v, NativeMode mode, std::string* err)
+{
+    auto p = std::make_unique<MetalPresenter>(std::move(v), mode != NativeMode::Render);
+    if (!p->init(err))
+        return nullptr;  // the destructor releases the view
+    return p;
+}
+
 std::unique_ptr<Presenter> make_native_presenter(SDL_Window* window, NativeMode mode, std::string* err)
 {
     SDL_MetalView view = SDL_Metal_CreateView(window);
@@ -523,10 +530,12 @@ std::unique_ptr<Presenter> make_native_presenter(SDL_Window* window, NativeMode 
         *err = std::string("SDL_Metal_CreateView: ") + SDL_GetError();
         return nullptr;
     }
-    auto p = std::make_unique<MetalPresenter>(window, view, mode != NativeMode::Render);
-    if (!p->init(err))
-        return nullptr;  // the destructor takes the view
-    return p;
+    NativeView v;
+    v.view = view;
+    v.pixel_size = [window](int* w, int* h) { SDL_GetWindowSizeInPixels(window, w, h); };
+    v.pixel_density = [window] { return SDL_GetWindowPixelDensity(window); };
+    v.release = [view] { SDL_Metal_DestroyView(view); };
+    return make_view_presenter(std::move(v), mode, err);
 }
 
 SDL_WindowFlags native_presenter_window_flag()

@@ -19,3 +19,9 @@ race:libglib-2.0.so
 race:libgio-2.0.so
 race:libgobject-2.0.so
 race:libfontconfig.so
+
+# Blocks handed to Metal (addCompletedHandler, addPresentedHandler): Block_copy writes the captured
+# variables inside the call, Metal's thread reads them when the handler runs. Metal orders the two
+# but is not built with ThreadSanitizer. Only the capture copy is suppressed, races in the handlers'
+# bodies still show.
+race:_call_copy_helpers_excp

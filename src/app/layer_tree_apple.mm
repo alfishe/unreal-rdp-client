@@ -69,7 +69,9 @@ LayerTree::LayerTree(void* parent) : impl_(std::make_unique<Impl>())
 {
     impl_->parent = (__bridge CALayer*)parent;
     impl_->root = [CALayer layer];
-    impl_->root.geometryFlipped = YES;  // y down, as the desktop
+    // y down, as the desktop, whichever way the parent goes (a flipped
+    // view's backing layer is flipped already)
+    impl_->root.geometryFlipped = !impl_->parent.geometryFlipped;
     impl_->root.frame = impl_->parent.bounds;
     impl_->root.masksToBounds = YES;
     [impl_->parent addSublayer:impl_->root];
@@ -84,6 +86,7 @@ size_t LayerTree::update(const std::vector<Layer>& layers, const Viewport& vp, f
 {
     Impl& m = *impl_;
     m.root.frame = m.parent.bounds;
+    m.root.geometryFlipped = !m.parent.geometryFlipped;
     size_t n = 0, skipped = 0;
     for (const Layer& l : layers) {
         const bool rgb = l.picture.kind == DecodedPicture::Kind::BGRA;

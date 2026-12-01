@@ -324,6 +324,22 @@ void push_bits(std::vector<bool>* b, uint32_t v, int n)
 }
 
 // sps_with_full_range, and the colour description where `matrix` is given
+// `remove` bits at `at` replaced by `bits`. Not vector<bool>::insert/erase:
+// libc++'s unaligned bit copy in them shifts by 64 (LLVM 23, found by
+// fuzz_h264 under UBSan), undefined and on arm64 a wrong mask.
+void splice_bits(std::vector<bool>* b, size_t at, size_t remove, const std::vector<bool>& bits)
+{
+    std::vector<bool> out;
+    out.reserve(b->size() - remove + bits.size() + 32);
+    for (size_t i = 0; i < at; i++)
+        out.push_back((*b)[i]);
+    for (const bool x : bits)
+        out.push_back(x);
+    for (size_t i = at + remove; i < b->size(); i++)
+        out.push_back((*b)[i]);
+    b->swap(out);
+}
+
 Bytes rewrite_signal(ByteView sps, bool full, std::optional<uint8_t> matrix)
 {
     if (sps.empty() || (sps[0] & 0x1F) != kNalSps)
@@ -352,7 +368,7 @@ Bytes rewrite_signal(ByteView sps, bool full, std::optional<uint8_t> matrix)
         push_bits(&colour, *matrix, 8);
     }
     std::vector<bool> signal{true, true, false, true, full, matrix.has_value()};
-    signal.insert(signal.end(), colour.begin(), colour.end());
+    splice_bits(&signal, signal.size(), 0, colour);
     if (v->signal) {
         if (v->full_flag >= end)
             return {};
@@ -369,21 +385,20 @@ Bytes rewrite_signal(ByteView sps, bool full, std::optional<uint8_t> matrix)
                 put_bits(&b, flag + 17, *matrix, 8);
             } else {
                 b[flag] = true;
-                b.insert(b.begin() + static_cast<std::ptrdiff_t>(flag + 1), colour.begin(), colour.end());
+                splice_bits(&b, flag + 1, 0, colour);
             }
         }
     } else if (v->vui) {
         if (v->signal_flag >= end)
             return {};
-        b.erase(b.begin() + static_cast<std::ptrdiff_t>(v->signal_flag));
-        b.insert(b.begin() + static_cast<std::ptrdiff_t>(v->signal_flag), signal.begin(), signal.end());
+        splice_bits(&b, v->signal_flag, 1, signal);
     } else {
         if (v->vui_flag + 1 != end)  // the VUI flag is the SPS's last field
             return {};
         b[v->vui_flag] = true;
         b.push_back(false);  // aspect_ratio_info_present_flag
         b.push_back(false);  // overscan_info_present_flag
-        b.insert(b.end(), signal.begin(), signal.end());
+        splice_bits(&b, b.size(), 0, signal);
         // chroma_loc_info, timing_info, nal_hrd, vcl_hrd, pic_struct,
         // bitstream_restriction: none
         for (int i = 0; i < 6; i++)

@@ -113,6 +113,9 @@ void calibrate()
 
 // the layers drawn as the window server would: a parent of w x h points
 // at one pixel per point, black behind
+// the parent layer flipped, as the backing layer of a flipped NSView
+bool g_flip_parent = false;
+
 Image render_once(const std::vector<Layer>& layers, uint32_t desk_w, uint32_t desk_h, int w, int h, LayerTree** keep)
 {
     MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -142,6 +145,7 @@ Image render_once(const std::vector<Layer>& layers, uint32_t desk_w, uint32_t de
             *keep = tree;
     }
     parent.frame = CGRectMake(0, 0, w, h);
+    parent.geometryFlipped = g_flip_parent;
     const Viewport vp = Viewport::fit(desk_w, desk_h, static_cast<uint32_t>(w), static_cast<uint32_t>(h), false);
     tree->update(layers, vp, 1);
     r.layer = parent;
@@ -625,6 +629,24 @@ void test_placement(const DecodedPicture& p)
     }
 }
 
+// a flipped parent (a flipped view's backing layer): the desktop's top is
+// still at the top. The first native frontend had a flipped view, and with
+// two bands the bottom one came out on top (GNOME's top bar mid-window).
+void test_flipped_parent(const DecodedPicture& p)
+{
+    const int W = static_cast<int>(p.width), H = static_cast<int>(p.height);
+    const uint32_t w = p.width, h = p.height;
+    const auto ref = reference_rgb(p);
+    g_flip_parent = true;
+    // the top band only (a desktop's first band, e.g. GNOME's top bar)
+    const Image im = render({{p, w, h / 2, 0, 0, w, h / 2}}, w, h, W, H);
+    g_flip_parent = false;
+    const Diff d = compare_region(im, 0, 0, W, H / 2 - 1, ref, w, 0, 0);
+    report("flipped parent, top band", d);
+    CHECK(d.max <= 2);
+    CHECK(black(im, 0, H / 2, W, H / 2));
+}
+
 // a replaced picture is let go at the commit, the one shown is held
 void test_holding()
 {
@@ -739,6 +761,7 @@ int main()
             test_streams();
             test_placement(from_rgb(320, 192, false));
             test_placement(from_rgb(320, 192, true));
+            test_flipped_parent(from_rgb(320, 192, false));
         }
         test_holding();
         test_trimmed();
