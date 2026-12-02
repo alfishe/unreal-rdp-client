@@ -21,6 +21,14 @@
 // and the server must not slow down for it. With ack_on_present the UI
 // thread acknowledges once on screen instead; frames it did not get to are
 // replaced by newer ones (latest wins) and acknowledged with them.
+//
+// Surfaces a server draws with more than video (Windows: ClearCodec,
+// planar, solid fills, copies, the bitmap cache) become canvases: pixels in
+// memory, from their first such command on. The I/O thread queues the
+// commands in order; the finishing thread runs them once the frame's video
+// is decoded (video on a canvas: its regions copied from the decoded
+// picture) and publishes each changed canvas as a new picture. Surfaces
+// with video alone keep the decoded pictures as they are (no copy).
 #pragma once
 
 #include <condition_variable>
@@ -40,9 +48,13 @@
 #include "app/avc444_combiner.h"
 #include "app/clip_sync.h"
 #include "app/decode_pool.h"
+#include "app/picture_pixels.h"
 #include "app/resize_policy.h"
 #include "app/video_decoder.h"
 #include "client/rdp_client.h"
+#include "codec/canvas.h"
+#include "codec/clear.h"
+#include "codec/progressive.h"
 
 namespace urdpc {
 
@@ -131,7 +143,9 @@ public:
     void on_wire_to_surface2(const GfxWireToSurface2& v) override;
     void on_solid_fill(const GfxSolidFill& v) override;
     void on_surface_to_surface(const GfxSurfaceToSurface& v) override;
+    void on_surface_to_cache(const GfxSurfaceToCache& v) override;
     void on_cache_to_surface(const GfxCacheToSurface& v) override;
+    void on_evict_cache_entry(uint16_t slot) override;
     void on_start_frame(const GfxFrameMarker& m) override;
     bool on_end_frame(uint32_t frame_id) override;
     uint32_t on_sound(const SoundBlock& b) override;
@@ -177,6 +191,23 @@ private:
         Avc444Version aux_version = Avc444Version::V2;
         ChromaMask chroma;
         bool changed = false;  // video since the last End Frame
+        bool canvas = false;   // drawn by the commands too (CanvasOp)
+    };
+    // A drawing command on a canvas, run by the finishing thread in order
+    struct CanvasOp
+    {
+        enum class Kind { Create, Delete, Fill, Copy, ToCache, FromCache, Evict, Bitmap, Video };
+        Kind kind = Kind::Fill;
+        uint16_t surface = 0;  // Copy: the destination
+        uint16_t src = 0;      // Copy: the source surface
+        uint16_t slot = 0;     // the cache's
+        uint16_t codec = 0;    // Bitmap
+        uint32_t color = 0;    // Fill: B G R A
+        uint32_t width = 0, height = 0;  // Create
+        GfxRect rect;                    // Copy, ToCache: the source; Bitmap: where
+        std::vector<GfxRect> rects;      // Fill, Video: the regions
+        std::vector<std::pair<uint16_t, uint16_t>> points;  // Copy, FromCache: where to
+        Bytes data;                                         // Bitmap
     };
     // A frame being finished: what each surface shows, its pictures taken
     // at the lane's mark
@@ -190,6 +221,8 @@ private:
             int32_t x = 0, y = 0;
             uint32_t target_width = 0, target_height = 0;
             bool changed = false;
+            bool canvas = false;
+            bool lane = false;
             Avc444Version aux_version = Avc444Version::V2;
             bool chroma_any = false;
             ChromaMask chroma;  // when chroma_any (and a combiner)
@@ -198,6 +231,7 @@ private:
             uint64_t errors = 0, decode_us = 0;
         };
         std::vector<Item> items;
+        std::vector<CanvasOp> ops;  // in the order they came
         Frame frame;
         SessionStats io_stats;
         Avc444Combiner* combiner = nullptr;
@@ -206,15 +240,27 @@ private:
         size_t left = 0;  // marks not run yet
     };
     bool make_lane(std::unique_ptr<DecodeLane>& lane);
+    // I/O thread: the surface becomes a canvas (from its video so far);
+    // false for an unknown surface
+    Surface* canvas_surface(uint16_t id);
+    // the commands queued so far run before what is queued next (a
+    // surface deleted, graphics reset)
+    void flush_ops();
     void unsupported(const std::string& what);
     void publish(std::function<void(Update&)> fn);
     // finishing thread
     void finish(FrameJob& job);
+    // pics: each canvas surface's decoded picture at the frame's end (video
+    // commands are skipped without)
+    void run_ops(std::vector<CanvasOp>& ops, const std::map<uint16_t, DecodedPicture>* pics);
+    void run_op(CanvasOp& op, const std::map<uint16_t, DecodedPicture>* pics);
+    void fin_warn(const std::string& what);
     void finish_later(std::function<void()> fn);
     void finishing();
 
     // I/O thread
     std::map<uint16_t, Surface> surfaces_;
+    std::vector<CanvasOp> ops_;  // since the last End Frame
     std::set<std::string> warned_;
     SessionStats io_stats_;
     const AudioFormat* sound_format_ = nullptr;  // the last block's, I/O thread
@@ -260,6 +306,20 @@ private:
     std::map<uint16_t, DecodedPicture> combined_;
     SessionStats fin_stats_;
     std::set<std::string> fin_warned_;
+    // finishing thread: the canvases, the last picture made of each (made
+    // again when drawn on), the bitmap cache (kept across resets) and
+    // ClearCodec's and progressive's state (the connection's)
+    struct CanvasState
+    {
+        Canvas canvas;
+        bool dirty = true;
+        DecodedPicture shown;
+    };
+    std::map<uint16_t, CanvasState> canvases_;
+    std::map<uint16_t, Image> cache_;
+    ClearDecoder clear_;
+    ProgressiveDecoder progressive_;
+    std::unique_ptr<CanvasPublisher> publisher_;
 };
 
 }  // namespace urdpc

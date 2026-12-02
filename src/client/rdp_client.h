@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "proto/buffer.h"
+#include "proto/credssp.h"
 #include "proto/cliprdr.h"
 #include "proto/disp.h"
 #include "proto/dvc.h"
@@ -38,6 +39,14 @@ struct ClientConfig
     std::string user;
     std::string password;
     std::string domain;
+    // the server's name as the user gave it (NLA: TERMSRV/host)
+    std::string host;
+    // network level authentication (CredSSP with NTLMv2) when the server
+    // wants it and a password is known; off: TLS only (A/B,
+    // URDPC_AB_NO_NLA=1)
+    bool nla = true;
+    // random bytes for NLA (tests); empty: the system's
+    RandomFn random;
     std::string client_name = "urdpc";
     uint16_t width = 1920;
     uint16_t height = 1080;
@@ -131,6 +140,8 @@ public:
         Idle,
         WaitConnectionConfirm,
         WaitTls,
+        WaitCredssp,
+        WaitEarlyAuth,
         WaitConnectResponse,
         WaitAttachUser,
         WaitChannelJoin,
@@ -151,7 +162,9 @@ public:
     bool has_output() const { return !out_.empty(); }
 
     bool wants_tls() const { return state_ == State::WaitTls; }
-    void tls_established();
+    // after the handshake: the server certificate's SubjectPublicKey and its
+    // SHA-256, which NLA binds to (unused with TLS only)
+    void tls_established(ByteView server_public_key = {}, ByteView cert_sha256 = {});
 
     State state() const { return state_; }
     const std::string& error() const { return error_; }
@@ -194,7 +207,10 @@ public:
     // One monitor of the given size, at the configured scale factors.
     bool request_size(uint32_t width, uint32_t height);
 
-    uint64_t frames_decoded() const { return frames_decoded_; }
+    // frames ended and decoded (acknowledged, or decoded while
+    // acknowledgements are suspended): an acknowledgement's
+    // totalFramesDecoded
+    uint64_t frames_decoded() const { return frames_ended_ - decoding_.size(); }
 
     // Clipboard; no-ops without the channel. See CliprdrClient.
     bool clip_ready() const { return clip_ && clip_->ready(); }
@@ -238,6 +254,9 @@ private:
     Bytes out_;
 
     uint32_t selected_protocol_ = 0;
+    std::unique_ptr<CredSspClient> credssp_;
+    bool receive_nla();
+    void send_connect_initial();
     ServerSettings server_;
     std::vector<std::string> channel_names_ = {"drdynvc"};
     uint16_t user_id_ = 0;
@@ -273,7 +292,13 @@ private:
     uint32_t disp_channel_ = 0;
     bool disp_open_ = false;
     std::optional<DispCaps> disp_caps_;
-    uint64_t frames_decoded_ = 0;
+    // End Frames taken, and of them the ones being decoded still: a frame
+    // decoded later must not count before (Windows 10 fails its graphics
+    // pipeline, error info 0x112F, when totalFramesDecoded runs ahead of
+    // the acknowledged frames)
+    uint64_t frames_ended_ = 0;
+    std::deque<uint32_t> decoding_;  // bounded
+    void decoded(uint32_t frame_id);
 
     FastPathParser fastpath_;
     std::map<uint16_t, PointerEvent> pointer_cache_;

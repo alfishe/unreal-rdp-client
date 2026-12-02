@@ -2,10 +2,13 @@
 // Session: what the connection thread hands to the UI. A fake decoder
 // stands in for the real ones (make_video_decoder is defined here), and a
 // fake AVC444 combiner for the GPU's (make_avc444_combiner), so this runs on
-// every platform without a GPU.
+// every platform without a GPU. Canvases are published by a fake too
+// (make_canvas_publisher: the image itself), and video goes into a canvas
+// as a fill with the fake picture's value (picture_to_canvas).
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <vector>
 
@@ -119,6 +122,45 @@ std::unique_ptr<Avc444Combiner> make_avc444_combiner(std::string* err)
 bool avc444_combiner_available()
 {
     return !no_combiner;
+}
+}  // namespace urdpc
+
+namespace {
+
+// published canvases: the image, in a picture of no kind
+int publishes = 0;
+class FakePublisher : public CanvasPublisher
+{
+public:
+    DecodedPicture publish(const Image& im, std::string*) override
+    {
+        publishes++;
+        DecodedPicture r;
+        r.kind = DecodedPicture::Kind::None;
+        r.handle = std::make_shared<Image>(im);
+        r.width = im.width;
+        r.height = im.height;
+        return r;
+    }
+};
+
+// video into a canvas: its rectangles filled with the fake picture's value
+// (blue), and what was asked
+std::vector<std::vector<GfxRect>> to_canvas;
+
+}  // namespace
+
+namespace urdpc {
+std::unique_ptr<CanvasPublisher> make_canvas_publisher()
+{
+    return std::make_unique<FakePublisher>();
+}
+bool picture_to_canvas(const DecodedPicture& pic, const std::vector<GfxRect>& rects, Canvas* dst, std::string*)
+{
+    to_canvas.push_back(rects);
+    for (const GfxRect& r : rects)
+        dst->fill(r, static_cast<uint32_t>(*static_cast<int*>(pic.handle.get())));
+    return true;
 }
 }  // namespace urdpc
 
@@ -545,6 +587,168 @@ void test_avc444_no_combiner()
     no_combiner = false;
 }
 
+// a canvas layer's pixel as 0xAARRGGBB
+uint32_t pixel(const Layer& l, uint32_t x, uint32_t y)
+{
+    const auto* im = static_cast<const Image*>(l.picture.handle.get());
+    if (!im || x >= im->width || y >= im->height)
+        return 0;
+    const uint8_t* p = im->px.data() + (static_cast<size_t>(y) * im->width + x) * 4;
+    return static_cast<uint32_t>(p[3]) << 24 | p[2] << 16 | p[1] << 8 | p[0];
+}
+
+// Surfaces drawn with more than video (Windows): fills, copies, the bitmap
+// cache, CPU codecs and video into canvases, run in the order they came at
+// End Frame and published when changed
+void test_canvas(int threads)
+{
+    publishes = 0;
+    to_canvas.clear();
+    Session s([] {});
+    s.set_decode_threads(threads);
+    s.on_active(64, 96);
+    s.on_create_surface({1, 64, 32, 0x20});
+    s.on_create_surface({2, 16, 16, 0x20});  // offscreen
+    s.on_map_surface({1, 0, 0});
+    auto frame = [&](uint32_t id, const std::function<void()>& draw) {
+        s.on_start_frame({0, id});
+        draw();
+        s.on_end_frame(id);
+        s.flush();
+        Update u = s.take();
+        CHECK(u.frames.size() == 1);
+        return u.frames.empty() ? std::vector<Layer>{} : u.frames[0].layers;
+    };
+    auto fill = [&](uint16_t surface, GfxRect r, uint32_t bgra) { s.on_solid_fill({surface, bgra, {r}}); };
+    const uint8_t raw[8] = {1, 2, 3, 0, 4, 5, 6, 0};  // two X R G B pixels, X 0
+    std::vector<Layer> ls = frame(1, [&] {
+        fill(1, {0, 0, 8, 8}, 0x00112233);
+        fill(2, {0, 0, 16, 16}, 0x00445566);
+        s.on_surface_to_surface({2, 1, {0, 0, 4, 4}, {{10, 0}}});
+        GfxWireToSurface1 w = wire(1, {}, kCodecUncompressed);
+        w.dest = {20, 0, 22, 1};
+        w.bitmap = ByteView(raw, sizeof raw);
+        s.on_wire_to_surface1(w);
+    });
+    CHECK(ls.size() == 1 && publishes == 1);  // the offscreen surface not shown
+    if (ls.size() == 1) {
+        CHECK(ls[0].src_width == 64 && ls[0].src_height == 32);
+        CHECK(pixel(ls[0], 0, 0) == 0xFF112233 && pixel(ls[0], 7, 7) == 0xFF112233);
+        CHECK(pixel(ls[0], 10, 0) == 0xFF445566 && pixel(ls[0], 13, 3) == 0xFF445566 &&
+              pixel(ls[0], 14, 0) == 0xFF000000);
+        CHECK(pixel(ls[0], 20, 0) == 0xFF030201 && pixel(ls[0], 21, 0) == 0xFF060504);
+        CHECK(pixel(ls[0], 30, 20) == 0xFF000000);  // a new canvas: black, opaque
+    }
+    // nothing drawn: the same picture, not published again
+    const DecodedPicture shown = ls.empty() ? DecodedPicture{} : ls[0].picture;
+    ls = frame(2, [] {});
+    CHECK(ls.size() == 1 && publishes == 1 && !ls.empty() && ls[0].picture.handle == shown.handle);
+    // the cache: taken before the fill over it (the slot's older pixels
+    // replaced), put back after it
+    ls = frame(3, [&] {
+        s.on_surface_to_cache({1, 0, 5, {30, 20, 38, 28}});
+        s.on_surface_to_cache({1, 0, 5, {0, 0, 8, 8}});
+        fill(1, {0, 0, 8, 8}, 0x00FF0000);
+        s.on_cache_to_surface({5, 1, {{40, 10}, {50, 20}}});
+    });
+    CHECK(ls.size() == 1 && publishes == 2);
+    if (ls.size() == 1) {
+        CHECK(pixel(ls[0], 0, 0) == 0xFFFF0000);
+        CHECK(pixel(ls[0], 40, 10) == 0xFF112233 && pixel(ls[0], 47, 17) == 0xFF112233 &&
+              pixel(ls[0], 48, 10) == 0xFF000000);
+        CHECK(pixel(ls[0], 50, 20) == 0xFF112233 && pixel(ls[0], 57, 27) == 0xFF112233);  // clipped at the bottom
+    }
+    // evicted: the slot is empty, an error, nothing drawn
+    uint64_t errors = s.stats().decode_errors;
+    frame(4, [&] {
+        s.on_evict_cache_entry(5);
+        s.on_cache_to_surface({5, 1, {{0, 0}}});
+    });
+    CHECK(s.stats().decode_errors == errors + 1);
+    // ClearCodec draws over the pixels under it: one raw subcodec pixel at
+    // (1, 1) of a 4x4 bitmap at (4, 4), the rest as it was
+    Writer cw;
+    cw.u8(0);  // flags
+    cw.u8(0);  // sequence
+    cw.u32le(0);
+    cw.u32le(0);
+    cw.u32le(16);
+    cw.u16le(1);
+    cw.u16le(1);
+    cw.u16le(1);
+    cw.u16le(1);
+    cw.u32le(3);
+    cw.u8(0);
+    cw.u8(0x0A);
+    cw.u8(0x0B);
+    cw.u8(0x0C);
+    const Bytes clear = cw.take();
+    ls = frame(5, [&] {
+        fill(1, {0, 0, 64, 32}, 0x00303030);
+        GfxWireToSurface1 w = wire(1, clear, kCodecClearCodec);
+        w.dest = {4, 4, 8, 8};
+        s.on_wire_to_surface1(w);
+    });
+    CHECK(ls.size() == 1);
+    if (ls.size() == 1) {
+        CHECK(pixel(ls[0], 5, 5) == 0xFF0C0B0A);
+        CHECK(pixel(ls[0], 4, 4) == 0xFF303030 && pixel(ls[0], 6, 5) == 0xFF303030);
+    }
+    // video on a canvas: its regions into it, after the operations before it
+    // and before those after it
+    ls = frame(6, [&] {
+        fill(1, {0, 0, 8, 8}, 0x00FF0000);
+        s.on_wire_to_surface1(wire(1, avc_regions(8, {{0, 0, 4, 4}})));
+        fill(1, {2, 2, 4, 4}, 0x0000FF00);
+    });
+    CHECK(to_canvas.size() == 1 && !to_canvas.empty() && to_canvas[0].size() == 1);
+    CHECK(ls.size() == 1);
+    if (ls.size() == 1) {
+        CHECK(pixel(ls[0], 0, 0) == 0xFF000008);  // the picture's "value"
+        CHECK(pixel(ls[0], 3, 3) == 0xFF00FF00);
+        CHECK(pixel(ls[0], 5, 5) == 0xFFFF0000);
+    }
+    // video first, drawn on later: the canvas starts with the video's
+    // picture over all of it
+    s.on_create_surface({3, 32, 32, 0x20});
+    s.on_map_surface({3, 0, 32});
+    ls = frame(7, [&] { s.on_wire_to_surface1(wire(3, avc(4))); });
+    CHECK(ls.size() == 2);  // a canvas and a video surface
+    to_canvas.clear();
+    ls = frame(8, [&] { fill(3, {0, 0, 1, 1}, 0x00FFFFFF); });
+    CHECK(to_canvas.size() == 1 && !to_canvas.empty() && to_canvas[0].size() == 1 &&
+          to_canvas[0][0].right == 32 && to_canvas[0][0].bottom == 32);
+    CHECK(ls.size() == 2);
+    if (ls.size() == 2) {
+        CHECK(pixel(ls[1], 0, 0) == 0xFFFFFFFF && pixel(ls[1], 1, 0) == 0xFF000004 &&
+              pixel(ls[1], 31, 31) == 0xFF000004);
+    }
+    // deleted and made again: a new, black canvas
+    s.on_delete_surface(1);
+    s.on_create_surface({1, 64, 32, 0x20});
+    s.on_map_surface({1, 0, 0});
+    ls = frame(9, [&] { fill(1, {0, 0, 1, 1}, 0x00FFFFFF); });
+    CHECK(ls.size() == 2);
+    if (ls.size() == 2) {
+        CHECK(pixel(ls[0], 0, 0) == 0xFFFFFFFF && pixel(ls[0], 5, 5) == 0xFF000000);
+    }
+    // a reset: the canvases go, the cache stays
+    errors = s.stats().decode_errors;
+    ls = frame(10, [&] { s.on_surface_to_cache({1, 0, 7, {0, 0, 2, 1}}); });
+    s.on_reset_graphics({64, 32, {}});
+    s.flush();
+    CHECK(s.take().desktop.has_value());
+    s.on_create_surface({1, 64, 32, 0x20});
+    s.on_map_surface({1, 0, 0});
+    ls = frame(11, [&] { s.on_cache_to_surface({7, 1, {{10, 10}}}); });
+    CHECK(s.stats().decode_errors == errors);
+    CHECK(ls.size() == 1);
+    if (ls.size() == 1) {
+        CHECK(pixel(ls[0], 10, 10) == 0xFFFFFFFF && pixel(ls[0], 11, 10) == 0xFF000000 &&
+              pixel(ls[0], 0, 0) == 0xFF000000);
+    }
+}
+
 int main()
 {
     test_frames(0);
@@ -557,5 +761,7 @@ int main()
     test_avc444(0);
     test_avc444(2);
     test_avc444_no_combiner();
+    test_canvas(0);
+    test_canvas(2);
     return test::result();
 }

@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 # macOS: the oldest system the app runs on (Info.plist's LSMinimumSystemVersion
 # says the same); without it the binary needs the building Mac's
 set(CMAKE_OSX_DEPLOYMENT_TARGET 14.0 CACHE STRING "Oldest macOS to run on (CADisplayLink)")
-project(unreal-rdp-client VERSION 0.1.0 LANGUAGES C CXX)
+project(unreal-rdp-client VERSION 0.2.0 LANGUAGES C CXX)
 if(APPLE)
     enable_language(OBJCXX)  # the web view host of the dialogs
 endif()
@@ -97,13 +97,16 @@ add_library(urdpc_proto STATIC
     src/proto/audio_codec_ext.cpp
     src/proto/clip_formats.cpp
     src/proto/cliprdr.cpp
+    src/proto/ntlm_crypto.cpp
+    src/proto/ntlm.cpp
+    src/proto/credssp.cpp
     src/client/rdp_client.cpp)
 target_include_directories(urdpc_proto PUBLIC src)
 # sound codecs, vendored (3rdparty/README.md)
 include(3rdparty/audio_codecs.cmake)
 # clipboard images (stb, vendored)
 include(3rdparty/stb.cmake)
-target_link_libraries(urdpc_proto PUBLIC urdp3p_opus urdp3p_minimp3 urdp3p_stb)
+target_link_libraries(urdpc_proto PUBLIC urdp3p_opus urdp3p_minimp3 urdp3p_stb urdpc_mbedtls)
 if(URDPC_FDK_AAC)
     target_link_libraries(urdpc_proto PUBLIC urdp3p_fdkaac)
     target_compile_definitions(urdpc_proto PUBLIC URDPC_AAC=1)
@@ -113,9 +116,13 @@ target_compile_options(urdpc_proto PRIVATE ${URDPC_WARNINGS})
 # ---- codec helpers: platform-free parts of the decoders ----
 add_library(urdpc_codec STATIC
     src/codec/avc444.cpp
+    src/codec/clear.cpp
     src/codec/h264.cpp
     src/codec/h264_dpb.cpp
-    src/codec/h264_syntax.cpp)
+    src/codec/h264_syntax.cpp
+    src/codec/nscodec.cpp
+    src/codec/planar.cpp
+    src/codec/progressive.cpp)
 target_link_libraries(urdpc_codec PUBLIC urdpc_proto)
 target_compile_options(urdpc_codec PRIVATE ${URDPC_WARNINGS})
 
@@ -207,7 +214,7 @@ if(URDPC_BUILD_APP)
     # the decoders: OpenH264 everywhere, FFmpeg's (loaded at run time) where it builds,
     # the platform's hardware one where there is one
     add_library(urdpc_decode STATIC src/app/openh264_decoder.cpp src/app/lavc_decoder.cpp
-                                    src/app/avc444_combiner_cpu.cpp)
+                                    src/app/avc444_combiner_cpu.cpp src/app/picture_pixels.cpp)
     target_link_libraries(urdpc_decode PUBLIC urdpc_codec urdpc_present Threads::Threads PRIVATE urdp3p_openh264
                                               ${CMAKE_DL_LIBS})
     target_compile_options(urdpc_decode PRIVATE ${URDPC_WARNINGS})
@@ -306,13 +313,17 @@ endif()
 
 if(URDPC_BUILD_TESTS)
     enable_testing()
-    foreach(t buffer x224 mcs rdp fastpath dvc zgfx gfx disp rdpsnd audio_codec clip_formats cliprdr h264 avc444 rdp_client)
+    foreach(t buffer x224 mcs rdp fastpath dvc zgfx gfx disp rdpsnd audio_codec clip_formats cliprdr h264 avc444 rdp_client codecs)
         add_executable(test_${t} tests/test_${t}.cpp)
         target_link_libraries(test_${t} PRIVATE urdpc_codec)
         target_include_directories(test_${t} PRIVATE tests)
         add_test(NAME ${t} COMMAND test_${t})
     endforeach()
     target_compile_definitions(test_audio_codec PRIVATE URDPC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+    add_executable(test_ntlm tests/test_ntlm.cpp)
+    target_link_libraries(test_ntlm PRIVATE urdpc_proto)
+    target_include_directories(test_ntlm PRIVATE tests src)
+    add_test(NAME ntlm COMMAND test_ntlm)
     add_executable(test_tls tests/test_tls.cpp)
     target_link_libraries(test_tls PRIVATE urdpc_net)
     target_include_directories(test_tls PRIVATE tests src)
@@ -434,7 +445,7 @@ if(URDPC_BUILD_TESTS)
         # the session with a fake decoder: every platform
         add_executable(test_session tests/test_session.cpp src/app/session.cpp src/app/decode_pool.cpp
                        ${URDPC_AUDIO_SOURCES})
-        target_link_libraries(test_session PRIVATE urdpc_appcore SDL3::SDL3-static Threads::Threads)
+        target_link_libraries(test_session PRIVATE urdpc_appcore urdpc_codec SDL3::SDL3-static Threads::Threads)
         target_include_directories(test_session PRIVATE tests)
         add_test(NAME session COMMAND test_session)
         add_executable(test_decode_pool tests/test_decode_pool.cpp src/app/decode_pool.cpp)
@@ -495,12 +506,12 @@ if(URDPC_BUILD_TESTS)
     endif()
     # seed corpora for the fuzz targets, from the scripted server
     add_executable(urdpc-make-seeds fuzz/make_seeds.cpp)
-    target_link_libraries(urdpc-make-seeds PRIVATE urdpc_proto)
+    target_link_libraries(urdpc-make-seeds PRIVATE urdpc_codec)
     target_include_directories(urdpc-make-seeds PRIVATE tests)
 endif()
 
 if(URDPC_FUZZ)
-    foreach(f x224 mcs rdp fastpath dvc zgfx gfx disp rdpsnd h264 rdp_client cliprdr)
+    foreach(f x224 mcs rdp fastpath dvc zgfx gfx disp rdpsnd h264 rdp_client cliprdr credssp bitmaps)
         add_executable(fuzz_${f} fuzz/fuzz_${f}.cpp)
         target_link_libraries(fuzz_${f} PRIVATE urdpc_codec)
         target_link_options(fuzz_${f} PRIVATE -fsanitize=fuzzer)

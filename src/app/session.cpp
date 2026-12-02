@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "app/session.h"
 
+#include "codec/planar.h"
 #include "proto/audio_codec.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #if defined(__APPLE__)
 #include <pthread.h>
@@ -99,12 +101,15 @@ void Session::drain_pool()
 void Session::on_reset_graphics(const GfxResetGraphics& v)
 {
     drain_pool();
+    flush_ops();
     surfaces_.clear();
     if (v.monitors.size() > 1)
         unsupported("several monitors");
     // after the frames ended before it
     finish_later([this, size = Size{v.width, v.height}] {
         combined_.clear();
+        canvases_.clear();  // the bitmap cache stays ([MS-RDPEGFX] 3.3.5.14)
+        progressive_.clear();
         publish([&](Update& u) {
             u.desktop = size;
             u.frames.push_back({});  // nothing mapped any more, at once
@@ -120,11 +125,50 @@ void Session::on_create_surface(const GfxCreateSurface& v)
     surfaces_[v.surface] = std::move(s);
 }
 
+Session::Surface* Session::canvas_surface(uint16_t id)
+{
+    auto it = surfaces_.find(id);
+    if (it == surfaces_.end())
+        return nullptr;
+    Surface& s = it->second;
+    if (!s.canvas) {
+        s.canvas = true;
+        CanvasOp c;
+        c.kind = CanvasOp::Kind::Create;
+        c.surface = id;
+        c.width = s.width;
+        c.height = s.height;
+        ops_.push_back(std::move(c));
+        if (s.lane) {  // what its video drew so far
+            CanvasOp v;
+            v.kind = CanvasOp::Kind::Video;
+            v.surface = id;
+            v.rects.push_back({0, 0, static_cast<uint16_t>(s.width), static_cast<uint16_t>(s.height)});
+            ops_.push_back(std::move(v));
+        }
+    }
+    return &s;
+}
+
+void Session::flush_ops()
+{
+    if (ops_.empty())
+        return;
+    auto ops = std::make_shared<std::vector<CanvasOp>>(std::move(ops_));
+    ops_.clear();
+    finish_later([this, ops] { run_ops(*ops, nullptr); });
+}
+
 void Session::on_delete_surface(uint16_t id)
 {
     drain_pool();  // its lane may be decoding
+    flush_ops();
     surfaces_.erase(id);
-    finish_later([this, id] { combined_.erase(id); });
+    finish_later([this, id] {
+        combined_.erase(id);
+        canvases_.erase(id);
+        progressive_.drop(id);
+    });
     if (id == dump_surface_)
         dump_surface_ = 0;  // the dump goes on with the next surface (a resize makes new ones)
 }
@@ -175,7 +219,21 @@ void Session::on_wire_to_surface1(const GfxWireToSurface1& v)
 {
     io_stats_.bytes += v.bitmap.size();
     if (v.codec != kCodecAvc420 && v.codec != kCodecAvc444 && v.codec != kCodecAvc444v2) {
-        unsupported("codec " + std::to_string(v.codec));
+        if (v.codec != kCodecUncompressed && v.codec != kCodecPlanar && v.codec != kCodecClearCodec) {
+            unsupported("codec " + std::to_string(v.codec));
+            return;
+        }
+        if (io_stats_.video.empty())
+            io_stats_.video = "bitmaps";
+        if (!canvas_surface(v.surface) || v.dest.right <= v.dest.left || v.dest.bottom <= v.dest.top)
+            return;
+        CanvasOp op;
+        op.kind = CanvasOp::Kind::Bitmap;
+        op.surface = v.surface;
+        op.codec = v.codec;
+        op.rect = v.dest;
+        op.data.assign(v.bitmap.begin(), v.bitmap.end());
+        ops_.push_back(std::move(op));
         return;
     }
     io_stats_.video = v.codec == kCodecAvc420 ? "AVC420" : v.codec == kCodecAvc444 ? "AVC444" : "AVC444v2";
@@ -254,27 +312,215 @@ void Session::on_wire_to_surface1(const GfxWireToSurface1& v)
                 s.chroma.set(r.rect.left, r.rect.top, r.rect.right, r.rect.bottom, true);
         pool_->submit(*s.lane, chroma->bitstream, DecodeLane::kAux);
     }
+    if (s.canvas) {  // the changed regions into the canvas, once decoded
+        CanvasOp op;
+        op.kind = CanvasOp::Kind::Video;
+        op.surface = v.surface;
+        for (const Avc420* view : {luma, chroma})
+            if (view)
+                for (const auto& r : view->regions)
+                    op.rects.push_back(r.rect);
+        ops_.push_back(std::move(op));
+    }
 }
 
 void Session::on_wire_to_surface2(const GfxWireToSurface2& v)
 {
     io_stats_.bytes += v.bitmap.size();
-    unsupported("codec " + std::to_string(v.codec) + " (progressive)");
+    if (io_stats_.video.empty())
+        io_stats_.video = "bitmaps";
+    Surface* s = canvas_surface(v.surface);
+    if (!s)
+        return;
+    CanvasOp op;
+    op.kind = CanvasOp::Kind::Bitmap;
+    op.surface = v.surface;
+    op.codec = v.codec;
+    op.rect = {0, 0, static_cast<uint16_t>(s->width), static_cast<uint16_t>(s->height)};
+    op.data.assign(v.bitmap.begin(), v.bitmap.end());
+    ops_.push_back(std::move(op));
 }
 
-void Session::on_solid_fill(const GfxSolidFill&)
+void Session::on_solid_fill(const GfxSolidFill& v)
 {
-    unsupported("solid fill");
+    if (!canvas_surface(v.surface))
+        return;
+    CanvasOp op;
+    op.kind = CanvasOp::Kind::Fill;
+    op.surface = v.surface;
+    op.color = v.bgra;
+    op.rects = v.rects;
+    ops_.push_back(std::move(op));
 }
 
-void Session::on_surface_to_surface(const GfxSurfaceToSurface&)
+void Session::on_surface_to_surface(const GfxSurfaceToSurface& v)
 {
-    unsupported("surface to surface");
+    if (!canvas_surface(v.src) || !canvas_surface(v.dst))
+        return;
+    CanvasOp op;
+    op.kind = CanvasOp::Kind::Copy;
+    op.surface = v.dst;
+    op.src = v.src;
+    op.rect = v.rect;
+    op.points = v.points;
+    ops_.push_back(std::move(op));
 }
 
-void Session::on_cache_to_surface(const GfxCacheToSurface&)
+void Session::on_surface_to_cache(const GfxSurfaceToCache& v)
 {
-    unsupported("cache to surface");
+    if (!canvas_surface(v.surface))
+        return;
+    CanvasOp op;
+    op.kind = CanvasOp::Kind::ToCache;
+    op.surface = v.surface;
+    op.slot = v.slot;
+    op.rect = v.rect;
+    ops_.push_back(std::move(op));
+}
+
+void Session::on_cache_to_surface(const GfxCacheToSurface& v)
+{
+    if (!canvas_surface(v.surface))
+        return;
+    CanvasOp op;
+    op.kind = CanvasOp::Kind::FromCache;
+    op.surface = v.surface;
+    op.slot = v.slot;
+    op.points = v.points;
+    ops_.push_back(std::move(op));
+}
+
+void Session::on_evict_cache_entry(uint16_t slot)
+{
+    CanvasOp op;
+    op.kind = CanvasOp::Kind::Evict;
+    op.slot = slot;
+    ops_.push_back(std::move(op));
+}
+
+void Session::fin_warn(const std::string& what)
+{
+    fin_stats_.decode_errors++;
+    if (fin_warned_.insert(what).second)
+        on_log(what);
+}
+
+void Session::run_ops(std::vector<CanvasOp>& ops, const std::map<uint16_t, DecodedPicture>* pics)
+{
+    for (CanvasOp& op : ops)
+        run_op(op, pics);
+}
+
+void Session::run_op(CanvasOp& op, const std::map<uint16_t, DecodedPicture>* pics)
+{
+    using K = CanvasOp::Kind;
+    if (op.kind == K::Create) {
+        canvases_[op.surface] = CanvasState{Canvas(op.width, op.height), true, {}};
+        progressive_.drop(op.surface);
+        return;
+    }
+    if (op.kind == K::Delete) {
+        canvases_.erase(op.surface);
+        return;
+    }
+    if (op.kind == K::Evict) {
+        cache_.erase(op.slot);
+        return;
+    }
+    auto it = canvases_.find(op.surface);
+    if (it == canvases_.end())
+        return;
+    CanvasState& cs = it->second;
+    Canvas& c = cs.canvas;
+    switch (op.kind) {
+    case K::Fill:
+        for (const GfxRect& r : op.rects)
+            c.fill(r, op.color);
+        cs.dirty = true;
+        break;
+    case K::Copy: {
+        auto src = canvases_.find(op.src);
+        if (src == canvases_.end())
+            return;
+        if (src == it) {
+            for (const auto& [x, y] : op.points)
+                c.copy_from(c, op.rect, x, y);
+        } else {
+            for (const auto& [x, y] : op.points)
+                c.copy_from(src->second.canvas, op.rect, x, y);
+        }
+        cs.dirty = true;
+        break;
+    }
+    case K::ToCache:
+        cache_[op.slot] = c.read(op.rect);
+        break;
+    case K::FromCache: {
+        auto img = cache_.find(op.slot);
+        if (img == cache_.end()) {
+            fin_warn("graphics: cache slot " + std::to_string(op.slot) + " empty");
+            return;
+        }
+        for (const auto& [x, y] : op.points)
+            c.put(img->second, x, y);
+        cs.dirty = true;
+        break;
+    }
+    case K::Video: {
+        if (!pics)
+            return;
+        auto pic = pics->find(op.surface);
+        if (pic == pics->end() || !pic->second)
+            return;
+        std::string err;
+        if (!picture_to_canvas(pic->second, op.rects, &c, &err))
+            fin_warn("video on a canvas: " + err);
+        cs.dirty = true;
+        break;
+    }
+    case K::Bitmap: {
+        if (op.codec == kCodecProgressive) {  // tiles straight onto the canvas
+            std::string err;
+            if (!progressive_.decode(op.surface, op.data, &c, &err))
+                fin_warn("graphics: " + err);
+            cs.dirty = true;
+            return;
+        }
+        const uint32_t w = op.rect.right - op.rect.left, h = op.rect.bottom - op.rect.top;
+        Image im;
+        bool ok = false;
+        std::string err;
+        if (op.codec == kCodecUncompressed) {
+            ok = op.data.size() == static_cast<size_t>(w) * h * 4;
+            if (ok) {
+                im = Image(w, h);
+                im.px.assign(op.data.begin(), op.data.end());
+                for (size_t i = 3; i < im.px.size(); i += 4)
+                    im.px[i] = 0xFF;  // XRGB: the X byte is not alpha
+            }
+            err = "uncompressed bitmap of a wrong size";
+        } else if (op.codec == kCodecPlanar) {
+            ok = decode_planar(op.data, w, h, &im);
+            err = "bad planar bitmap";
+        } else if (op.codec == kCodecClearCodec) {
+            // drawn over the surface's pixels there
+            im = Image(w, h);
+            const Image under = c.read(op.rect);
+            for (uint32_t y = 0; y < under.height; ++y)
+                std::memcpy(im.row(y), under.row(y), static_cast<size_t>(under.width) * 4);
+            ok = clear_.decode(op.data, &im, &err);
+        }
+        if (!ok) {
+            fin_warn("graphics: " + err);
+            return;
+        }
+        c.put(im, op.rect.left, op.rect.top);
+        cs.dirty = true;
+        break;
+    }
+    default:
+        break;
+    }
 }
 
 namespace {
@@ -293,9 +539,11 @@ bool Session::on_end_frame(uint32_t frame_id)
     job->combiner = combiner_.get();
     job->items.reserve(surfaces_.size());
     for (auto& [id, s] : surfaces_) {
-        if (!s.lane)
+        if (!s.lane && !s.canvas)
             continue;
         FrameJob::Item it;
+        it.canvas = s.canvas;
+        it.lane = s.lane != nullptr;
         it.surface = id;
         it.mapped = s.mapped;
         it.width = s.width;
@@ -313,7 +561,10 @@ bool Session::on_end_frame(uint32_t frame_id)
             s.changed = false;  // unmapped: changes kept for when it is mapped
         job->items.push_back(std::move(it));
     }
-    job->left = job->items.size();
+    job->left = static_cast<size_t>(std::count_if(job->items.begin(), job->items.end(),
+                                                  [](const FrameJob::Item& it) { return it.lane; }));
+    job->ops = std::move(ops_);
+    ops_.clear();
     job->io_stats = io_stats_;
     Frame& f = job->frame;
     f.id = ack_on_present_ ? std::optional<uint32_t>(frame_id) : std::nullopt;
@@ -327,8 +578,12 @@ bool Session::on_end_frame(uint32_t frame_id)
     // each lane's pictures once the frame's bands are decoded (side by side)
     size_t i = 0;
     for (auto& [id, s] : surfaces_) {
-        if (!s.lane)
+        if (!s.lane && !s.canvas)
             continue;
+        if (!s.lane) {
+            i++;
+            continue;
+        }
         pool_->mark(*s.lane, [job, i](DecodeLane& lane) {
             FrameJob::Item& it = job->items[i];
             it.main = lane.picture(DecodeLane::kMain);
@@ -356,10 +611,14 @@ void Session::finish(FrameJob& job)
     }
     Frame& f = job.frame;
     f.decoded_ns = steady_now_ns();
-    for (FrameJob::Item& it : job.items) {
+    // the picture each surface shows (video), then the canvases drawn
+    std::vector<DecodedPicture> shown(job.items.size());
+    std::map<uint16_t, DecodedPicture> canvas_pics;
+    for (size_t k = 0; k < job.items.size(); ++k) {
+        FrameJob::Item& it = job.items[k];
         fin_stats_.decode_errors += it.errors;
         fin_stats_.decode_us += it.decode_us;
-        if (!it.mapped || !it.main)
+        if ((!it.mapped && !it.canvas) || !it.main)
             continue;
         // the picture it shows: AVC444's views combined, again only when
         // either changed
@@ -387,6 +646,38 @@ void Session::finish(FrameJob& job)
             if (c)
                 pic = c;
         }
+        if (it.canvas)
+            canvas_pics[it.surface] = pic;
+        else
+            shown[k] = pic;
+    }
+    run_ops(job.ops, &canvas_pics);
+    if (!publisher_ && !canvases_.empty())
+        publisher_ = make_canvas_publisher();
+    for (size_t k = 0; k < job.items.size(); ++k) {
+        FrameJob::Item& it = job.items[k];
+        if (!it.mapped)
+            continue;
+        if (it.canvas) {
+            auto c = canvases_.find(it.surface);
+            if (c == canvases_.end())
+                continue;
+            CanvasState& cs = c->second;
+            if (cs.dirty || !cs.shown) {
+                std::string err;
+                DecodedPicture p = publisher_->publish(cs.canvas.image(), &err);
+                if (p) {
+                    cs.shown = std::move(p);
+                    cs.dirty = false;
+                } else {
+                    fin_warn("canvas: " + err);
+                }
+            }
+            shown[k] = cs.shown;
+        }
+        const DecodedPicture& pic = shown[k];
+        if (!pic)
+            continue;
         Layer l;
         l.picture = pic;
         l.src_width = std::min(it.width, pic.width);

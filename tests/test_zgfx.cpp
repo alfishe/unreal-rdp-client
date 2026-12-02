@@ -92,7 +92,8 @@ static void test_malformed()
 static void test_unencoded_run()
 {
     // literal 'A', then an unencoded run of 2 bytes "BC":
-    // 0 01000001 | 10001 00000 | 0000000000000010 | align | 'B' 'C'
+    // 0 01000001 | 10001 00000 | 000000000000010 | align | 'B' 'C'
+    // (the count has 15 bits: Windows sends such runs; with 16 they misparse)
     Bytes seg = {0x24};
     // bits: 0 0100 0001 1000 1000 0000 0000 0000 0000 10 -> pad to byte
     // assemble with a small bit writer
@@ -105,7 +106,7 @@ static void test_unencoded_run()
     put('A', 8);
     put(17, 5);
     put(0, 5);
-    put(2, 16);
+    put(2, 15);
     while (bits.size() % 8)
         bits.push_back(0);
     for (size_t i = 0; i < bits.size(); i += 8) {
@@ -349,7 +350,7 @@ static void test_decoder_errors()
     CHECK(fails(Bits{}.add(A).add("111111111").message()));  // no such prefix
     CHECK(fails(Bits{}.add(A).add("00100").message()));      // literal value cut short
     CHECK(fails(Bits{}.add(A).add("10001").num(0, 5).num(5, 10).message()));                 // run count cut
-    CHECK(fails(Bits{}.add(A).add("10001").num(0, 5).num(3, 16).message()));                 // run data missing
+    CHECK(fails(Bits{}.add(A).add("10001").num(0, 5).num(3, 15).message()));                 // run data missing
     CHECK(fails(Bits{}.add(A).add("10001").num(1, 5).message()));                            // length bit missing
     CHECK(fails(Bits{}.add(A).add("10001").num(1, 5).add("1").message()));                   // length code cut
     CHECK(fails(Bits{}.add(A).add("10001").num(1, 5).add("10").num(1, 1).message()));        // extra bits cut
@@ -369,7 +370,7 @@ static void test_decoder_errors()
     CHECK(fails(Bits{}.add(A).add("10001").num(1, 5).add("0").message(), 3));
     {
         Bits b;
-        b.add(A).add("10001").num(0, 5).num(2, 16);
+        b.add(A).add("10001").num(0, 5).num(2, 15);
         while (b.s.size() % 8)
             b.s += '0';
         b.num('B', 8).num('C', 8);
@@ -384,7 +385,7 @@ static void test_decoder_errors()
 static void test_run_in_history()
 {
     Bits b;
-    b.add("10001").num(0, 5).num(3, 16);
+    b.add("10001").num(0, 5).num(3, 15);
     while (b.s.size() % 8)
         b.s += '0';
     b.num('x', 8).num('y', 8).num('z', 8);
@@ -490,17 +491,17 @@ static void test_decoder_bit_edges()
     {
         ZgfxDecoder d;
         Bits b;
-        b.add("0").num('A', 8).add("11000").add("10001").num(0, 5).num(2, 16);  // 40 bits
+        b.add("0").num('A', 8).add("110100").add("10001").num(0, 5).num(2, 15);  // 40 bits
         CHECK(b.s.size() == 40);
         b.num('x', 8).num('y', 8);
-        CHECK(d.decompress(b.message(), &out) && out == (Bytes{'A', 0, 'x', 'y'}));
+        CHECK(d.decompress(b.message(), &out) && out == (Bytes{'A', 2, 'x', 'y'}));
     }
     // an empty run at the very end
     {
         ZgfxDecoder d;
         Bits b;
-        b.add("0").num('A', 8).add("11000").add("10001").num(0, 5).num(0, 16);
-        CHECK(d.decompress(b.message(), &out) && out == (Bytes{'A', 0}));
+        b.add("0").num('A', 8).add("110100").add("10001").num(0, 5).num(0, 15);  // 40 bits
+        CHECK(d.decompress(b.message(), &out) && out == (Bytes{'A', 2}));
     }
 }
 

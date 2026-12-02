@@ -48,7 +48,7 @@ bool NativeConnection::run(const std::string& host, uint16_t port, std::string* 
             if (verify_cert_ && !verify_cert_(tls_.cert_sha256(), err))
                 return false;
             tls_on_ = true;
-            client_.tls_established();
+            client_.tls_established(tls_.public_key(), tls_.cert_sha256());
             if (!flush()) {
                 *err = "send failed";
                 return false;

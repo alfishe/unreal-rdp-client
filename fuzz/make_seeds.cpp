@@ -10,6 +10,10 @@
 #include <string>
 
 #include "check.h"
+#include "codec/canvas.h"
+#include "codec/nscodec.h"
+#include "codec/planar.h"
+#include "codec/progressive.h"
 #include "fake_server.h"
 #include "proto/disp.h"
 #include "proto/rdpsnd.h"
@@ -265,6 +269,107 @@ int main(int argc, char** argv)
         mono.rate = 22050;
         sf.formats = {mono, pcm};
         seed("rdpsnd", msgs({rdpsnd_server_formats(sf), info, wave}));
+    }
+    // bitmaps: byte 0 the codec, 1-2 the size - 1, 3 the split, the bitmap
+    {
+        auto bm = [](uint8_t codec, uint8_t w, uint8_t h, uint8_t split, const Bytes& b) {
+            Bytes out{codec, static_cast<uint8_t>(w - 1), static_cast<uint8_t>(h - 1), split};
+            out.insert(out.end(), b.begin(), b.end());
+            return out;
+        };
+        // planar: raw RGB; RLE with alpha; YCoCg subsampled
+        Bytes raw{0x20};
+        for (int i = 0; i < 3 * 16; ++i)
+            raw.push_back(static_cast<uint8_t>(i * 5));
+        seed("bitmaps", bm(0, 4, 4, 0, raw));
+        Bytes plane(8 * 8);
+        for (size_t i = 0; i < plane.size(); ++i)
+            plane[i] = static_cast<uint8_t>(i / 3);
+        Bytes rle{0x10};
+        for (int k = 0; k < 4; ++k) {
+            const Bytes p = planar_rle_plane(plane.data(), 8, 8);
+            rle.insert(rle.end(), p.begin(), p.end());
+        }
+        seed("bitmaps", bm(0, 8, 8, 0, rle));
+        seed("bitmaps", bm(0, 3, 3, 0, cat({Bytes{0x29}, Bytes(9, 100), Bytes{0, 0, 0, 10}, Bytes(4, 0)})));
+        // NSCodec
+        Image im(5, 3);
+        for (size_t i = 0; i < im.px.size(); ++i)
+            im.px[i] = static_cast<uint8_t>(i * 7);
+        seed("bitmaps", bm(1, 5, 3, 0, nscodec_encode_raw(im, 2)));
+        // ClearCodec: residual + raw and RLEX subcodecs, then bands with
+        // vbar misses and hits (two bitmaps)
+        auto clear = [](uint8_t seq, const Bytes& res, const Bytes& bands, const Bytes& subs) {
+            Writer w;
+            w.u8(0);
+            w.u8(seq);
+            w.u32le(static_cast<uint32_t>(res.size()));
+            w.u32le(static_cast<uint32_t>(bands.size()));
+            w.u32le(static_cast<uint32_t>(subs.size()));
+            w.bytes(res);
+            w.bytes(bands);
+            w.bytes(subs);
+            return w.take();
+        };
+        const Bytes subs = test::from_hex("0000 0000 0100 0100 03000000 00 aabbcc"
+                                          "0200 0000 0200 0200 0c000000 02 03 010101 020202 030303 0a 01");
+        const Bytes c1 = clear(0, test::from_hex("010203 10"), {}, subs);
+        const Bytes bands = test::from_hex("0000 0100 0000 0300 102030 0103 010203 040506 0080"
+                                           "0200 0200 0000 0300 405060 0040 02");
+        const Bytes c2 = clear(1, {}, bands, {});
+        seed("bitmaps", bm(2, 4, 4, static_cast<uint8_t>(c1.size() * 255 / (c1.size() + c2.size())), cat({c1, c2})));
+        // progressive: sync, context, a region with a simple tile of LL3
+        // only, then an upgrade of it (two bitmaps)
+        {
+            auto block = [](uint16_t type, const Bytes& body) {
+                Writer w;
+                w.u16le(type);
+                w.u32le(static_cast<uint32_t>(body.size() + 6));
+                w.bytes(body);
+                return w.take();
+            };
+            std::vector<int16_t> y(4096, 0), z(4096, 0);
+            y[4015] = 72;
+            const Bytes ey = rfx::rlgr1_encode(y.data(), 4096), ez = rfx::rlgr1_encode(z.data(), 4096);
+            auto region = [&](const Bytes& tile) {
+                Writer r;
+                r.u8(64);
+                r.u16le(1);
+                r.u8(1);
+                r.u8(2);
+                r.u8(1);
+                r.u16le(1);
+                r.u32le(static_cast<uint32_t>(tile.size()));
+                r.bytes(test::from_hex("0000 0000 4000 4000 6666666666"
+                                       "00 1111111111 1111111111 1111111111"
+                                       "01 0000000000 0000000000 0000000000"));
+                r.bytes(tile);
+                return block(0xCCC4, r.take());
+            };
+            Writer t;
+            t.bytes(Bytes{0, 0, 0, 0, 0, 0, 0, 0, 0});  // quant indexes, x, y, flags
+            t.u8(0);  // quality
+            t.u16le(static_cast<uint16_t>(ey.size()));
+            t.u16le(static_cast<uint16_t>(ez.size()));
+            t.u16le(static_cast<uint16_t>(ez.size()));
+            t.u16le(0);
+            t.bytes(ey);
+            t.bytes(ez);
+            t.bytes(ez);
+            const Bytes p1 = cat({block(0xCCC0, test::from_hex("caaccaca 0001")), block(0xCCC3, Bytes{0, 64, 0, 0}),
+                                  block(0xCCC1, Bytes{0, 0, 0, 0, 1, 0}), region(block(0xCCC6, t.take())),
+                                  block(0xCCC2, {})});
+            Writer u;
+            u.bytes(Bytes{0, 0, 0, 0, 0, 0, 0, 1});  // quant indexes, x, y, quality 1
+            for (int c = 0; c < 6; ++c)
+                u.u16le(8);
+            for (int c = 0; c < 6; ++c)
+                u.bytes(Bytes{0x5A, 0, 0xA5, 0, 0x5A, 0, 0xA5, 0});
+            const Bytes p2 = region(block(0xCCC7, u.take()));
+            seed("bitmaps", bm(3, 64, 64, static_cast<uint8_t>(p1.size() * 255 / (p1.size() + p2.size())), cat({p1, p2})));
+        }
+        // round trips
+        seed("bitmaps", bm(4, 16, 1, 0, test::from_hex("0000 0100 ffff 0000 0000 0000 3412 00 80")));
     }
     std::printf("seeds written to %s\n", argv[1]);
     return 0;

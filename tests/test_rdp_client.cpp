@@ -10,6 +10,7 @@
 #include "proto/vsync_channel.h"
 #include "check.h"
 #include "client/rdp_client.h"
+#include "fake_credssp.h"
 #include "fake_server.h"
 
 using namespace urdpc;
@@ -609,6 +610,42 @@ void test_ack_decoded()
     CHECK(h.dvc_out().empty());
 }
 
+// totalFramesDecoded counts the frames decoded, not the End Frames taken:
+// with frames ended ahead of the decoding it must not run ahead of the
+// acknowledgements (Windows 10 failed its graphics pipeline, error info
+// 0x112F, when the client decoded more slowly than End Frames came)
+void test_total_decoded_follows_decoding()
+{
+    Harness h(false);
+    h.connect();
+    h.open_gfx();
+    h.ev.auto_ack = false;
+    auto frame = [&](uint32_t id) {
+        Writer e;
+        e.u32le(id);
+        return h.feed_gfx({fake::gfx_pdu(kGfxEndFrame, e.data())});
+    };
+    CHECK(frame(1));
+    CHECK(frame(2));
+    CHECK(frame(3));
+    CHECK_EQ(h.client.frames_decoded(), 0u);
+    h.client.ack_decoded(1);
+    auto d = h.dvc_out();
+    CHECK(d.size() == 1 && Bytes(d[0].begin() + 2, d[0].end()) == gfx_frame_acknowledge(0, 1, 1));
+    // decoded while suspended: counted, not acknowledged
+    h.client.suspend_frame_acks();
+    d = h.dvc_out();
+    CHECK(d.size() == 1 && Bytes(d[0].begin() + 2, d[0].end()) ==
+                               gfx_frame_acknowledge(kSuspendFrameAcknowledgement, 0, 1));
+    h.client.ack_decoded(2);
+    CHECK(h.dvc_out().empty());
+    CHECK_EQ(h.client.frames_decoded(), 2u);
+    // acknowledged when shown (ack_on_present): the same count
+    h.client.ack_frame(3);
+    d = h.dvc_out();
+    CHECK(d.size() == 1 && Bytes(d[0].begin() + 2, d[0].end()) == gfx_frame_acknowledge(0, 3, 3));
+}
+
 // RDPGFX QoE frame acknowledgements: when Start Frame was taken, Start to
 // End Frame, End Frame to on screen; only for the versions that allow them
 void test_qoe()
@@ -839,6 +876,28 @@ void test_dynamic_channels()
     d = h.dvc_out();
     CHECK(d.size() == 2 && d[0] == test::from_hex("10 06 00000000") && d[1][1] == 6 && d[1][2] == kGfxCapsAdvertise);
     CHECK(h.client.state() == RdpClient::State::Active);
+}
+
+// The channel PDU header's flags: FIRST and LAST only. The channels are
+// declared without CHANNEL_OPTION_SHOW_PROTOCOL; with CHANNEL_FLAG_SHOW_PROTOCOL
+// on its PDUs Windows passed the header to drdynvc as data and ignored every
+// dynamic channel message (no graphics, a black session).
+void test_channel_pdu_flags()
+{
+    Harness h(false);
+    h.connect();
+    CHECK(h.feed_dvc(test::from_hex("50000200 0000 0000 0000 0000")));  // DVC caps: the client answers
+    const auto frames = h.out();
+    CHECK_EQ(frames.size(), 1u);
+    for (const auto& f : frames) {
+        const auto sd = fake::parse_send_data_request(f);
+        CHECK(sd && sd->channel == kDrdynvc && sd->data.size() >= 8);
+        if (!sd || sd->data.size() < 8)
+            continue;
+        Reader r(sd->data);
+        CHECK_EQ(r.u32le(), sd->data.size() - 8);
+        CHECK_EQ(r.u32le(), 0x03u);  // CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST
+    }
 }
 
 void test_static_channels()
@@ -1413,6 +1472,159 @@ void test_avc420_only_caps()
     CHECK(d.size() == 2 && d[1] == want);
 }
 
+// Network level authentication: the protocols offered, CredSSP over TLS
+// (raw TSRequests, not TPKT), HYBRID_EX's Early User Authorization Result,
+// then the MCS connect initial; and the ways it fails.
+static uint32_t requested_protocols(const Bytes& cr) { return cr.size() >= 4 ? Reader(ByteView(cr).subspan(cr.size() - 4)).u32le() : 0; }
+
+static ClientConfig nla_config(const std::string& password)
+{
+    ClientConfig cfg;
+    cfg.user = "User";
+    cfg.password = password;
+    cfg.host = "srv";
+    auto n = std::make_shared<uint8_t>(0);
+    cfg.random = [n](uint8_t* p, size_t k) {
+        for (size_t i = 0; i < k; ++i)
+            p[i] = (*n)++;
+    };
+    return cfg;
+}
+
+// up to the first TSRequest; returns the client's NEGOTIATE message
+static Bytes nla_start(Harness& h, uint32_t selected)
+{
+    h.client.start();
+    auto o = h.out();
+    CHECK(o.size() == 1 && requested_protocols(o[0]) == (kProtocolSsl | kProtocolHybrid | kProtocolHybridEx));
+    CHECK(h.feed(fake::connection_confirm(selected)));
+    CHECK(h.client.wants_tls());
+    fake::CredSspServer srv;
+    h.client.tls_established(srv.public_key, Bytes(32, 0xAB));
+    CHECK(h.client.state() == RdpClient::State::WaitCredssp);
+    return h.client.take_output();
+}
+
+static void nla_run(bool bytewise, uint32_t selected, const std::string& server_password, uint32_t early_result)
+{
+    Harness h(bytewise, nla_config("Password"));
+    fake::CredSspServer srv;
+    srv.password = server_password;
+    const auto chal = srv.on_negotiate(nla_start(h, selected));
+    CHECK(chal.has_value());
+    if (!chal)
+        return;
+    CHECK(h.feed(*chal));
+    const Bytes m3 = h.client.take_output();
+    bool accepted = false;
+    const Bytes answer = srv.on_authenticate(m3, &accepted);
+    CHECK_EQ(accepted, server_password == "Password");
+    if (!accepted) {
+        CHECK(!h.feed(answer));
+        CHECK(h.client.state() == RdpClient::State::Failed);
+        CHECK(h.client.error().find("wrong user name or password") != std::string::npos);
+        return;
+    }
+    CHECK(h.feed(answer));
+    // the credentials, and with HYBRID the MCS connect initial right behind them
+    Bytes sent = h.client.take_output();
+    const auto len = CredSspClient::message_length(sent);
+    CHECK(len && *len > 0 && *len <= sent.size());
+    if (!len || *len == 0 || *len > sent.size())
+        return;
+    CHECK(srv.on_credentials(ByteView(sent).subspan(0, *len)));
+    const Bytes rest(sent.begin() + static_cast<std::ptrdiff_t>(*len), sent.end());
+    CHECK(srv.credentials && *srv.credentials == encode_ts_password_credentials("", "User", "Password"));
+    if (selected == kProtocolHybridEx) {
+        CHECK(h.client.state() == RdpClient::State::WaitEarlyAuth);
+        CHECK(rest.empty());  // nothing before the result
+        Writer r;
+        r.u32le(early_result);
+        const bool ok = h.feed(r.data());
+        if (early_result != 0) {
+            CHECK(!ok);
+            CHECK(h.client.state() == RdpClient::State::Failed);
+            CHECK(h.client.error().find("access denied") != std::string::npos);
+            return;
+        }
+        CHECK(ok);
+    }
+    // then the connection goes on as with plain TLS: MCS connect initial
+    Bytes after = rest;
+    const Bytes more = h.client.take_output();
+    after.insert(after.end(), more.begin(), more.end());
+    const auto o = fake::frames(after);
+    CHECK(o.size() == 1 && o[0].size() > 300);
+    CHECK(h.client.state() == RdpClient::State::WaitConnectResponse);
+    CHECK(h.feed(urdpc::x224_data(fake::connect_response_payload(fake::server_blocks({})))));
+    CHECK(h.client.state() == RdpClient::State::WaitAttachUser);
+}
+
+void test_nla()
+{
+    for (bool bytewise : {false, true}) {
+        nla_run(bytewise, kProtocolHybrid, "Password", 0);
+        nla_run(bytewise, kProtocolHybridEx, "Password", 0);
+        nla_run(bytewise, kProtocolHybridEx, "Password", 5);
+        nla_run(bytewise, kProtocolHybrid, "Other", 0);
+    }
+    {
+        // no password: only TLS is offered, and a server that insists on NLA is refused in words
+        Harness h(false);
+        h.client.start();
+        auto o = h.out();
+        CHECK(o.size() == 1 && requested_protocols(o[0]) == kProtocolSsl);
+        CHECK(!h.feed(fake::connection_confirm(kProtocolHybrid)));
+        CHECK(h.client.error().find("password") != std::string::npos);
+    }
+    {
+        // NLA switched off (A/B): only TLS even with a password
+        ClientConfig cfg = nla_config("Password");
+        cfg.nla = false;
+        Harness h(false, cfg);
+        h.client.start();
+        auto o = h.out();
+        CHECK(o.size() == 1 && requested_protocols(o[0]) == kProtocolSsl);
+    }
+    {
+        // with a password the server may still pick plain TLS
+        Harness h(false, nla_config("Password"));
+        h.client.start();
+        h.out();
+        CHECK(h.feed(fake::connection_confirm(kProtocolSsl)));
+        h.client.tls_established();
+        const auto o = h.out();
+        CHECK(o.size() == 1 && o[0].size() > 300);
+    }
+    {
+        // RDSTLS (not offered) is refused
+        Harness h(false, nla_config("Password"));
+        h.client.start();
+        h.out();
+        CHECK(!h.feed(fake::connection_confirm(kProtocolRdstls)));
+    }
+    {
+        // garbage instead of a TSRequest
+        Harness h(false, nla_config("Password"));
+        nla_start(h, kProtocolHybrid);
+        CHECK(!h.feed(test::from_hex("0300000b")));
+        CHECK(h.client.state() == RdpClient::State::Failed);
+    }
+    {
+        // a TSRequest that comes in pieces waits for the rest
+        Harness h(false, nla_config("Password"));
+        fake::CredSspServer srv;
+        const auto chal = srv.on_negotiate(nla_start(h, kProtocolHybrid));
+        CHECK(chal && chal->size() > 10);
+        if (chal) {
+            CHECK(h.feed(ByteView(*chal).subspan(0, 10)));
+            CHECK(h.client.take_output().empty());
+            CHECK(h.feed(ByteView(*chal).subspan(10)));
+            CHECK(!h.client.take_output().empty());
+        }
+    }
+}
+
 int main()
 {
     test_full_connection(false);
@@ -1426,6 +1638,7 @@ int main()
     test_gfx_dispatch();
     test_suspend_and_resume_acks();
     test_ack_decoded();
+    test_total_decoded_follows_decoding();
     test_qoe();
     test_dynamic_channels();
     test_refresh_channel();
@@ -1442,5 +1655,7 @@ int main()
     test_connection_errors();
     test_trace();
     test_more_edges();
+    test_nla();
+    test_channel_pdu_flags();
     return test::result();
 }

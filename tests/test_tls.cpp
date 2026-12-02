@@ -6,11 +6,15 @@
 //   mbedtls's own order on request (A/B);
 // - the receive buffer: records that came in one burst are read with one recv,
 //   and pending() counts the ones still raw in the buffer, else the connection
-//   loop would wait in poll for data it already has.
+//   loop would wait in poll for data it already has;
+// - what CredSSP binds: public_key() is the contents of the certificate's
+//   SubjectPublicKey BIT STRING (not the SubjectPublicKeyInfo), and
+//   cert_sha256() the SHA-256 of the certificate.
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/pk.h>
+#include <mbedtls/sha256.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
 #include <psa/crypto.h>
@@ -29,6 +33,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "check.h"
 #include "net/socket.h"
@@ -93,7 +98,35 @@ struct Result
     std::string cipher;
     size_t pending_after_first = 0;  // pending() after the first of the records
     bool data_ok = false;            // every record read back in order
+    bool key_ok = false;             // public_key() and cert_sha256() are the server's
 };
+
+// the contents of the BIT STRING in a SubjectPublicKeyInfo, by hand
+std::vector<uint8_t> subject_public_key(const uint8_t* p, size_t n)
+{
+    size_t i = 0;
+    auto header = [&](uint8_t tag, size_t* len) {
+        if (i + 2 > n || p[i] != tag)
+            return false;
+        size_t l = p[i + 1];
+        i += 2;
+        if (l & 0x80) {
+            const size_t k = l & 0x7F;
+            l = 0;
+            for (size_t j = 0; j < k && i < n; ++j)
+                l = l << 8 | p[i++];
+        }
+        *len = l;
+        return i + l <= n;
+    };
+    size_t l = 0;
+    if (!header(0x30, &l) || !header(0x30, &l))
+        return {};
+    i += l;  // the algorithm
+    if (!header(0x03, &l) || l < 1 || p[i] != 0)
+        return {};
+    return std::vector<uint8_t>(p + i + 1, p + i + l);
+}
 
 constexpr int kRecords = 20;
 constexpr size_t kRecordSize = 1000;
@@ -201,6 +234,12 @@ Result session()
         }
         CHECK(tls.pending() == 0);
     }
+    if (ok) {
+        const auto want = subject_public_key(id.crt.pk_raw.p, id.crt.pk_raw.len);
+        uint8_t h[32];
+        mbedtls_sha256(id.crt.raw.p, id.crt.raw.len, h, 0);
+        r.key_ok = !want.empty() && tls.public_key() == want && tls.cert_sha256() == std::vector<uint8_t>(h, h + 32);
+    }
     r.cipher = ok ? tls.cipher() : "";
     mbedtls_net_free(&conn);
     mbedtls_net_free(&listen);
@@ -220,6 +259,7 @@ int main()
     CHECK(r.cipher.find("AES-128-GCM") != std::string::npos);
     CHECK(r.data_ok);
     CHECK(r.pending_after_first > 0);  // the other records came with the first recv
+    CHECK(r.key_ok);
     set_env("URDPC_TLS_RX_BUFFER", "0");
     r = session();
     CHECK(r.data_ok);

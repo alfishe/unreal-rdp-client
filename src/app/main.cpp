@@ -186,6 +186,9 @@ public:
         cfg.user = opt_.user;
         cfg.password = opt_.password;
         cfg.domain = opt_.domain;
+        cfg.host = opt_.host;
+        if (const char* ab = std::getenv("URDPC_AB_NO_NLA"); ab && *ab == '1')
+            cfg.nla = false;
         cfg.width = static_cast<uint16_t>(start.width);
         cfg.height = static_cast<uint16_t>(start.height);
         const float scale = frontend_->display_scale();
@@ -258,12 +261,12 @@ public:
         session_->set_frame_ack([this](uint32_t id) { conn_->post([id](RdpClient& c) { c.ack_decoded(id); }); });
         conn_->set_cert_verifier(make_cert_verifier());
         io_ = std::thread([this] {
-            std::string err;
-            const bool ok = conn_->run(opt_.host, opt_.port, &err);
+            std::string run_err;
+            const bool ok = conn_->run(opt_.host, opt_.port, &run_err);
             const uint32_t info = conn_->client().server_error_info();
             denied_ = info == 0x00000007;  // ERRINFO_SERVER_DENIED_CONNECTION
             const std::string why = error_info_text(info);
-            session_->ended(!ok ? "connection failed: " + err : why.empty() ? "disconnected" : "disconnected: " + why,
+            session_->ended(!ok ? "connection failed: " + run_err : why.empty() ? "disconnected" : "disconnected: " + why,
                             !ok);
         });
 

@@ -198,10 +198,13 @@ bool TlsClient::handshake(TcpSocket* sock, const std::string& server_name, std::
     if (crt) {
         cert_sha256_.resize(32);
         mbedtls_sha256(crt->raw.p, crt->raw.len, cert_sha256_.data(), 0);
+        // CredSSP binds the SubjectPublicKey's contents (an RSAPublicKey, an
+        // EC point), not the whole SubjectPublicKeyInfo with its algorithm
         unsigned char buf[8192];
-        const int n = mbedtls_pk_write_pubkey_der(const_cast<mbedtls_pk_context*>(&crt->pk), buf, sizeof(buf));
+        unsigned char* p = buf + sizeof(buf);
+        const int n = mbedtls_pk_write_pubkey(&p, buf, &crt->pk);
         if (n > 0)
-            public_key_.assign(buf + sizeof(buf) - n, buf + sizeof(buf));
+            public_key_.assign(p, buf + sizeof(buf));
     }
     return true;
 }

@@ -215,9 +215,9 @@ bool ZgfxDecoder::segment(ByteView seg, Bytes* out)
             continue;
         }
         const uint32_t distance = tok->value_base + v;
-        if (distance == 0) {  // unencoded run
+        if (distance == 0) {  // unencoded run: a 15-bit count, then byte-aligned raw bytes
             uint32_t count = 0;
-            if (!br.get(16, &count))
+            if (!br.get(15, &count))
                 return false;
             const uint8_t* p = br.raw(count);
             if (!p || out->size() + count > max_out_)

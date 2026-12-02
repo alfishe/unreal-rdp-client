@@ -13,11 +13,7 @@ arrived, when the display can take it, and when its sound plays. It works
 with any RDP server that accepts TLS and sends H.264, and gets the most
 out of the companion server [unreal-rdp](https://github.com/alfishe/unreal-rdp).
 
-It is a clean-room implementation in C++20 from Microsoft's open
-specifications: its own protocol stack, no code from FreeRDP or any other
-RDP implementation.
-
-Status: v0.1.0, first public release.
+Status: v0.2.0: Windows hosts (NLA, their desktops drawn) on top of the first public release.
 
 | Platform | State |
 |---|---|
@@ -25,8 +21,9 @@ Status: v0.1.0, first public release.
 | Linux | SDL3 (X11 and Wayland), presentation through SDL's renderer. NVDEC or VA-API decoding (loaded at run time), else software. Login form and connection manager in WebKitGTK, clipboard, sound. |
 | Windows | Early: SDL3, software decoding, login in the terminal. |
 
-Servers: unreal-rdp, and FreeRDP's server in AVC mode. NLA (CredSSP) and
-the codecs a Windows host sends besides H.264 come next.
+Servers: unreal-rdp, FreeRDP's server in AVC mode, and Windows hosts
+(network level authentication with CredSSP and NTLMv2; the desktop drawn
+from H.264 and the CPU codecs Windows sends besides it).
 
 ## What you get
 
@@ -102,8 +99,11 @@ Installing the server side on Ubuntu 24.04 LTS, with or without mutter-rt:
   virtual channels (drdynvc v2), Set Error Info (the reason for a
   disconnect is shown).
 - Graphics pipeline ([MS-RDPEGFX]) 8.0 to 10.7: ZGFX, surfaces, AVC420,
-  AVC444, AVC444v2, frame and QoE acknowledgements. Every other command is
-  parsed and validated.
+  AVC444, AVC444v2, frame and QoE acknowledgements. Surfaces a server
+  draws with more than video (Windows) are kept as canvases in memory:
+  ClearCodec (with NSCodec), planar, RemoteFX Progressive and
+  uncompressed bitmaps, solid fill, surface to surface, the bitmap cache,
+  and H.264 regions on them.
 - Display control ([MS-RDPEDISP]): the desktop follows the window size.
 - Sound ([MS-RDPEA]): PCM, G.711 A-law/mu-law, IMA and Microsoft ADPCM
   (own decoders), Opus, MP3, and AAC in builds with FDK AAC.
@@ -119,13 +119,9 @@ Installing the server side on Ubuntu 24.04 LTS, with or without mutter-rt:
 
 Not supported yet:
 
-- NLA (CredSSP). Windows hosts need "Require Network Level Authentication"
-  turned off.
-- Drawing anything other than H.264 surfaces: solid fill, surface to
-  surface and cache to surface (parsed, not drawn), and the progressive,
-  planar and ClearCodec codecs. A Windows host sends these, so its
-  desktop does not show correctly yet. Servers that send H.264 only
-  (unreal-rdp, FreeRDP's server in AVC mode) are fine.
+- Kerberos and RDSTLS (NLA with NTLMv2 only).
+- RemoteFX (the classic codec in the graphics pipeline), the Alpha codec,
+  cache import, and the bitmap updates outside the graphics pipeline.
 - RemoteApp, smart cards, and drive and printer redirection.
 
 ## Build
@@ -197,7 +193,7 @@ machine fed server bytes.
   (MIT), libva headers (MIT), and FDK AAC (its own licence, built only with
   `URDPC_FDK_AAC=ON`).
 - **Interoperability partners**: FreeRDP (messages captured from its
-  server are test vectors) and the unreal-rdp server. No code from either.
+  server are test vectors) and the unreal-rdp server.
 - **Inspired by** Moonlight's frame pacer (presenting on the display's
   refresh, dropping late frames), and by the
   [unreal-ng](https://github.com/alfishe/unreal-ng) emulator, where the

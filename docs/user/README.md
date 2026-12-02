@@ -22,11 +22,17 @@ urdpc                          # the connection manager
 On macOS the binary is `urdpc.app/Contents/MacOS/urdpc`. Opening
 `urdpc.app` from Finder shows the connection manager.
 
-The server must accept TLS security: NLA (CredSSP) is not supported yet.
-Video must be H.264 over the graphics pipeline. unreal-rdp and FreeRDP's
-server in AVC mode work. A Windows host does not show its desktop
-correctly yet, because it also sends codecs and commands that are not
-drawn.
+Security: TLS, or network level authentication (NLA, CredSSP with
+NTLMv2) when a password is given or remembered; servers that require NLA
+(Windows by default) need one. Kerberos, RDSTLS and the old RDP standard
+security are not supported. `URDPC_AB_NO_NLA=1` offers TLS only.
+
+Graphics go over the graphics pipeline: H.264 (AVC420, AVC444,
+AVC444v2), and what Windows hosts draw with besides it: ClearCodec,
+planar, RemoteFX Progressive, uncompressed bitmaps, solid fills, copies
+and the bitmap cache (decoded on the CPU). unreal-rdp, FreeRDP's server
+in AVC mode and Windows hosts work. Not drawn: classic RemoteFX and the
+Alpha codec.
 
 ## Login
 

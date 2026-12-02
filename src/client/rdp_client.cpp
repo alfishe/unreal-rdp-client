@@ -17,6 +17,8 @@ const char* to_string(RdpClient::State s)
     case RdpClient::State::Idle: return "idle";
     case RdpClient::State::WaitConnectionConfirm: return "wait-connection-confirm";
     case RdpClient::State::WaitTls: return "wait-tls";
+    case RdpClient::State::WaitCredssp: return "nla";
+    case RdpClient::State::WaitEarlyAuth: return "wait-early-user-authorization";
     case RdpClient::State::WaitConnectResponse: return "wait-connect-response";
     case RdpClient::State::WaitAttachUser: return "wait-attach-user";
     case RdpClient::State::WaitChannelJoin: return "wait-channel-join";
@@ -147,6 +149,8 @@ void RdpClient::start()
     ConnectionRequest req;
     req.cookie = cfg_.user;
     req.protocols = kProtocolSsl;
+    if (cfg_.nla && !cfg_.password.empty())
+        req.protocols |= kProtocolHybrid | kProtocolHybridEx;
     const Bytes cr = x224_connection_request(req);
     out_.insert(out_.end(), cr.begin(), cr.end());
     state_ = State::WaitConnectionConfirm;
@@ -174,7 +178,10 @@ void RdpClient::send_mcs(uint16_t channel, ByteView data)
 
 void RdpClient::send_channel(uint16_t channel, ByteView message)
 {
-    for (const Bytes& chunk : channel_chunks(message, vc_chunk_size_, kChannelFlagShowProtocol))
+    // no CHANNEL_FLAG_SHOW_PROTOCOL: the channels are not declared with
+    // CHANNEL_OPTION_SHOW_PROTOCOL, and Windows then hands the channel PDU
+    // header to the channel's handler as data (drdynvc ignored every message)
+    for (const Bytes& chunk : channel_chunks(message, vc_chunk_size_))
         send_mcs(channel, chunk);
 }
 
@@ -184,10 +191,71 @@ void RdpClient::send_dvc(uint32_t id, ByteView data)
         send_channel(drdynvc_channel_, m);
 }
 
-void RdpClient::tls_established()
+void RdpClient::tls_established(ByteView server_public_key, ByteView cert_sha256)
 {
     if (state_ != State::WaitTls)
         return;
+    if (selected_protocol_ == kProtocolHybrid || selected_protocol_ == kProtocolHybridEx) {
+        RandomFn rnd = cfg_.random ? cfg_.random : RandomFn(system_random);
+        credssp_ = std::make_unique<CredSspClient>(
+            NtlmClient::Identity{cfg_.user, cfg_.domain, cfg_.password},
+            Bytes(server_public_key.begin(), server_public_key.end()), Bytes(cert_sha256.begin(), cert_sha256.end()),
+            cfg_.host, std::move(rnd));
+        const Bytes first = credssp_->start();
+        out_.insert(out_.end(), first.begin(), first.end());
+        state_ = State::WaitCredssp;
+        log("NLA: CredSSP with NTLM");
+        return;
+    }
+    send_connect_initial();
+}
+
+// CredSSP's TSRequests, then (HYBRID_EX) the Early User Authorization
+// Result: not TPKT frames
+bool RdpClient::receive_nla()
+{
+    while (state_ == State::WaitCredssp || state_ == State::WaitEarlyAuth) {
+        const ByteView avail(in_.data() + in_off_, in_.size() - in_off_);
+        if (state_ == State::WaitEarlyAuth) {
+            if (avail.size() < 4)
+                return true;
+            Reader r(avail);
+            const uint32_t result = r.u32le();
+            in_off_ += 4;
+            if (result != 0)
+                return fail(result == 5 ? "the server refused the user after NLA (access denied)"
+                                        : "the server refused the user after NLA, code " + std::to_string(result));
+            send_connect_initial();
+            return true;
+        }
+        const auto len = CredSspClient::message_length(avail);
+        if (!len)
+            return fail("NLA: malformed CredSSP message");
+        if (*len == 0 || *len > avail.size())
+            return true;
+        if (cfg_.trace)
+            log(trace_line("<< ", avail.subspan(0, *len)));
+        Bytes reply;
+        std::string err;
+        const auto step = credssp_->receive(avail.subspan(0, *len), &reply, &err);
+        in_off_ += *len;
+        if (step == CredSspClient::Step::Failed)
+            return fail(err);
+        out_.insert(out_.end(), reply.begin(), reply.end());
+        if (step == CredSspClient::Step::Done) {
+            credssp_.reset();
+            log("NLA: done");
+            if (selected_protocol_ == kProtocolHybridEx)
+                state_ = State::WaitEarlyAuth;
+            else
+                send_connect_initial();
+        }
+    }
+    return true;
+}
+
+void RdpClient::send_connect_initial()
+{
     ClientCoreSettings cs;
     cs.width = cfg_.width;
     cs.height = cfg_.height;
@@ -207,7 +275,10 @@ bool RdpClient::receive(ByteView data)
     if (state_ == State::Failed || state_ == State::Closed)
         return false;
     in_.insert(in_.end(), data.begin(), data.end());
-    while (state_ != State::Failed && state_ != State::Closed) {
+    if ((state_ == State::WaitCredssp || state_ == State::WaitEarlyAuth) && !receive_nla())
+        return false;
+    while (state_ != State::Failed && state_ != State::Closed && state_ != State::WaitCredssp &&
+           state_ != State::WaitEarlyAuth) {
         const ByteView avail(in_.data() + in_off_, in_.size() - in_off_);
         const auto len = frame_length(avail);
         if (!len)
@@ -252,8 +323,11 @@ bool RdpClient::on_x224(ByteView frame)
             return fail("malformed connection confirm");
         if (cc->failure)
             return fail("server refused the security protocol, code " + std::to_string(*cc->failure));
-        if (!cc->negotiated || cc->selected != kProtocolSsl)
+        const bool nla = cc->selected == kProtocolHybrid || cc->selected == kProtocolHybridEx;
+        if (!cc->negotiated || (cc->selected != kProtocolSsl && !nla))
             return fail("server did not select TLS");
+        if (nla && cfg_.password.empty())
+            return fail("server wants network level authentication: a password is needed");
         selected_protocol_ = cc->selected;
         state_ = State::WaitTls;
         return true;
@@ -730,14 +804,22 @@ bool RdpClient::request_size(uint32_t width, uint32_t height)
 
 bool RdpClient::on_gfx_message(ByteView msg)
 {
-    if (!zgfx_->decompress(msg, &gfx_buf_))
+    if (!zgfx_->decompress(msg, &gfx_buf_)) {
+        log("graphics: bad ZGFX data");
         return false;
+    }
     std::vector<GfxPdu> pdus;
-    if (!split_gfx_pdus(gfx_buf_, &pdus))
+    if (!split_gfx_pdus(gfx_buf_, &pdus)) {
+        log("graphics: bad PDU framing");
         return false;
+    }
     for (const auto& p : pdus)
-        if (!on_gfx_pdu(p))
+        if (!on_gfx_pdu(p)) {
+            char b[64];
+            std::snprintf(b, sizeof b, "graphics: bad PDU 0x%04x (%zu bytes)", p.cmd, p.body.size());
+            log(b);
             return false;
+        }
     return true;
 }
 
@@ -810,7 +892,7 @@ bool RdpClient::on_gfx_pdu(const GfxPdu& p)
         const auto v = parse_end_frame(p.body);
         if (!v)
             return false;
-        frames_decoded_++;
+        frames_ended_++;
         for (auto it = qoe_frames_.rbegin(); it != qoe_frames_.rend(); ++it)
             if (it->id == v->frame_id) {
                 if (!it->end_ms)
@@ -819,8 +901,14 @@ bool RdpClient::on_gfx_pdu(const GfxPdu& p)
             }
         // while suspended the server does not wait for acknowledgements;
         // only an explicit ack_frame() resumes them
-        if (ev_->on_end_frame(v->frame_id) && !acks_suspended_)
+        if (!ev_->on_end_frame(v->frame_id)) {
+            constexpr size_t kMaxDecoding = 1024;  // never acknowledged (dropped): not waited for forever
+            if (decoding_.size() >= kMaxDecoding)
+                decoding_.pop_front();
+            decoding_.push_back(v->frame_id);
+        } else if (!acks_suspended_) {
             ack_frame(v->frame_id);
+        }
         return true;
     }
     case kGfxWireToSurface1: {
@@ -908,14 +996,24 @@ void RdpClient::ack_frame(uint32_t frame_id, uint32_t queue_depth)
     if (!gfx_open_)
         return;
     acks_suspended_ = false;  // a regular acknowledgement resumes them
+    decoded(frame_id);
     send_dvc(gfx_channel_, gfx_frame_acknowledge(queue_depth, frame_id,
-                                                 static_cast<uint32_t>(frames_decoded_)));
+                                                 static_cast<uint32_t>(frames_decoded())));
+}
+
+void RdpClient::decoded(uint32_t frame_id)
+{
+    const auto it = std::find(decoding_.begin(), decoding_.end(), frame_id);
+    if (it != decoding_.end())
+        decoding_.erase(it);
 }
 
 void RdpClient::ack_decoded(uint32_t frame_id)
 {
     if (!acks_suspended_)
         ack_frame(frame_id);
+    else
+        decoded(frame_id);
 }
 
 uint64_t RdpClient::now_ms() const
@@ -970,7 +1068,7 @@ void RdpClient::suspend_frame_acks()
         return;
     acks_suspended_ = true;
     send_dvc(gfx_channel_, gfx_frame_acknowledge(kSuspendFrameAcknowledgement, 0,
-                                                 static_cast<uint32_t>(frames_decoded_)));
+                                                 static_cast<uint32_t>(frames_decoded())));
 }
 
 void RdpClient::refresh(uint16_t width, uint16_t height)
