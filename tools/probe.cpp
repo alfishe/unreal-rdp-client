@@ -2,10 +2,6 @@
 // urdpc-probe: connects, receives the graphics pipeline without decoding,
 // acknowledges every frame at once and reports what arrives. Measures what
 // the server and the network deliver when the client is never the limit.
-#include <dirent.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -15,6 +11,7 @@
 #include <cstring>
 #include <cerrno>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -161,36 +158,42 @@ std::optional<std::string> read_whole(const std::string& path)
 bool list_files(const std::string& abs, const std::string& rel, std::vector<ClipFile>* files,
                 std::vector<std::string>* where)
 {
-    struct stat st{};
-    if (lstat(abs.c_str(), &st) != 0)
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path p(std::u8string(abs.begin(), abs.end()));
+    const fs::file_status st = fs::symlink_status(p, ec);
+    if (ec)
         return false;
     const auto safe = clip_safe_relative_path(rel);
     if (!safe)
         return false;
     ClipFile f;
     f.path = *safe;
-    f.write_time = clip_unix_to_filetime(st.st_mtime);
-    if (S_ISDIR(st.st_mode)) {
+    const auto t = fs::last_write_time(p, ec);
+    // the file clock's epoch differs by library: through the two clocks' now
+    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(
+        (t - fs::file_time_type::clock::now() + std::chrono::system_clock::now()).time_since_epoch());
+    f.write_time = ec ? 0 : clip_unix_to_filetime(secs.count());
+    if (st.type() == fs::file_type::directory) {
         f.directory = true;
         files->push_back(f);
         where->push_back(abs);
-        DIR* d = opendir(abs.c_str());
-        if (!d)
-            return false;
         std::vector<std::string> names;
-        while (dirent* e = readdir(d))
-            if (std::strcmp(e->d_name, ".") != 0 && std::strcmp(e->d_name, "..") != 0)
-                names.emplace_back(e->d_name);
-        closedir(d);
+        for (const auto& e : fs::directory_iterator(p, ec)) {
+            const std::u8string n = e.path().filename().u8string();
+            names.emplace_back(n.begin(), n.end());
+        }
+        if (ec)
+            return false;
         std::sort(names.begin(), names.end());
         for (const auto& n : names)
             if (!list_files(abs + "/" + n, *safe + "/" + n, files, where))
                 return false;
         return true;
     }
-    if (!S_ISREG(st.st_mode))
+    if (st.type() != fs::file_type::regular)
         return true;  // links and others: left out
-    f.size = static_cast<uint64_t>(st.st_size);
+    f.size = fs::file_size(p, ec);
     f.has_size = true;
     files->push_back(f);
     where->push_back(abs);
@@ -264,14 +267,28 @@ struct Probe : ClientEvents
     std::vector<ClipFile> get_files;
     size_t get_index = 0;
     uint64_t get_offset = 0;
-    int get_fd = -1;
+    std::FILE* get_file = nullptr;
     uint32_t get_stream = 0;
+
+    void close_get_file()
+    {
+        if (get_file)
+            std::fclose(get_file);
+        get_file = nullptr;
+    }
+
+    // makes a directory (one already there will do); false on failure
+    static bool make_dir(const std::string& path)
+    {
+        std::error_code ec;
+        const std::filesystem::path p(std::u8string(path.begin(), path.end()));
+        std::filesystem::create_directory(p, ec);
+        return !ec && std::filesystem::is_directory(std::filesystem::symlink_status(p, ec));
+    }
 
     void clip_finish(bool ok)
     {
-        if (get_fd >= 0)
-            close(get_fd);
-        get_fd = -1;
+        close_get_file();
         get_result = ok ? 1 : -1;
         std::printf("clip: get %s %s\n", get_kind ? clip_kind_name(*get_kind) : "?", ok ? "ok" : "failed");
         std::fflush(stdout);
@@ -318,25 +335,27 @@ struct Probe : ClientEvents
     {
         std::optional<Bytes> out;
         if (r.index < put_where.size() && put && put->kind == ClipKind::Files && !put->files[r.index].directory) {
-            const int fd = open(put_where[r.index].c_str(), O_RDONLY | O_CLOEXEC);
-            struct stat st{};
-            if (fd >= 0 && fstat(fd, &st) == 0) {
+            const std::string& w = put_where[r.index];
+            std::ifstream in(std::filesystem::path(std::u8string(w.begin(), w.end())), std::ios::binary | std::ios::ate);
+            if (in) {
+                const auto size = static_cast<uint64_t>(in.tellg());
                 if (r.flags & kFileContentsSize) {
                     Bytes b(8);
                     for (int i = 0; i < 8; i++)
-                        b[static_cast<size_t>(i)] = static_cast<uint8_t>(static_cast<uint64_t>(st.st_size) >> (8 * i));
+                        b[static_cast<size_t>(i)] = static_cast<uint8_t>(size >> (8 * i));
                     out = b;
                 } else {
                     Bytes b(std::min<uint32_t>(r.requested, 16u << 20));
-                    const ssize_t n = pread(fd, b.data(), b.size(), static_cast<off_t>(r.position));
-                    if (n >= 0) {
-                        b.resize(static_cast<size_t>(n));
-                        out = b;
+                    size_t n = 0;
+                    if (r.position < size) {
+                        in.seekg(static_cast<std::streamoff>(r.position));
+                        in.read(reinterpret_cast<char*>(b.data()), static_cast<std::streamsize>(b.size()));
+                        n = static_cast<size_t>(in.gcount());
                     }
+                    b.resize(n);
+                    out = b;
                 }
             }
-            if (fd >= 0)
-                close(fd);
         }
         const uint32_t id = r.stream_id;
         conn->post([id, out](RdpClient& c) { c.clip_provide_file_contents(id, out); });
@@ -350,17 +369,16 @@ struct Probe : ClientEvents
             const ClipFile& f = get_files[get_index];
             const std::string path = get_out + "/" + f.path;
             if (f.directory) {
-                if (mkdir(path.c_str(), 0700) != 0 && errno != EEXIST)
+                if (!make_dir(path))
                     return false;
                 get_index++;
                 continue;
             }
-            get_fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-            if (get_fd < 0)
+            get_file = std::fopen(path.c_str(), "wbx");  // never over something there
+            if (!get_file)
                 return false;
             if (f.size == 0) {
-                close(get_fd);
-                get_fd = -1;
+                close_get_file();
                 get_index++;
                 continue;
             }
@@ -393,7 +411,7 @@ struct Probe : ClientEvents
         if (d->kind == ClipKind::Files) {
             get_files = d->files;
             get_index = 0;
-            if (mkdir(get_out.c_str(), 0700) != 0 && errno != EEXIST) {
+            if (!make_dir(get_out)) {
                 clip_finish(false);
                 return;
             }
@@ -414,11 +432,11 @@ struct Probe : ClientEvents
 
     void on_clip_file_contents(uint32_t stream_id, std::optional<Bytes> data) override
     {
-        if (stream_id != get_stream || get_fd < 0)
+        if (stream_id != get_stream || !get_file)
             return;
         const ClipFile& f = get_files[get_index];
         if (!data || data->empty() || data->size() > f.size - get_offset ||
-            write(get_fd, data->data(), data->size()) != static_cast<ssize_t>(data->size())) {
+            std::fwrite(data->data(), 1, data->size(), get_file) != data->size()) {
             clip_finish(false);
             return;
         }
@@ -428,8 +446,7 @@ struct Probe : ClientEvents
                 ask_chunk(c);
                 return;
             }
-            close(get_fd);
-            get_fd = -1;
+            close_get_file();
             get_index++;
             if (!next_file(c))
                 clip_finish(false);

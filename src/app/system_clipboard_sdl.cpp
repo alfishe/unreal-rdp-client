@@ -322,11 +322,18 @@ private:
 
 }  // namespace
 
-std::unique_ptr<LocalClipboard> make_system_clipboard(const std::string&)
+std::unique_ptr<LocalClipboard> make_sdl_clipboard()
 {
     if (!SDL_WasInit(SDL_INIT_VIDEO))
         return nullptr;
     return std::make_unique<SdlClipboard>();
 }
+
+#if !defined(_WIN32)
+std::unique_ptr<LocalClipboard> make_system_clipboard(const std::string&)
+{
+    return make_sdl_clipboard();
+}
+#endif
 
 }  // namespace urdpc

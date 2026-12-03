@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "app/lavc_decoder.h"
+#include "app/utf8_env.h"
 
 #include <algorithm>
 #include <atomic>
@@ -57,10 +58,10 @@ std::string exe_dir()
 {
     std::string p;
 #if defined(_WIN32)
-    char buf[MAX_PATH];
-    const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-    if (n > 0 && n < MAX_PATH)
-        p.assign(buf, n);
+    wchar_t buf[MAX_PATH * 2];
+    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH * 2);
+    if (n > 0 && n < MAX_PATH * 2)
+        p = narrow(std::wstring(buf, n));
     const size_t cut = p.find_last_of("\\/");
 #else
 #if defined(__APPLE__)
@@ -82,7 +83,7 @@ std::string exe_dir()
 void* open_lib(const std::string& path)
 {
 #if defined(_WIN32)
-    return LoadLibraryA(path.c_str());
+    return LoadLibraryW(widen(path).c_str());
 #else
     return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
 #endif
@@ -102,8 +103,8 @@ const Lib& lib()
     static const Lib l = [] {
         Lib r;
         std::vector<std::string> paths;
-        if (const char* p = std::getenv("URDPC_LAVC_LIB"))
-            paths.emplace_back(p);
+        if (const auto p = env_utf8("URDPC_LAVC_LIB"))
+            paths.push_back(*p);
         else {
             const std::string dir = exe_dir();
             paths.push_back(dir + kLibName);
@@ -192,6 +193,12 @@ public:
                 tagged_full_ = sps_full_range(unit);
                 const auto m = sps_matrix(unit);
                 bt601_ = m && (*m == 5 || *m == 6);  // else BT.709, as RDP's AVC is
+                // another stream: libavcodec only ever raises how many
+                // pictures it holds back (has_b_frames), so one with B
+                // pictures would delay every later one; a new context
+                if (!sps_.empty() && !std::equal(sps_.begin(), sps_.end(), unit.begin(), unit.end()) && !reopen())
+                    return false;
+                sps_.assign(unit.begin(), unit.end());
             }
         }
         auto p = std::make_shared<LavcPicture>();
@@ -246,7 +253,19 @@ public:
     }
 
 private:
+    bool reopen()
+    {
+        char why[256] = {};
+        UrdpcLavc* d = lib().open(threads_, why, sizeof why);
+        if (!d)
+            return false;
+        lib().close(d_);
+        d_ = d;
+        return true;
+    }
+
     UrdpcLavc* d_;
+    std::vector<uint8_t> sps_;  // the stream's, as last sent
     const int threads_;
     const VideoRange range_;
     const bool zero_copy_;

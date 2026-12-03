@@ -6,7 +6,8 @@
 //   such a surface), converted to B G R on the CPU;
 // - CanvasPublisher: a canvas made a picture the presenters show (macOS: an
 //   IOSurface backed BGRA CVPixelBuffer, elsewhere Kind::Rgb in memory).
-//   A new buffer for every snapshot: the one shown is never written into.
+//   One per canvas: its buffers are reused once nothing shows them, and
+//   only what changed since a buffer was last written is copied into it.
 #pragma once
 
 #include <memory>
@@ -27,9 +28,14 @@ class CanvasPublisher
 {
 public:
     virtual ~CanvasPublisher() = default;
-    // the image as a picture; empty (and *err) on failure
-    virtual DecodedPicture publish(const Image& im, std::string* err) = 0;
+    // The image as a picture; empty (and *err) on failure. `damage`: the
+    // rectangles changed since the previous publish (null: any of it).
+    virtual DecodedPicture publish(const Image& im, const std::vector<GfxRect>* damage, std::string* err) = 0;
+    // buffers written whole so far (new ones, or too much changed)
+    virtual uint64_t copies_whole() const { return 0; }
 };
-std::unique_ptr<CanvasPublisher> make_canvas_publisher();
+// `settle_ms`: how long a buffer let go waits before it is written again
+// (the window server may show it until its next refresh)
+std::unique_ptr<CanvasPublisher> make_canvas_publisher(int settle_ms = 40);
 
 }  // namespace urdpc

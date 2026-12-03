@@ -26,6 +26,14 @@
 // throttled by the kernel (unreal-ng found it): this one only posts an
 // event, nothing else may run on it.
 //
+// Windows: a condition variable's timed wait and a plain timer come up to
+// 15.6 ms late (the system's timer period); a high resolution waitable timer
+// (Windows 10 1803 on) about 1 ms late (measured 2026-12-02: 0.5-1 ms). The
+// thread is a time critical one, waits on that timer until a millisecond
+// before the time and spins the rest (0.5 ms on average); p50 0, max under
+// 0.1 ms late. Without that timer: the system's period set to 1 ms while it
+// runs, the last 2 ms spun.
+//
 // One time at a time: arm() replaces the time armed; a time in the past
 // wakes at once. Thread safe.
 #pragma once
@@ -46,6 +54,23 @@
 
 namespace urdpc {
 
+#if defined(_WIN32)
+// precise_waker_win.cpp (no <windows.h> here)
+namespace win_wait {
+struct Timer;
+// a high resolution timer (else a plain one, the system's period at 1 ms
+// until it is closed) and an event to cut its waits short; *precise: the first
+Timer* open(bool* precise);
+void close(Timer* t);
+// waits `ns` at most, less if poke() was called since the last wait
+void wait(Timer* t, int64_t ns);
+void poke(Timer* t);
+void spin_pause();
+bool boost_this_thread();  // time critical
+bool boosted(void* thread_handle);
+}  // namespace win_wait
+#endif
+
 class PreciseWaker
 {
 public:
@@ -65,8 +90,11 @@ public:
             std::lock_guard lk(mx_);
             stop_ = true;
         }
-        cv_.notify_one();
+        notify();
         thread_.join();
+#if defined(_WIN32)
+        win_wait::close(timer_);
+#endif
     }
 
     PreciseWaker(const PreciseWaker&) = delete;
@@ -80,7 +108,7 @@ public:
             at_ns_ = at_ns;
             armed_ = true;
         }
-        cv_.notify_one();
+        notify();
     }
 
     void cancel()
@@ -89,9 +117,13 @@ public:
         armed_ = false;
     }
 
-    // the thread has the real-time policy (macOS): asked of the kernel
+    // the thread has the real-time policy (macOS), time critical priority
+    // (Windows): asked of the kernel
     bool real_time()
     {
+#if defined(_WIN32)
+        return win_wait::boosted(thread_.native_handle());
+#endif
 #if defined(__APPLE__)
         thread_time_constraint_policy_data_t p{};
         mach_msg_type_number_t n = THREAD_TIME_CONSTRAINT_POLICY_COUNT;
@@ -136,9 +168,23 @@ private:
     // initializer would run after the thread started and zero what it set
     mach_timebase_info_data_t tb_{};
 #endif
+#if defined(_WIN32)
+    bool precise_ = false;
+    win_wait::Timer* timer_ = win_wait::open(&precise_);  // before the thread
+    // the timer's lateness, spun: about 1 ms (2 ms where it is a plain one)
+    int64_t last_stretch() const { return precise_ ? 1'000'000 : 2'000'000; }
+#else
+    static constexpr int64_t last_stretch() { return 1'000'000; }  // waited without the condition variable
+#endif
     std::thread thread_;  // last: starts after the rest is set
 
-    static constexpr int64_t kLastStretch = 1'000'000;  // waited without the condition variable
+    void notify()
+    {
+        cv_.notify_one();
+#if defined(_WIN32)
+        win_wait::poke(timer_);
+#endif
+    }
 
 #if defined(__APPLE__)
     uint64_t to_abs(int64_t ns) const { return static_cast<uint64_t>(ns) * tb_.denom / tb_.numer; }
@@ -165,10 +211,30 @@ private:
         if (left > 0)
             mach_wait_until(mach_absolute_time() + to_abs(left));
     }
+#elif defined(_WIN32)
+    bool make_real_time() { return win_wait::boost_this_thread(); }
+    void sleep_until(int64_t at_ns)
+    {
+        while (now() < at_ns)
+            win_wait::spin_pause();
+    }
 #else
     bool make_real_time() { return false; }
     void sleep_until(int64_t at_ns) { std::this_thread::sleep_until(Clock::time_point{std::chrono::nanoseconds(at_ns)}); }
 #endif
+
+    // until `until_ns` at most, less if notified: the condition variable,
+    // on Windows the timer (the condition variable's timed wait is 15 ms off)
+    void wait_coarse(std::unique_lock<std::mutex>& lk, int64_t until_ns)
+    {
+#if defined(_WIN32)
+        lk.unlock();
+        win_wait::wait(timer_, until_ns - now());
+        lk.lock();
+#else
+        cv_.wait_until(lk, Clock::time_point{std::chrono::nanoseconds(until_ns)});
+#endif
+    }
 
     static int64_t now()
     {
@@ -185,8 +251,8 @@ private:
                 continue;
             }
             const int64_t at = at_ns_;
-            if (now() < at - kLastStretch) {
-                cv_.wait_until(lk, Clock::time_point{std::chrono::nanoseconds(at - kLastStretch)});
+            if (now() < at - last_stretch()) {
+                wait_coarse(lk, at - last_stretch());
                 continue;  // woken early (re-armed, cancelled, spurious): look again
             }
             if (now() < at) {

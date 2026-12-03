@@ -2,15 +2,20 @@
 // ClipSync: the system clipboard (a fake) and the connection's clipboard (a
 // fake server on a real I/O thread), with real files in a directory made
 // below the working directory.
-#include <fcntl.h>
-#include <ftw.h>
+#if defined(_WIN32)
+#include <process.h>
+#include <windows.h>
+#else
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <condition_variable>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -27,7 +32,30 @@ namespace {
 
 std::string g_base;
 
-int rm_entry(const char* path, const struct stat*, int, struct FTW*) { return ::remove(path); }
+namespace fs = std::filesystem;
+
+fs::path native(const std::string& p) { return fs::path(std::u8string(p.begin(), p.end())); }
+
+int pid()
+{
+#if defined(_WIN32)
+    return _getpid();
+#else
+    return static_cast<int>(getpid());
+#endif
+}
+
+// a symbolic link; false where the system does not let us make one
+// (Windows without developer mode)
+bool make_link(const std::string& target, const std::string& path)
+{
+#if defined(_WIN32)
+    return CreateSymbolicLinkW(native(path).c_str(), native(target).c_str(),
+                               SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) != 0;
+#else
+    return symlink(target.c_str(), path.c_str()) == 0;
+#endif
+}
 
 void write_file(const std::string& path, const std::string& content)
 {
@@ -43,16 +71,24 @@ std::string read_file(const std::string& path)
 
 bool exists(const std::string& path)
 {
-    struct stat st{};
-    return lstat(path.c_str(), &st) == 0;
+    std::error_code ec;
+    return fs::symlink_status(native(path), ec).type() != fs::file_type::not_found;
+}
+
+void remove_all_below(const std::string& dir)
+{
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(native(dir), ec))
+        fs::remove_all(e.path(), ec);
 }
 
 int entries(const std::string& dir)
 {
-    static int n;
-    n = 0;
-    nftw(dir.c_str(), [](const char*, const struct stat*, int, struct FTW* f) { n += f->level > 0; return 0; }, 16,
-         FTW_PHYS);
+    int n = 0;
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(native(dir), ec); !ec && it != fs::recursive_directory_iterator();
+         it.increment(ec))
+        n++;
     return n;
 }
 
@@ -243,7 +279,8 @@ ClipData text_data(ClipKind k, const std::string& t)
 std::string make_dir(const std::string& name)
 {
     const std::string d = g_base + "/" + name;
-    mkdir(d.c_str(), 0700);
+    std::error_code ec;
+    fs::create_directory(native(d), ec);
     return d;
 }
 
@@ -472,15 +509,17 @@ void test_files_from_server()
     CHECK(paths && paths->size() == 2);
     if (paths && paths->size() == 2) {
         const std::string root = r.sync->last_download_dir();
-        CHECK(root.rfind(cache + "/" + std::to_string(getpid()) + "-", 0) == 0);
+        CHECK(root.rfind(cache + "/" + std::to_string(pid()) + "-", 0) == 0);
         CHECK((*paths)[0] == root + "/d");
         CHECK((*paths)[1] == root + "/b.bin");
         CHECK(read_file(root + "/d/a.txt") == "hello");
         CHECK(read_file(root + "/b.bin") == big);
         CHECK(exists(root + "/d/e") && exists(root + "/d/empty"));
+#if !defined(_WIN32)
         struct stat st{};
         CHECK(stat((root + "/b.bin").c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
         CHECK(stat(root.c_str(), &st) == 0 && (st.st_mode & 0777) == 0700);
+#endif
     }
     CHECK_EQ(r.io.file_requests.load(), 4);  // 5 bytes, then 2500 in chunks of 1000
     // a second paste: the same files, not fetched again
@@ -563,6 +602,28 @@ void test_files_from_server_refused()
     offer({entry("a", false, 3), entry("a/b", false, 3)});
     CHECK(!r.local.provider->fetch_files());
     CHECK_EQ(entries(cache), 0);
+#if defined(_WIN32)
+    // names Windows cannot keep (devices, trailing dots and spaces, refused
+    // characters), at the top or below: the download fails, nothing left
+    for (const char* n : {"con.txt", "NUL", "Aux", "com1", "LPT9.log", "conin$", "a.", "b ", "x|y", "q?", "d/prn"}) {
+        offer({entry("ok", false, 2), entry(n, false, 2)});
+        r.io.files[0] = "ok";
+        r.io.files[1] = "no";
+        CHECK(!r.local.provider->fetch_files());
+        CHECK_EQ(entries(cache), 0);
+    }
+    // a name differing only in case: the same file here, not written over
+    offer({entry("Same", false, 2), entry("same", false, 2)});
+    CHECK(!r.local.provider->fetch_files());
+    CHECK_EQ(entries(cache), 0);
+    // names like them that Windows keeps
+    offer({entry("console.txt", false, 2), entry("com10", false, 2), entry("nul_", false, 2)});
+    r.io.files[0] = "c1";
+    r.io.files[1] = "c2";
+    r.io.files[2] = "c3";
+    CHECK(r.local.provider->fetch_files());
+    remove_all_below(cache);
+#endif
     // more than asked for (here: just what the file still lacks)
     r.io.oversize_chunk = true;
     offer({entry("a", false, 3)});
@@ -618,7 +679,13 @@ void test_files_to_server()
     write_file(src + "/dir/one.txt", "first");
     write_file(src + "/dir/sub/two.bin", std::string(3000, 'z'));
     write_file(src + "/top.txt", "top");
-    CHECK(symlink("/etc/hosts", (src + "/dir/link").c_str()) == 0);
+    write_file(g_base + "/outside.txt", "outside");
+    const bool links = make_link(g_base + "/outside.txt", src + "/dir/link");
+#if !defined(_WIN32)
+    CHECK(links);
+#endif
+    if (!links)
+        std::printf("no symbolic links here: link checks skipped\n");
     ClipSync::Config c;
     c.max_serve_chunk = 1024;
     Rig r(c);
@@ -671,9 +738,11 @@ void test_files_to_server()
     CHECK(!ask(8, 1, kFileContentsSize | kFileContentsRange, 0, 3));
     CHECK(!ask(9, 1, kFileContentsRange, ~0ull, 3));
     // a file swapped for a link after the list: not followed
-    ::remove((src + "/top.txt").c_str());
-    CHECK(symlink("/etc/hosts", (src + "/top.txt").c_str()) == 0);
-    CHECK(!ask(10, 4, kFileContentsRange, 0, 3));
+    if (links) {
+        ::remove((src + "/top.txt").c_str());
+        CHECK(make_link(g_base + "/outside.txt", src + "/top.txt"));
+        CHECK(!ask(10, 4, kFileContentsRange, 0, 3));
+    }
     // nothing to serve: refused
     r.local.paths = {src + "/missing"};
     r.sync->on_data_request(2, ClipKind::Files);
@@ -685,14 +754,14 @@ void test_files_to_server()
 void test_cache_cleanup()
 {
     const std::string cache = make_dir("cache3");
-    make_dir("cache3/" + std::to_string(getpid()) + "-1");
+    make_dir("cache3/" + std::to_string(pid()) + "-1");
     make_dir("cache3/2147483646-1");  // no such process (most likely)
     make_dir("cache3/2147483646-1/x");
     make_dir("cache3/notours");
     make_dir("cache3/12-");
     make_dir("cache3/99999999999-1");
     CHECK_EQ(clip_cache_cleanup(cache), 1);
-    CHECK(exists(cache + "/" + std::to_string(getpid()) + "-1"));
+    CHECK(exists(cache + "/" + std::to_string(pid()) + "-1"));
     CHECK(!exists(cache + "/2147483646-1"));
     CHECK(exists(cache + "/notours") && exists(cache + "/12-") && exists(cache + "/99999999999-1"));
     CHECK_EQ(clip_cache_cleanup(g_base + "/none"), 0);
@@ -813,12 +882,13 @@ void test_owner_not_answering()
 
 int main()
 {
-    char tmpl[] = "test_clip_sync.XXXXXX";
-    if (!mkdtemp(tmpl))
+    std::error_code ec;
+    const fs::path base = fs::absolute("test_clip_sync." + std::to_string(pid()));
+    fs::remove_all(base, ec);
+    if (!fs::create_directory(base, ec))
         return 1;
-    char* real = realpath(tmpl, nullptr);
-    g_base = real;
-    free(real);
+    const std::u8string b = fs::canonical(base).generic_u8string();
+    g_base.assign(b.begin(), b.end());
     test_local_to_server();
     test_server_to_local();
     test_both_change();
@@ -829,6 +899,6 @@ int main()
     test_cache_cleanup();
     test_concurrency();
     test_owner_not_answering();
-    nftw(g_base.c_str(), rm_entry, 16, FTW_DEPTH | FTW_PHYS);
+    fs::remove_all(native(g_base), ec);
     return test::result();
 }

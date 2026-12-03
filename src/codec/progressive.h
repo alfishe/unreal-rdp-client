@@ -44,7 +44,9 @@ public:
     // One Wire To Surface 2 bitmap of `surface`, drawn onto `canvas` (its
     // pixels). The tiles are the surface's, whatever the codec context id
     // (as FreeRDP: Windows sends tiles relative to the surface's).
-    bool decode(uint16_t surface, ByteView data, Canvas* canvas, std::string* err);
+    // `drawn` (if given) gets the rectangles of the regions drawn.
+    bool decode(uint16_t surface, ByteView data, Canvas* canvas, std::string* err,
+                std::vector<GfxRect>* drawn = nullptr);
     // the surface is gone: its tiles too
     void drop(uint16_t surface);
     void clear();

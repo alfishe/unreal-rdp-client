@@ -29,6 +29,15 @@ public:
     // its latency and safety offset, the stream's latency, at the device's rate
     virtual uint32_t delay_frames() const = 0;
     virtual uint32_t device_rate() const = 0;
+    // renders that got some sound but less than they took: a silence inside the sound
+    virtual uint64_t gaps() const = 0;
+    // the unit must be made again: coreaudiod restarted, the default device
+    // changed or went away, or the unit stopped rendering (it renders even
+    // paused) for longer than kRenderSilentMs
+    virtual bool stale() const = 0;
+    static constexpr uint64_t kRenderSilentMs = 1000;
+    // tests: stop the unit as a dead daemon would (no renders from now on)
+    virtual void stop_for_test() = 0;
 };
 
 // The render callback's work: `bytes` from the stream into `dst`, silence

@@ -479,6 +479,17 @@ void test_viewport()
     // nothing to fit: identity, no division by zero
     Viewport e = Viewport::fit(0, 0, 800, 600, false);
     CHECK(e.scale_x() == 1 && e.to_desktop_x(5) == 5);
+    // placements (a compositor's transform of a picture's pixels): a layer at
+    // (100, 50) of 400x300 desktop pixels from a 200x150 picture, letterboxed
+    // by b (0.5, 75 down): 2x the picture, then halved
+    const Placement p = b.place(100, 50, 400, 300, 200, 150);
+    CHECK(p.x == 50 && p.y == 100 && p.scale_x == 1 && p.scale_y == 1);
+    // its corners where the viewport puts the layer's corners
+    const Placement q = d.place(160, 90, 800, 450, 1000, 500);
+    CHECK(std::fabs(q.x + 1000 * q.scale_x - d.to_drawable_x(960)) < 1e-3f);
+    CHECK(std::fabs(q.y + 500 * q.scale_y - d.to_drawable_y(540)) < 1e-3f);
+    // no picture: no scale
+    CHECK(a.place(0, 0, 10, 10, 0, 0).scale_x == 1);
 }
 
 }  // namespace

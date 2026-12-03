@@ -20,3 +20,10 @@ along each row and column (`9,13,...,37, 13,17,...,41, ..., 37,...,65`).
 8.0 alike) decodes it, in the order shown, over its Y, U and V planes
 (`ffmpeg -i F.h264 -f rawvideo -pix_fmt yuv420p -`, 115200 bytes a picture),
 one per line in hex.
+
+`ltr_openh264.h264`: long-term reference pictures, which x264 does not make: OpenH264's
+own encoder (2.4.1, camera mode, `bEnableLongTermReference`, 2 of them, marked every 5
+pictures; `tools/make_ltr_stream.cpp`) on the same 30 pictures of 320x240. Its IDR picture
+is marked long-term, memory management operations 1, 4 and 6 come up, and two P pictures
+pick a long-term picture by list modification. No B pictures: checked against OpenH264's
+decoder as the other streams.

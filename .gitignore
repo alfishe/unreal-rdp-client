@@ -13,3 +13,5 @@ __pycache__/
 !tests/data/h264/*.h264
 !tests/data/avc444/*.h264
 !tests/data/h264dpb/*.h264
+tools/ui_compare/shots/
+tools/ui_compare/cfg-*/

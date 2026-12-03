@@ -2,9 +2,14 @@
 #include "app/picture_pixels.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 #include "present/yuv_convert.h"
+
+#if defined(_WIN32)
+#include "app/d3d11_device.h"
+#endif
 
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
@@ -56,8 +61,13 @@ void bgra_rows(GfxRect r, Canvas* dst, const uint8_t* data, size_t stride)
 
 }  // namespace
 
-bool picture_to_canvas(const DecodedPicture& pic, const std::vector<GfxRect>& rects, Canvas* dst, std::string* err)
+bool picture_to_canvas(const DecodedPicture& pic_in, const std::vector<GfxRect>& rects, Canvas* dst, std::string* err)
 {
+#if defined(_WIN32)
+    const DecodedPicture pic = d3d11::in_memory(pic_in);  // a GPU picture read back
+#else
+    const DecodedPicture& pic = pic_in;
+#endif
     const uint32_t w = std::min(pic.width, dst->width()), h = std::min(pic.height, dst->height());
     if (const RgbPicture* rp = pic.rgb()) {
         for (GfxRect r : rects)
@@ -117,110 +127,230 @@ bool picture_to_canvas(const DecodedPicture& pic, const std::vector<GfxRect>& re
 
 namespace {
 
-#if defined(__APPLE__)
-class PixelBufferPublisher final : public CanvasPublisher
+// Buffers of one canvas, reused once nothing shows them; each is brought up
+// to date with the rectangles changed since it was last written, or copied
+// whole when those are many. The platform part: a new buffer, whether it is
+// still shown, its pixels.
+class RingPublisher : public CanvasPublisher
 {
 public:
-    ~PixelBufferPublisher() override
+    explicit RingPublisher(int64_t settle_ns) : settle_ns_(settle_ns) {}
+
+    DecodedPicture publish(const Image& im, const std::vector<GfxRect>* damage, std::string* err) override
     {
-        if (pool_)
-            CVPixelBufferPoolRelease(pool_);
+        if (im.width != w_ || im.height != h_) {
+            slots_.clear();
+            w_ = im.width, h_ = im.height;
+        }
+        for (Slot& s : slots_)
+            add_damage(s, damage);
+        // free: not held, and let go at least settle_ns_ ago (as far as
+        // the publishes saw)
+        const int64_t now = steady_ns();
+        Slot* slot = nullptr;
+        for (Slot& s : slots_) {
+            if (busy(s.pic))
+                continue;
+            if (!s.free_since)
+                s.free_since = now;
+            if (!slot && now - s.free_since >= settle_ns_)
+                slot = &s;
+        }
+        if (!slot) {
+            if (slots_.size() >= kMaxSlots)
+                slots_.erase(slots_.begin());  // held for long: it goes with its holder
+            Slot s;
+            s.pic = make(im.width, im.height, err);
+            if (!s.pic)
+                return {};
+            slots_.push_back(std::move(s));
+            slot = &slots_.back();
+            copies_whole_++;
+        } else if (slot->whole) {
+            copies_whole_++;
+        }
+        uint8_t* data = nullptr;
+        size_t stride = 0;
+        if (!lock(slot->pic, &data, &stride)) {
+            *err = "cannot write a canvas buffer";
+            return {};
+        }
+        if (slot->whole) {
+            for (uint32_t y = 0; y < im.height; ++y)
+                std::memcpy(data + y * stride, im.row(y), static_cast<size_t>(im.width) * 4);
+        } else {
+            for (const GfxRect& r : slot->stale)
+                for (uint32_t y = r.top; y < r.bottom; ++y)
+                    std::memcpy(data + y * stride + static_cast<size_t>(r.left) * 4, im.row(y) + static_cast<size_t>(r.left) * 4,
+                                static_cast<size_t>(r.right - r.left) * 4);
+        }
+        unlock(slot->pic);
+        slot->whole = false;
+        slot->stale.clear();
+        slot->stale_area = 0;
+        slot->free_since = 0;  // handed out: held from now on
+        written(slot->pic);
+        return slot->pic;
     }
 
-    DecodedPicture publish(const Image& im, std::string* err) override
+    uint64_t copies_whole() const override { return copies_whole_; }
+
+protected:
+    virtual DecodedPicture make(uint32_t w, uint32_t h, std::string* err) = 0;
+    // shown or held: not to be written
+    virtual bool busy(const DecodedPicture& p) const = 0;
+    virtual bool lock(const DecodedPicture& p, uint8_t** data, size_t* stride) = 0;
+    virtual void unlock(const DecodedPicture& p) = 0;
+    virtual void written(DecodedPicture&) {}
+
+    // our own copy held in the ring: more than that is someone else's
+    static bool held(const DecodedPicture& p) { return p.handle.use_count() > 1; }
+
+private:
+    static constexpr size_t kMaxSlots = 8;
+
+    static int64_t steady_ns()
     {
-        if (!pool_ || w_ != im.width || h_ != im.height) {
-            if (pool_)
-                CVPixelBufferPoolRelease(pool_);
-            pool_ = nullptr;
-            if (!make_pool(im.width, im.height)) {
-                *err = "CVPixelBufferPoolCreate failed";
-                return {};
-            }
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+    static constexpr size_t kMaxRects = 64;
+
+    struct Slot
+    {
+        DecodedPicture pic;
+        bool whole = true;  // all of it to be written (new, or too much changed)
+        std::vector<GfxRect> stale;  // changed since it was written, clipped
+        uint64_t stale_area = 0;
+        int64_t free_since = 0;  // steady ns first seen let go since written, 0 if not yet
+    };
+
+    void add_damage(Slot& s, const std::vector<GfxRect>* damage) const
+    {
+        if (s.whole)
+            return;
+        if (!damage) {
+            s.whole = true;
+            s.stale.clear();
+            s.stale_area = 0;
+            return;
         }
+        for (GfxRect r : *damage) {
+            if (!clip(r, w_, h_))
+                continue;
+            s.stale.push_back(r);
+            s.stale_area += static_cast<uint64_t>(r.right - r.left) * (r.bottom - r.top);
+        }
+        // overlapping rectangles copied more than once: past half the
+        // canvas, or too many, the whole of it is one straight copy
+        if (s.stale.size() > kMaxRects || s.stale_area * 2 > static_cast<uint64_t>(w_) * h_) {
+            s.whole = true;
+            s.stale.clear();
+            s.stale_area = 0;
+        }
+    }
+
+    const int64_t settle_ns_;
+    std::vector<Slot> slots_;
+    uint32_t w_ = 0, h_ = 0;
+    uint64_t copies_whole_ = 0;
+};
+
+#if defined(__APPLE__)
+// IOSurface backed BGRA pixel buffers. The layer tree lets a replaced picture
+// go at its commit, the window server may show it until its next refresh;
+// its use count does not tell (one, the pixel buffer's own, also while
+// shown): a buffer let go waits before it is written again.
+class PixelBufferPublisher final : public RingPublisher
+{
+public:
+    explicit PixelBufferPublisher(int64_t settle_ns) : RingPublisher(settle_ns)
+    {
+        CFDictionaryRef io = CFDictionaryCreate(nullptr, nullptr, nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
+                                                &kCFTypeDictionaryValueCallBacks);
+        const void* keys[] = {kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey};
+        const void* vals[] = {io, kCFBooleanTrue};
+        attrs_ = CFDictionaryCreate(nullptr, keys, vals, 2, &kCFTypeDictionaryKeyCallBacks,
+                                    &kCFTypeDictionaryValueCallBacks);
+        CFRelease(io);
+    }
+    ~PixelBufferPublisher() override
+    {
+        if (attrs_)
+            CFRelease(attrs_);
+    }
+
+protected:
+    DecodedPicture make(uint32_t w, uint32_t h, std::string* err) override
+    {
         CVPixelBufferRef pb = nullptr;
-        if (CVPixelBufferPoolCreatePixelBuffer(nullptr, pool_, &pb) != kCVReturnSuccess) {
+        if (CVPixelBufferCreate(nullptr, w, h, kCVPixelFormatType_32BGRA, attrs_, &pb) != kCVReturnSuccess) {
             *err = "no BGRA buffer";
             return {};
         }
-        std::shared_ptr<void> held(pb, [](void* p) { CVPixelBufferRelease(static_cast<CVPixelBufferRef>(p)); });
-        CVPixelBufferLockBaseAddress(pb, 0);
-        auto* data = static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(pb));
-        const size_t stride = CVPixelBufferGetBytesPerRow(pb);
-        for (uint32_t y = 0; y < im.height; ++y)
-            std::memcpy(data + y * stride, im.row(y), static_cast<size_t>(im.width) * 4);
-        CVPixelBufferUnlockBaseAddress(pb, 0);
         DecodedPicture r;
         r.kind = DecodedPicture::Kind::BGRA;
-        r.handle = std::move(held);
-        r.width = im.width;
-        r.height = im.height;
+        r.handle = std::shared_ptr<void>(pb, [](void* p) { CVPixelBufferRelease(static_cast<CVPixelBufferRef>(p)); });
+        r.width = w;
+        r.height = h;
         r.full_range = true;
         r.tags = DecodedPicture::Tags::Clean;  // our own: no attachments
         if (IOSurfaceRef s = CVPixelBufferGetIOSurface(pb))
             r.surface = IOSurfaceGetID(s);
         return r;
     }
-
-private:
-    bool make_pool(uint32_t w, uint32_t h)
+    bool busy(const DecodedPicture& p) const override { return held(p); }
+    bool lock(const DecodedPicture& p, uint8_t** data, size_t* stride) override
     {
-        auto num = [](int32_t v) { return CFNumberCreate(nullptr, kCFNumberSInt32Type, &v); };
-        CFNumberRef fmt = num(static_cast<int32_t>(kCVPixelFormatType_32BGRA));
-        CFNumberRef cw = num(static_cast<int32_t>(w)), ch = num(static_cast<int32_t>(h));
-        CFDictionaryRef io = CFDictionaryCreate(nullptr, nullptr, nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
-                                                &kCFTypeDictionaryValueCallBacks);
-        const void* keys[] = {kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey,
-                              kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey};
-        const void* vals[] = {fmt, cw, ch, io, kCFBooleanTrue};
-        CFDictionaryRef attrs = CFDictionaryCreate(nullptr, keys, vals, 5, &kCFTypeDictionaryKeyCallBacks,
-                                                   &kCFTypeDictionaryValueCallBacks);
-        const bool ok = CVPixelBufferPoolCreate(nullptr, nullptr, attrs, &pool_) == kCVReturnSuccess;
-        CFRelease(attrs);
-        CFRelease(io);
-        CFRelease(ch);
-        CFRelease(cw);
-        CFRelease(fmt);
-        if (ok)
-            w_ = w, h_ = h;
-        return ok;
+        auto* pb = static_cast<CVPixelBufferRef>(p.handle.get());
+        if (CVPixelBufferLockBaseAddress(pb, 0) != kCVReturnSuccess)
+            return false;
+        *data = static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(pb));
+        *stride = CVPixelBufferGetBytesPerRow(pb);
+        return true;
+    }
+    void unlock(const DecodedPicture& p) override
+    {
+        CVPixelBufferUnlockBaseAddress(static_cast<CVPixelBufferRef>(p.handle.get()), 0);
     }
 
-    CVPixelBufferPoolRef pool_ = nullptr;
-    uint32_t w_ = 0, h_ = 0;
+private:
+    CFDictionaryRef attrs_ = nullptr;
 };
 #else
-// pictures in memory, buffers reused once nothing holds them
-class MemoryPublisher final : public CanvasPublisher
+// pictures in memory (Kind::Rgb), a new serial for each write (the
+// presenters upload a picture again only when its serial changed)
+class MemoryPublisher final : public RingPublisher
 {
 public:
-    DecodedPicture publish(const Image& im, std::string*) override
+    explicit MemoryPublisher(int64_t settle_ns) : RingPublisher(settle_ns) {}
+
+protected:
+    DecodedPicture make(uint32_t w, uint32_t h, std::string*) override
     {
-        std::shared_ptr<Buffer> buf;
-        for (auto& b : pool_)
-            if (b.use_count() == 1) {
-                buf = b;
-                break;
-            }
-        if (!buf) {
-            buf = std::make_shared<Buffer>();
-            pool_.push_back(buf);
-            if (pool_.size() > 8)
-                pool_.erase(pool_.begin());  // held by the presenter for long: let it go with it
-        }
-        buf->data = im.px;
+        auto buf = std::make_shared<Buffer>();
+        buf->data.assign(static_cast<size_t>(w) * h * 4, 0);
         buf->pic.data = buf->data.data();
-        buf->pic.stride = static_cast<int>(im.width * 4);
-        buf->pic.serial = ++serial_;
+        buf->pic.stride = static_cast<int>(w * 4);
         DecodedPicture r;
         r.kind = DecodedPicture::Kind::Rgb;
-        r.width = im.width;
-        r.height = im.height;
+        r.width = w;
+        r.height = h;
         r.full_range = true;
         r.surface = (uint64_t{1} << 61) | reinterpret_cast<uintptr_t>(buf.get());
         r.handle = std::shared_ptr<void>(buf, &buf->pic);
         return r;
     }
+    bool busy(const DecodedPicture& p) const override { return held(p); }
+    bool lock(const DecodedPicture& p, uint8_t** data, size_t* stride) override
+    {
+        auto* rp = static_cast<RgbPicture*>(p.handle.get());
+        *data = const_cast<uint8_t*>(rp->data);
+        *stride = static_cast<size_t>(rp->stride);
+        return true;
+    }
+    void unlock(const DecodedPicture&) override {}
+    void written(DecodedPicture& p) override { static_cast<RgbPicture*>(p.handle.get())->serial = ++serial_; }
 
 private:
     struct Buffer
@@ -228,19 +358,19 @@ private:
         std::vector<uint8_t> data;
         RgbPicture pic;
     };
-    std::vector<std::shared_ptr<Buffer>> pool_;
     uint64_t serial_ = 0;
 };
 #endif
 
 }  // namespace
 
-std::unique_ptr<CanvasPublisher> make_canvas_publisher()
+std::unique_ptr<CanvasPublisher> make_canvas_publisher(int settle_ms)
 {
+    const int64_t ns = int64_t{settle_ms} * 1'000'000;
 #if defined(__APPLE__)
-    return std::make_unique<PixelBufferPublisher>();
+    return std::make_unique<PixelBufferPublisher>(ns);
 #else
-    return std::make_unique<MemoryPublisher>();
+    return std::make_unique<MemoryPublisher>(ns);
 #endif
 }
 

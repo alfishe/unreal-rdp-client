@@ -1,0 +1,1 @@
+list=mousemove --window $W 594 14 click 1 sleep 1.5;menu=mousemove --window $W 60 60 click 3 sleep 0.7;bgmenu=key Escape mousemove --window $W 300 300 click 3 sleep 0.7

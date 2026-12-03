@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "app/utf8_env.h"
 #include "app/credentials.h"
 #include "app/json.h"
 #include "app/launcher.h"
@@ -25,7 +26,14 @@
 #include "check.h"
 #include "proto/audio_codec.h"
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#include <process.h>
+#else
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -867,12 +875,150 @@ void test_posix_launcher()
     const std::string self = self_path();
     CHECK(!self.empty() && fs::exists(self) && self.find("test_manager") != std::string::npos);
 }
+#else
+// The Windows launcher on this test program itself, as the child
+// (child_main: "child-io", "child-args", "child-window", "child-sleep").
+const char* g_self = nullptr;
+
+int child_main(int argc, char** argv)
+{
+    const std::string mode = argv[1];
+    _setmode(1, 0x8000);  // _O_BINARY: "\n" as sent, as the log is read back
+    _setmode(2, 0x8000);
+    if (mode == "child-io") {
+        std::printf("out\n");
+        std::fflush(stdout);
+        const char* pw = std::getenv("URDPC_PASSWORD");
+        std::fprintf(stderr, "err %s\n", pw && *pw ? pw : "none");
+        std::fflush(stderr);
+        char line[64] = {};
+        const bool got = std::fgets(line, sizeof line, stdin) != nullptr;
+        std::printf("in[%s]\n", got ? line : "");
+        return 3;
+    }
+    if (mode == "child-args") {
+        // UTF-8 as the client reads them (SDL's argv), also where the
+        // manifest's UTF-8 code page is not honoured (before Windows 10 1903)
+        const std::vector<std::string> a = args_utf8(argc, argv);
+        for (size_t i = 2; i < a.size(); i++)
+            std::printf("<%s>\n", a[i].c_str());
+        return 0;
+    }
+    if (mode == "child-window") {
+        // a window that ends the process cleanly when closed
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = [](HWND w, UINT m, WPARAM wp, LPARAM lp) -> LRESULT {
+            if (m == WM_CLOSE) {
+                std::printf("closed\n");
+                std::fflush(stdout);
+                DestroyWindow(w);
+                return 0;
+            }
+            if (m == WM_DESTROY) {
+                PostQuitMessage(7);
+                return 0;
+            }
+            return DefWindowProcW(w, m, wp, lp);
+        };
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"urdpc-test-child";
+        RegisterClassW(&wc);
+        HWND w = CreateWindowExW(0, wc.lpszClassName, L"child", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, nullptr,
+                                 nullptr, wc.hInstance, nullptr);
+        ShowWindow(w, SW_SHOWNOACTIVATE);
+        std::printf("window\n");
+        std::fflush(stdout);
+        MSG msg;
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+            DispatchMessageW(&msg);
+        return static_cast<int>(msg.wParam);
+    }
+    Sleep(30000);  // child-sleep
+    return 0;
+}
+
+void test_windows_launcher()
+{
+    const std::string dir = tmpdir("launch");
+    WinLauncher l(g_self);
+    std::string error;
+    auto wait_end = [&](int64_t h) -> std::optional<int> {
+        for (int i = 0; i < 1000; i++) {
+            for (const auto& e : l.reap())
+                if (e.handle == h)
+                    return e.code;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return std::nullopt;
+    };
+    // exit code, output and error to the log, input from NUL, no password passed on
+    _putenv_s("URDPC_PASSWORD", "secret");
+    auto h = l.start({"child-io"}, dir + "/logs/a.log", &error);
+    _putenv_s("URDPC_PASSWORD", "");
+    CHECK(h.has_value());
+    CHECK(h && wait_end(*h) == 3);
+    CHECK(read_file(dir + "/logs/a.log", 1000) == "out\nerr none\nin[]\n");
+    // arguments arrive as given
+    const std::vector<std::string> args = {"a b", "\"q\"", "back\\", "C:\\with space\\", "x\\\"y", "", "plain", "t\tab", "\xc3\xa9"};
+    std::vector<std::string> with = {"child-args"};
+    with.insert(with.end(), args.begin(), args.end());
+    h = l.start(with, dir + "/args.log", &error);
+    CHECK(h && wait_end(*h) == 0);
+    std::string want;
+    for (const auto& a : args)
+        want += "<" + a + ">\n";
+    CHECK(read_file(dir + "/args.log", 1000) == want);
+    // stopped with a window: closed, it ends by itself. Only where there are
+    // windows to find: an interactive window station (a service's, as an
+    // ssh session's, keeps a child's windows out of reach)
+    USEROBJECTFLAGS uf{};
+    const bool interactive = GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &uf, sizeof uf, nullptr) &&
+                             (uf.dwFlags & WSF_VISIBLE);
+    if (!interactive)
+        std::printf("launcher: no interactive window station, the window close not tried\n");
+    h = interactive ? l.start({"child-window"}, dir + "/w.log", &error) : std::nullopt;
+    if (interactive) {
+        CHECK(h.has_value());
+        for (int i = 0; i < 500 && read_file(dir + "/w.log", 100) != "window\n"; i++)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(l.reap().empty());
+        if (h)
+            l.stop(*h);
+        CHECK(h && wait_end(*h) == 7);
+        CHECK(read_file(dir + "/w.log", 100) == "window\nclosed\n");
+    }
+    // stopped without one: ended, reported as killed, once
+    h = l.start({"child-sleep"}, dir + "/s.log", &error);
+    CHECK(h.has_value());
+    l.stop(*h);
+    CHECK(h && wait_end(*h) == -1);
+    CHECK(l.reap().empty());
+    // stop() of a process it did not start does nothing
+    l.stop(static_cast<int64_t>(GetCurrentProcessId()));
+    // a program that is not there
+    WinLauncher none(dir + "/no-such-program.exe");
+    error.clear();
+    CHECK(!none.start({}, dir + "/n.log", &error) && !error.empty());
+    // the path of this program
+    const std::string self = self_path();
+    CHECK(!self.empty() && fs::exists(fs::u8path(self)) && self.find("test_manager") != std::string::npos);
+    CHECK(quote_windows_arg("") == "\"\"");
+    CHECK(quote_windows_arg("a\\b") == "a\\b");
+}
 #endif
 
 }  // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+#if defined(_WIN32)
+    g_self = argv[0];
+    if (argc >= 2 && std::strncmp(argv[1], "child-", 6) == 0)
+        return child_main(argc, argv);
+#else
+    (void)argc;
+    (void)argv;
+#endif
     test_json();
     test_json_strings();
     test_json_numbers_and_structure();
@@ -887,6 +1033,8 @@ int main()
     test_last_log_line();
 #if !defined(_WIN32)
     test_posix_launcher();
+#else
+    test_windows_launcher();
 #endif
     std::error_code ec;
     fs::remove_all(fs::temp_directory_path() / ("urdpc-test-manager-" + std::to_string(::getpid())), ec);

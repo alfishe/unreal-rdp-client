@@ -29,6 +29,7 @@
 #include "proto/gfx.h"
 #include "proto/mcs.h"
 #include "proto/rdp.h"
+#include "proto/rdpdr.h"
 #include "proto/rdpsnd.h"
 #include "proto/zgfx.h"
 
@@ -266,6 +267,8 @@ private:
     uint32_t vc_chunk_size_ = 1600;
     uint16_t drdynvc_channel_ = 0;
     uint16_t rdpsnd_channel_ = 0;
+    uint16_t rdpdr_channel_ = 0;
+    std::unique_ptr<RdpdrClient> rdpdr_;
     std::unique_ptr<RdpsndClient> snd_;
     uint16_t cliprdr_channel_ = 0;
     uint16_t vsync_channel_ = 0;

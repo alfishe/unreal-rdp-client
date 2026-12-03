@@ -13,6 +13,9 @@ std::vector<std::pair<const char*, const char*>> sdl_hints()
         // want. A desktop is used like any other app: the menu bar and the
         // window buttons come up when the pointer goes to the top.
         {SDL_HINT_VIDEO_MAC_FULLSCREEN_MENU_VISIBILITY, "1"},
+        // SIGINT and SIGTERM end the session cleanly (quit_signals.h), not
+        // as an SDL quit event the native frontend does not read
+        {SDL_HINT_NO_SIGNAL_HANDLERS, "1"},
     };
 }
 

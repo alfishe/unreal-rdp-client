@@ -33,8 +33,10 @@ struct DecodedPicture
 {
     // CVPixelBuffer: `handle` is the CVPixelBufferRef (NV12); BGRA: a
     // CVPixelBufferRef of R'G'B' (AVC444's two views combined on the GPU);
-    // I420: a PlanarPicture; Rgb: an RgbPicture (combined on the CPU)
-    enum class Kind { None, CVPixelBuffer, BGRA, I420, Rgb };
+    // I420: a PlanarPicture; Rgb: an RgbPicture (combined on the CPU);
+    // D3D11: a d3d11::Picture (Windows, app/d3d11_device.h: an NV12 texture
+    // of the shared device, or B8G8R8A8 of AVC444 combined on the GPU)
+    enum class Kind { None, CVPixelBuffer, BGRA, I420, Rgb, D3D11 };
     Kind kind = Kind::None;
     std::shared_ptr<void> handle;  // keeps the picture alive while it is shown
     uint32_t width = 0;

@@ -57,6 +57,7 @@ bool AudioPlayer::open(const AudioFormat& f)
     arrivals_.reset();
     started_ = false;
     catching_up_ = false;
+    fade_from_.clear();
     SDL_AudioSpec spec{};
     spec.format = f.bits == 8 ? SDL_AUDIO_U8 : SDL_AUDIO_S16LE;
     spec.channels = f.channels;
@@ -71,6 +72,8 @@ bool AudioPlayer::open(const AudioFormat& f)
         std::string err;
         if (stream_)
             apple_ = AppleAudioOutput::open(stream_, out, &err);
+        apple_spec_ = out;
+        apple_lost_ = false;
         if (apple_) {
             device_delay_frames_ = apple_->delay_frames();
             device_rate_ = std::max(apple_->device_rate(), 1u);
@@ -88,6 +91,7 @@ bool AudioPlayer::open(const AudioFormat& f)
             failed_ = true;
             return false;
         }
+        SDL_SetAudioStreamGetCallback(stream_, &AudioPlayer::sdl_get, this);
         SDL_AudioSpec dev{};
         int frames = 0;
         if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &dev, &frames)) {
@@ -100,6 +104,62 @@ bool AudioPlayer::open(const AudioFormat& f)
     std::fprintf(stderr, "urdpc: sound: %u Hz, %u channels, %u bits; %s output, delay %u frames at %u Hz\n",
                  f.rate, f.channels, f.bits, output, device_delay_frames_, device_rate_);
     return true;
+}
+
+// The device takes what is queued; asked for more while some was there:
+// it plays that and silence after it, a gap (as AppleAudioOutput counts).
+// Over 2 frames short: the resampler's estimate (SDL_GetResamplerInputFrames)
+// can ask a frame more than it takes.
+void SDLCALL AudioPlayer::sdl_get(void* self, SDL_AudioStream* stream, int additional, int total)
+{
+    auto* p = static_cast<AudioPlayer*>(self);
+    const int frame = std::max<int>(p->format_.block_align, 1);
+    if (additional > 2 * frame && additional < total && SDL_GetAudioStreamAvailable(stream) > 0)
+        p->sdl_gaps_.fetch_add(1, std::memory_order_relaxed);
+}
+
+// macOS: a unit that went stale (coreaudiod restarted, the default device
+// changed or died, renders stopped) plays nothing again by itself; made
+// again on the same stream, the queue kept. Until the daemon is back it
+// fails: tried again every 500 ms. Before (2026-12-02) a session stayed
+// silent after a restart of coreaudiod and Background Music.
+void AudioPlayer::keep_apple_output(uint64_t now_ms)
+{
+#ifdef __APPLE__
+    const bool stale = apple_ && apple_->stale();
+    if (!stale && !(apple_lost_ && now_ms >= apple_retry_ms_))
+        return;
+    apple_.reset();
+    std::string err;
+    apple_ = AppleAudioOutput::open(stream_, apple_spec_, &err);
+    if (!apple_) {
+        if (!apple_lost_)
+            std::fprintf(stderr, "urdpc: sound: the output went away, making it again: %s\n", err.c_str());
+        apple_lost_ = true;
+        apple_retry_ms_ = now_ms + 500;
+        return;
+    }
+    apple_lost_ = false;
+    st_.reopens++;
+    device_delay_frames_ = apple_->delay_frames();
+    device_rate_ = std::max(apple_->device_rate(), 1u);
+    if (started_)
+        apple_->resume();
+    std::fprintf(stderr, "urdpc: sound: output made again (%s), delay %u frames at %u Hz\n",
+                 stale ? "the device or the daemon changed" : "the daemon is back", device_delay_frames_,
+                 device_rate_);
+#else
+    (void)now_ms;
+#endif
+}
+
+void AudioPlayer::stop_output_for_test()
+{
+#ifdef __APPLE__
+    std::lock_guard lk(mx_);
+    if (apple_)
+        apple_->stop_for_test();
+#endif
 }
 
 uint64_t AudioPlayer::waiting_frames()
@@ -116,7 +176,7 @@ uint32_t AudioPlayer::threshold_ms()
 {
     if (!s_.max_cap_ms)
         return s_.max_ms;
-    const uint32_t wanted = s_.prebuffer_ms + arrivals_.spread_ms() + 10;
+    const uint32_t wanted = s_.prebuffer_ms + arrivals_.max_spread_ms() + 10;
     return std::clamp(wanted, s_.max_ms, std::max(s_.max_ms, s_.max_cap_ms));
 }
 
@@ -134,6 +194,7 @@ uint32_t AudioPlayer::play(const SoundBlock& b, uint64_t now_ms)
         if (!open(*b.format))
             return 0;
     }
+    keep_apple_output(now_ms);
     st_.blocks++;
     const uint32_t rate = format_.rate;
     const uint32_t frames = static_cast<uint32_t>(b.data.size() / format_.block_align);
@@ -143,32 +204,54 @@ uint32_t AudioPlayer::play(const SoundBlock& b, uint64_t now_ms)
                                                  format_.block_align / rate)
                          : 0;
     arrivals_.arrived(now_ms, uint64_t{1'000'000} * frames / rate);
+    // dropped back to the low point of a queue of long blocks, not to the
+    // cushion (cushion_after): Windows' 186 ms blocks were all dropped
+    // before playing ever started (2026-12-02)
+    const uint32_t block_ms = frames * 1000 / rate;
+    const uint32_t spread = arrivals_.spread_ms();
+    const uint32_t cushion = cushion_after(block_ms, s_.prebuffer_ms, spread);
     if (queued_ms > threshold_ms())
         catching_up_ = true;
-    if (catching_up_ && queued_ms > s_.prebuffer_ms) {
+    const uint32_t fade_frames = rate / 200;  // 5 ms
+    if (catching_up_ && queued_ms > cushion) {
         st_.dropped_blocks++;
+        // the queue goes on into this one: the next fades over from it
+        if (fade_from_.empty() && format_.bits == 16)
+            fade_from_.assign(b.data.begin(),
+                              b.data.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(
+                                  b.data.size(), size_t{fade_frames} * format_.block_align)));
         return static_cast<uint32_t>(waiting_frames() * 1000 / rate);
     }
     catching_up_ = false;
-    if (started_ && queued_bytes <= 0) {
-        // ran dry: collect a cushion again before going on
+    if (started_ && queued_ms == 0) {
+        // ran dry (under a ms: what the resampler keeps back when the ratio
+        // is not 1, never played on its own; 2026-12-02): collect a cushion
+        // again before going on
         st_.underruns++;
         pause_output();
         started_ = false;
         clock_.reset();
     }
-    if (!SDL_PutAudioStreamData(stream_, b.data.data(), static_cast<int>(b.data.size())))
+    const uint8_t* put = b.data.data();
+    if (!fade_from_.empty()) {
+        faded_.assign(b.data.begin(), b.data.end());
+        crossfade_s16(fade_from_.data(), fade_from_.size(), faded_.data(), faded_.size(), format_.channels,
+                      fade_frames);
+        fade_from_.clear();
+        st_.crossfades++;
+        put = faded_.data();
+    }
+    if (!SDL_PutAudioStreamData(stream_, put, static_cast<int>(b.data.size())))
         return 0;
     clock_.queued(b.audio_timestamp, frames, rate);
     const uint32_t after_ms = queued_ms + frames * 1000 / rate;
-    if (!started_ && after_ms >= s_.prebuffer_ms) {
+    if (!started_ && after_ms >= cushion) {
         resume_output();
         started_ = true;
     }
     if (s_.drc && started_) {
         // a little faster when the queue is long, slower when short
-        const double err = static_cast<double>(after_ms) - static_cast<double>(s_.drc_target_ms);
-        const double ratio = std::clamp(1.0 + err * 0.0001, 0.995, 1.005);
+        const double ratio = drc_ratio(after_ms, block_ms, s_.drc_target_ms, spread);
         SDL_SetAudioStreamFrequencyRatio(stream_, static_cast<float>(ratio));
         st_.ratio = ratio;
     }
@@ -187,7 +270,8 @@ std::optional<uint32_t> AudioPlayer::clock(uint64_t now_ms)
     std::lock_guard lk(mx_);
     // not playing, or played out (the sound stopped): pictures need not
     // wait for anything
-    if (!stream_ || !started_ || SDL_GetAudioStreamQueued(stream_) <= 0)
+    if (!stream_ || !started_ ||
+        SDL_GetAudioStreamQueued(stream_) < static_cast<int>(format_.rate / 1000 * format_.block_align))
         return std::nullopt;
     clock_.observe(now_ms, waiting_frames());
     return clock_.now(now_ms);
@@ -203,6 +287,11 @@ AudioStats AudioPlayer::stats()
                                                     format_.rate)
                             : 0;
         s.device_ms = device_rate_ ? device_delay_frames_ * 1000 / device_rate_ : 0;
+        s.gaps = sdl_gaps_.load(std::memory_order_relaxed);
+#ifdef __APPLE__
+        if (apple_)
+            s.gaps = apple_->gaps();
+#endif
     }
     s.spread_ms = arrivals_.spread_ms();
     s.threshold_ms = threshold_ms();

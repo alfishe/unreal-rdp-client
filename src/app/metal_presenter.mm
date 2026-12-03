@@ -543,6 +543,11 @@ SDL_WindowFlags native_presenter_window_flag()
     return SDL_WINDOW_METAL;
 }
 
+bool native_presenter_shows_memory()
+{
+    return false;
+}
+
 }  // namespace urdpc
 
 @implementation UrdpcLinkTarget

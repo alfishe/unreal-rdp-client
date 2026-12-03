@@ -159,10 +159,10 @@ Bytes rlgr1_encode(const int16_t* in, size_t count)
             size_t z = 0;
             while (i + z < count && in[i + z] == 0)
                 z++;
-            while (z >= (1u << k)) {
+            while (z >= (size_t{1} << k)) {
                 bw.bit(0);
-                z -= 1u << k;
-                i += 1u << k;
+                z -= size_t{1} << k;
+                i += size_t{1} << k;
                 kp = std::min(kKpMax, kp + kUpGr);
                 k = kp >> kLsGr;
             }
@@ -468,7 +468,8 @@ void ProgressiveDecoder::clear()
     surfaces_.clear();
 }
 
-bool ProgressiveDecoder::decode(uint16_t surface_id, ByteView data, Canvas* canvas, std::string* err)
+bool ProgressiveDecoder::decode(uint16_t surface_id, ByteView data, Canvas* canvas, std::string* err,
+                                std::vector<GfxRect>* drawn)
 {
     auto bad = [&](const std::string& why) {
         *err = "progressive: " + why;
@@ -523,6 +524,8 @@ bool ProgressiveDecoder::decode(uint16_t surface_id, ByteView data, Canvas* canv
                       static_cast<uint16_t>(std::min<uint32_t>(x + w, 0xFFFF)),
                       static_cast<uint16_t>(std::min<uint32_t>(y + h, 0xFFFF))};
             }
+            if (drawn)  // tiles are drawn clipped to them (an upper bound, also when a tile fails)
+                drawn->insert(drawn->end(), rects.begin(), rects.end());
             std::vector<Quant> quants(num_quant);
             for (Quant& q : quants)
                 q = read_quant(b);

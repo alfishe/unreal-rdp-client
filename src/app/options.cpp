@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "app/options.h"
+#include "app/utf8_env.h"
 
 #include "app/quality.h"
 
@@ -151,8 +152,8 @@ std::string target_label(const Options& o)
 
 bool parse_options(int argc, const char* const* argv, Options* o)
 {
-    if (const char* p = std::getenv("URDPC_PASSWORD"))
-        o->password = p;
+    if (const auto p = env_utf8("URDPC_PASSWORD"))
+        o->password = *p;
     std::string target;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];

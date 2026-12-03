@@ -26,6 +26,9 @@
 
 #include <SDL3/SDL_audio.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -56,12 +59,66 @@ struct AudioStats
     uint64_t blocks = 0;
     uint64_t dropped_blocks = 0;  // over max_ms, until back at the cushion
     uint64_t underruns = 0;       // the queue ran dry while sound came
+    uint64_t gaps = 0;            // the output took more than was queued (silence in between)
+    uint64_t reopens = 0;         // macOS: the output unit made again (daemon restart, device change)
+    uint64_t crossfades = 0;      // blocks after a drop faded in (crossfade_s16)
     uint32_t queued_ms = 0;
     uint32_t device_ms = 0;
     double ratio = 1.0;
     uint32_t spread_ms = 0;     // the sound's arrival spread (ArrivalJitter)
     uint32_t threshold_ms = 0;  // the drop threshold it gave
 };
+
+// The queue right after a block of block_ms was put, for a cushion (the
+// prebuffer, the drift correction's target) of cushion_ms: the cushion, but
+// with the queue's low point, just before the next block, at least half of
+// it above empty. Blocks as long as the cushion or longer (xrdp: 2048
+// frames, 46 ms, against 40) otherwise drained the queue before the next
+// one came, and the output played a short silence every few blocks, heard
+// as rhythmic clicks (2026-12-02). Blocks of 10 ms or so: the cushion. The
+// low point is kept above how late blocks come (spread_ms, ArrivalJitter's):
+// a Windows block 59 ms late emptied a queue kept 20 ms above empty, and
+// with sound in 50 ms bursts a queue kept at block + spread ran dry.
+inline uint32_t cushion_after(uint32_t block_ms, uint32_t cushion_ms, uint32_t spread_ms = 0)
+{
+    return std::max(cushion_ms, block_ms + cushion_ms / 2 + spread_ms);
+}
+
+// The drift correction's playback speed, from the queue's length right
+// after a block was put: a little faster when longer than cushion_after,
+// slower when shorter
+// A block dropped (the queue too long) left the queued sound and the next
+// block meeting with a step between them: a click (Windows: at the start of
+// each sound, its first second sent ahead, 2026-12-02). The dropped block
+// went on from the queue without one: the next block's start fades over
+// from it (`from`: the dropped block's start; 16-bit samples, `channels`
+// interleaved), over as many frames as both have up to `frames`.
+inline void crossfade_s16(const uint8_t* from, size_t from_bytes, uint8_t* into, size_t into_bytes, uint32_t channels,
+                          uint32_t frames)
+{
+    const size_t frame_bytes = size_t{2} * channels;
+    if (!channels || !frames)
+        return;
+    const size_t n = std::min<size_t>({frames, from_bytes / frame_bytes, into_bytes / frame_bytes});
+    for (size_t f = 0; f < n; f++) {
+        const float w = static_cast<float>(f + 1) / static_cast<float>(n + 1);  // 0 -> 1: from the dropped to the next
+        for (uint32_t c = 0; c < channels; c++) {
+            const size_t at = f * frame_bytes + size_t{2} * c;
+            const auto a = static_cast<int16_t>(from[at] | (from[at + 1] << 8));
+            const auto b = static_cast<int16_t>(into[at] | (into[at + 1] << 8));
+            const auto v = static_cast<int16_t>(std::lround(a * (1.0f - w) + b * w));
+            into[at] = static_cast<uint8_t>(v & 0xFF);
+            into[at + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+        }
+    }
+}
+
+inline double drc_ratio(uint32_t after_ms, uint32_t block_ms, uint32_t target_ms, uint32_t spread_ms = 0)
+{
+    const double err =
+        static_cast<double>(after_ms) - static_cast<double>(cushion_after(block_ms, target_ms, spread_ms));
+    return std::clamp(1.0 + err * 0.0001, 0.995, 1.005);
+}
 
 class AudioPlayer
 {
@@ -76,6 +133,8 @@ public:
     // UI thread: the server time heard now (ms of day)
     std::optional<uint32_t> clock(uint64_t now_ms);
     AudioStats stats();
+    // tests (macOS): the output unit stops as on a coreaudiod restart
+    void stop_output_for_test();
 
 private:
     bool open(const AudioFormat& f);  // with mx_ held
@@ -89,11 +148,20 @@ private:
     SDL_AudioStream* stream_ = nullptr;
     // macOS: the stream feeds an output AudioUnit instead of SDL's device
     std::unique_ptr<AppleAudioOutput> apple_;
+    SDL_AudioSpec apple_spec_{};      // what the unit takes (the stream's output)
+    bool apple_lost_ = false;         // the unit went stale and could not be made again yet
+    uint64_t apple_retry_ms_ = 0;
+    void keep_apple_output(uint64_t now_ms);  // with mx_ held
+    // SDL's device: asked for more than was queued (sdl_get, `gaps`)
+    std::atomic<uint64_t> sdl_gaps_{0};
+    static void SDLCALL sdl_get(void* self, SDL_AudioStream* stream, int additional, int total);
     AudioFormat format_;
     uint32_t device_delay_frames_ = 0;  // taken from the stream to heard, at the device's rate
     uint32_t device_rate_ = 0;
     bool started_ = false;
     bool catching_up_ = false;  // over the threshold: dropping until at the cushion
+    Bytes fade_from_;           // the start of the first block dropped since the last one played (crossfade_s16)
+    Bytes faded_;               // the next block, faded in
     ArrivalJitter arrivals_;
     uint32_t threshold_ms();  // with mx_ held
     bool failed_ = false;

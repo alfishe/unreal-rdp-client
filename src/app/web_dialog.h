@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Dialogs of the client are HTML pages shown in the system's web view
-// (WKWebView on macOS, WebKitGTK on Linux if installed; WebView2 on Windows
-// to come). The page answers once by calling urdpc_answer(STRING); the
-// dialog closes. Closing the window (or window.close()) is no answer.
+// Dialogs of the client are HTML pages shown in a web view: WebKitGTK on
+// Linux, if installed (Windows and macOS draw them natively,
+// app/native_dialog.h; WebView2 stays as an alternative on Windows). The
+// page answers once by calling urdpc_answer(STRING); the dialog closes. Closing the window (or window.close()) is no answer.
 #pragma once
 
 #include <cstdint>

@@ -39,6 +39,9 @@
 #endif
 #include "constant_time_internal.h"
 
+/* unreal-rdp-client addition: bulk AES-GCM on x86-64 */
+#include "gcm_x86_bulk.h"
+
 #if !defined(MBEDTLS_GCM_ALT)
 
 /* Used to select the acceleration mechanism */
@@ -654,6 +657,42 @@ int mbedtls_gcm_update(mbedtls_gcm_context *ctx,
     }
 
     ctx->len += input_length;
+
+#if defined(URDPC_GCM_X86_BULK) && defined(MBEDTLS_AESNI_HAVE_CODE) && defined(MBEDTLS_AES_C)
+    /* unreal-rdp-client addition: whole groups of eight blocks at once */
+    if (input_length >= 128 && ctx->acceleration == MBEDTLS_GCM_ACC_AESNI &&
+        urdpc_gcm_x86_bulk_supported() && mbedtls_aesni_has_support(MBEDTLS_AESNI_AES)) {
+        const mbedtls_aes_context *aes = NULL;
+#if defined(MBEDTLS_BLOCK_CIPHER_C)
+        if (ctx->block_cipher_ctx.id == MBEDTLS_BLOCK_CIPHER_ID_AES
+#if defined(MBEDTLS_BLOCK_CIPHER_SOME_PSA)
+            && ctx->block_cipher_ctx.engine == MBEDTLS_BLOCK_CIPHER_ENGINE_LEGACY
+#endif
+            ) {
+            aes = &ctx->block_cipher_ctx.ctx.aes;
+        }
+#else
+        const mbedtls_cipher_type_t type = mbedtls_cipher_get_type(&ctx->cipher_ctx);
+        if ((type == MBEDTLS_CIPHER_AES_128_ECB || type == MBEDTLS_CIPHER_AES_192_ECB ||
+             type == MBEDTLS_CIPHER_AES_256_ECB)
+#if defined(MBEDTLS_USE_PSA_CRYPTO)
+            && !ctx->cipher_ctx.psa_enabled
+#endif
+            ) {
+            aes = (const mbedtls_aes_context *) ctx->cipher_ctx.cipher_ctx;
+        }
+#endif
+        if (aes != NULL) {
+            const size_t done = urdpc_gcm_x86_bulk((const unsigned char *) (aes->buf + aes->rk_offset), aes->nr,
+                                                   (const unsigned char *) ctx->H[MBEDTLS_GCM_HTABLE_SIZE/2],
+                                                   ctx->y, ctx->buf, ctx->mode == MBEDTLS_GCM_DECRYPT,
+                                                   p, out_p, input_length);
+            input_length -= done;
+            p += done;
+            out_p += done;
+        }
+    }
+#endif
 
     while (input_length >= 16) {
         gcm_incr(ctx->y);

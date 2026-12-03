@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "app/clip_sync.h"
 
-#include <dirent.h>
-#include <fcntl.h>
-#include <ftw.h>
-#include <signal.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -16,6 +9,23 @@
 #include <cstdlib>
 #include <functional>
 #include <thread>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <dirent.h>
+#include <fcntl.h>
+#include <ftw.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace urdpc {
 
@@ -26,19 +36,381 @@ std::atomic<uint32_t> g_dir_counter{0};
 
 bool has_kind(const std::vector<ClipKind>& v, ClipKind k) { return std::find(v.begin(), v.end(), k) != v.end(); }
 
-bool write_all(int fd, const uint8_t* p, size_t n)
+// --- the file system: paths are UTF-8 with '/' (also on Windows) ---
+
+struct Info
+{
+    bool dir = false;
+    bool reg = false;  // links and other things: neither
+    uint64_t size = 0;
+    uint64_t write_time = 0;  // FILETIME
+};
+
+#if defined(_WIN32)
+
+std::wstring widen(const std::string& s)
+{
+    if (s.empty())
+        return {};
+    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0)
+        return {};
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+std::string narrow(const wchar_t* w, size_t len)
+{
+    if (len == 0)
+        return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w, static_cast<int>(len), nullptr, 0, nullptr, nullptr);
+    if (n <= 0)
+        return {};
+    std::string s(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, static_cast<int>(len), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+// an absolute path as the system takes it without its length limit and
+// without names taken for devices ("\\?\C:\...", "\\?\UNC\server\...");
+// empty if it is not absolute
+std::wstring sys_path(const std::string& path)
+{
+    std::wstring w = widen(path);
+    for (auto& c : w)
+        if (c == L'/')
+            c = L'\\';
+    if (w.size() >= 3 && w[1] == L':' && w[2] == L'\\')
+        return L"\\\\?\\" + w;
+    if (w.size() >= 3 && w[0] == L'\\' && w[1] == L'\\' && w[2] != L'?')
+        return L"\\\\?\\UNC\\" + w.substr(2);
+    if (w.rfind(L"\\\\?\\", 0) == 0)
+        return w;
+    return {};
+}
+
+// the system's form back to ours: "C:/...", "//server/share/..."
+std::string our_path(std::wstring w)
+{
+    if (w.rfind(L"\\\\?\\UNC\\", 0) == 0)
+        w = L"\\\\" + w.substr(8);
+    else if (w.rfind(L"\\\\?\\", 0) == 0)
+        w = w.substr(4);
+    std::string s = narrow(w.data(), w.size());
+    std::replace(s.begin(), s.end(), '\\', '/');
+    return s;
+}
+
+// a name Windows cannot keep as given: devices (CON, NUL, COM1.txt...),
+// trailing dots or spaces, characters it refuses
+bool windows_name_ok(const std::string& n)
+{
+    if (n.empty() || n.back() == '.' || n.back() == ' ')
+        return false;
+    if (n.find_first_of("<>\"|?*") != std::string::npos)
+        return false;
+    std::string base = n.substr(0, n.find('.'));
+    while (!base.empty() && base.back() == ' ')
+        base.pop_back();
+    for (auto& c : base)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    static const char* const kDevices[] = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"};
+    for (const char* d : kDevices)
+        if (base == d)
+            return false;
+    if (base.size() == 4 && (base.rfind("COM", 0) == 0 || base.rfind("LPT", 0) == 0) &&
+        ((base[3] >= '0' && base[3] <= '9') || static_cast<unsigned char>(base[3]) >= 0x80))
+        return false;
+    // COM¹ ² ³ (UTF-8 C2 B9 / C2 B2 / C2 B3)
+    if (base.size() == 5 && (base.rfind("COM", 0) == 0 || base.rfind("LPT", 0) == 0) &&
+        static_cast<unsigned char>(base[3]) == 0xC2)
+        return false;
+    return true;
+}
+
+Info info_of(DWORD attrs, uint64_t size, FILETIME t)
+{
+    Info i;
+    const bool link = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    i.dir = !link && (attrs & FILE_ATTRIBUTE_DIRECTORY);
+    i.reg = !link && !(attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE));
+    i.size = i.reg ? size : 0;
+    i.write_time = (static_cast<uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime;
+    return i;
+}
+
+// the entry itself, links not followed
+bool lstat_info(const std::string& path, Info* out)
+{
+    WIN32_FILE_ATTRIBUTE_DATA d{};
+    const std::wstring w = sys_path(path);
+    if (w.empty() || !GetFileAttributesExW(w.c_str(), GetFileExInfoStandard, &d))
+        return false;
+    *out = info_of(d.dwFileAttributes, (static_cast<uint64_t>(d.nFileSizeHigh) << 32) | d.nFileSizeLow,
+                   d.ftLastWriteTime);
+    return true;
+}
+
+bool list_names(const std::string& dir, std::vector<std::string>* names)
+{
+    const std::wstring w = sys_path(dir);
+    if (w.empty())
+        return false;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileExW((w + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
+    if (h == INVALID_HANDLE_VALUE)
+        return false;
+    do {
+        const std::string n = narrow(fd.cFileName, wcslen(fd.cFileName));
+        if (!n.empty() && n != "." && n != "..")
+            names->push_back(n);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return true;
+}
+
+void remove_tree(const std::string& dir)
+{
+    if (dir.empty())
+        return;
+    Info i;
+    const std::wstring w = sys_path(dir);
+    const DWORD attrs = w.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(w.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES)
+        return;
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        std::vector<std::string> names;
+        list_names(dir, &names);
+        for (const auto& n : names)
+            remove_tree(dir + "/" + n);
+        RemoveDirectoryW(w.c_str());
+    } else if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
+        RemoveDirectoryW(w.c_str());  // a link to a directory: the link only
+    } else {
+        if (attrs & FILE_ATTRIBUTE_READONLY)
+            SetFileAttributesW(w.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+        DeleteFileW(w.c_str());
+    }
+}
+
+bool make_dir(const std::string& path)  // false if anything is there
+{
+    const std::wstring w = sys_path(path);
+    return !w.empty() && CreateDirectoryW(w.c_str(), nullptr);
+}
+
+bool is_real_dir(const std::wstring& w)
+{
+    const DWORD a = GetFileAttributesW(w.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) && !(a & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
+bool mkdirs(const std::string& path)
+{
+    const std::wstring w = sys_path(path);
+    if (w.empty())
+        return false;
+    // the root ("\\?\C:\" or "\\?\UNC\server\share\") is there
+    size_t i = w.rfind(L"\\\\?\\UNC\\", 0) == 0 ? w.find(L'\\', w.find(L'\\', 8) + 1) : 7;
+    while (i != std::wstring::npos && i < w.size()) {
+        const size_t j = w.find(L'\\', i + 1);
+        const std::wstring cur = w.substr(0, j);
+        if (!CreateDirectoryW(cur.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+            return false;
+        i = j;
+    }
+    return is_real_dir(w);
+}
+
+std::optional<std::string> real_path(const std::string& path, Info* info)
+{
+    // ours or the system's form; relative paths go by the current directory
+    std::wstring w = sys_path(path);
+    if (w.empty()) {
+        std::wstring rel = widen(path);
+        if (rel.empty())
+            return std::nullopt;
+        const DWORD n = GetFullPathNameW(rel.c_str(), 0, nullptr, nullptr);
+        if (n == 0)
+            return std::nullopt;
+        std::wstring full(n, L'\0');
+        const DWORD m = GetFullPathNameW(rel.c_str(), n, full.data(), nullptr);
+        full.resize(m);
+        w = sys_path(narrow(full.data(), full.size()));
+        if (w.empty())
+            return std::nullopt;
+    }
+    HANDLE h = CreateFileW(w.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return std::nullopt;
+    BY_HANDLE_FILE_INFORMATION bi{};
+    std::wstring final_path(32768, L'\0');
+    const DWORD n = GetFinalPathNameByHandleW(h, final_path.data(), static_cast<DWORD>(final_path.size()), 0);
+    const bool ok = GetFileInformationByHandle(h, &bi) && n > 0 && n < final_path.size();
+    CloseHandle(h);
+    if (!ok)
+        return std::nullopt;
+    final_path.resize(n);
+    *info = info_of(bi.dwFileAttributes & ~FILE_ATTRIBUTE_REPARSE_POINT,
+                    (static_cast<uint64_t>(bi.nFileSizeHigh) << 32) | bi.nFileSizeLow, bi.ftLastWriteTime);
+    return our_path(final_path);
+}
+
+using FileH = intptr_t;  // HANDLE
+constexpr FileH kNoFile = -1;
+
+HANDLE handle(FileH f) { return reinterpret_cast<HANDLE>(f); }
+
+void close_file(FileH f)
+{
+    if (f != kNoFile)
+        CloseHandle(handle(f));
+}
+
+bool write_all(FileH f, const uint8_t* p, size_t n)
 {
     while (n > 0) {
-        const ssize_t w = write(fd, p, n);
-        if (w < 0 && errno == EINTR)
-            continue;
-        if (w <= 0)
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(n, 1u << 30));
+        DWORD w = 0;
+        if (!WriteFile(handle(f), p, chunk, &w, nullptr) || w == 0)
             return false;
         p += w;
-        n -= static_cast<size_t>(w);
+        n -= w;
     }
     return true;
 }
+
+// a regular file to serve (a link at the end not followed); *size its size
+FileH open_read(const std::string& path, uint64_t* size)
+{
+    const std::wstring w = sys_path(path);
+    if (w.empty())
+        return kNoFile;
+    HANDLE h = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return kNoFile;
+    BY_HANDLE_FILE_INFORMATION bi{};
+    if (!GetFileInformationByHandle(h, &bi) || GetFileType(h) != FILE_TYPE_DISK ||
+        (bi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        CloseHandle(h);
+        return kNoFile;
+    }
+    *size = (static_cast<uint64_t>(bi.nFileSizeHigh) << 32) | bi.nFileSizeLow;
+    return reinterpret_cast<FileH>(h);
+}
+
+size_t read_at(FileH f, uint64_t pos, uint8_t* p, size_t n)
+{
+    size_t got = 0;
+    while (got < n) {
+        OVERLAPPED o{};
+        const uint64_t at = pos + got;
+        o.Offset = static_cast<DWORD>(at);
+        o.OffsetHigh = static_cast<DWORD>(at >> 32);
+        DWORD r = 0;
+        if (!ReadFile(handle(f), p + got, static_cast<DWORD>(std::min<size_t>(n - got, 1u << 30)), &r, &o) || r == 0)
+            break;
+        got += r;
+    }
+    return got;
+}
+
+// a download's directory (nothing kept open here: what is below it is
+// checked as it is made)
+bool open_root(const std::string& p, intptr_t* root)
+{
+    *root = 0;
+    return is_real_dir(sys_path(p));
+}
+
+void close_root(intptr_t* root) { *root = -1; }
+
+// creates f below the root (its parents as needed, nothing followed or
+// overwritten); a file is opened for writing into *out. False on failure.
+bool create_below(intptr_t, const std::string& root_path, const ClipFile& f, FileH* out)
+{
+    std::wstring cur = sys_path(root_path);
+    if (cur.empty())
+        return false;
+    size_t i = 0;
+    for (;;) {
+        const size_t j = f.path.find('/', i);
+        const std::string c = f.path.substr(i, j == std::string::npos ? std::string::npos : j - i);
+        if (!windows_name_ok(c))
+            return false;
+        cur += L"\\" + widen(c);
+        const bool leaf = j == std::string::npos;
+        if (leaf && !f.directory) {
+            HANDLE h = CreateFileW(cur.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                   FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (h == INVALID_HANDLE_VALUE)
+                return false;  // twice the same name, or something in the way
+            *out = reinterpret_cast<FileH>(h);
+            return true;
+        }
+        if (!CreateDirectoryW(cur.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+            return false;
+        if (!is_real_dir(cur))
+            return false;
+        if (leaf)
+            return true;
+        i = j + 1;
+    }
+}
+
+bool process_gone(long pid)
+{
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (!h)
+        return GetLastError() == ERROR_INVALID_PARAMETER;
+    DWORD code = 0;
+    const bool gone = GetExitCodeProcess(h, &code) && code != STILL_ACTIVE;
+    CloseHandle(h);
+    return gone;
+}
+
+long self_pid() { return static_cast<long>(GetCurrentProcessId()); }
+
+#else
+
+bool lstat_info(const std::string& path, Info* out)
+{
+    struct stat st{};
+    if (lstat(path.c_str(), &st) != 0)
+        return false;
+    out->dir = S_ISDIR(st.st_mode);
+    out->reg = S_ISREG(st.st_mode);
+    out->size = out->reg ? static_cast<uint64_t>(st.st_size) : 0;
+    out->write_time = clip_unix_to_filetime(st.st_mtime);
+    return true;
+}
+
+bool list_names(const std::string& dir, std::vector<std::string>* names)
+{
+    DIR* d = opendir(dir.c_str());
+    if (!d)
+        return false;
+    while (dirent* e = readdir(d)) {
+        const std::string n = e->d_name;
+        if (n != "." && n != "..")
+            names->push_back(n);
+    }
+    closedir(d);
+    return true;
+}
+
+int remove_entry(const char* path, const struct stat*, int, struct FTW*) { return ::remove(path); }
+
+void remove_tree(const std::string& dir)
+{
+    if (!dir.empty())
+        nftw(dir.c_str(), remove_entry, 16, FTW_DEPTH | FTW_PHYS);
+}
+
+bool make_dir(const std::string& path) { return mkdir(path.c_str(), 0700) == 0; }
 
 bool mkdirs(const std::string& path)
 {
@@ -55,6 +427,89 @@ bool mkdirs(const std::string& path)
     }
     struct stat st{};
     return lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+// links followed; *info of what the path ends at
+std::optional<std::string> real_path(const std::string& path, Info* info)
+{
+    char* real = realpath(path.c_str(), nullptr);
+    if (!real)
+        return std::nullopt;
+    std::string abs = real;
+    free(real);
+    struct stat st{};
+    if (stat(abs.c_str(), &st) != 0)
+        return std::nullopt;
+    info->dir = S_ISDIR(st.st_mode);
+    info->reg = S_ISREG(st.st_mode);
+    info->size = info->reg ? static_cast<uint64_t>(st.st_size) : 0;
+    info->write_time = clip_unix_to_filetime(st.st_mtime);
+    return abs;
+}
+
+using FileH = intptr_t;  // a file descriptor
+constexpr FileH kNoFile = -1;
+
+void close_file(FileH f)
+{
+    if (f >= 0)
+        ::close(static_cast<int>(f));
+}
+
+bool write_all(FileH f, const uint8_t* p, size_t n)
+{
+    while (n > 0) {
+        const ssize_t w = write(static_cast<int>(f), p, n);
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0)
+            return false;
+        p += w;
+        n -= static_cast<size_t>(w);
+    }
+    return true;
+}
+
+FileH open_read(const std::string& path, uint64_t* size)
+{
+    const int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return kNoFile;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return kNoFile;
+    }
+    *size = static_cast<uint64_t>(st.st_size);
+    return fd;
+}
+
+size_t read_at(FileH f, uint64_t pos, uint8_t* p, size_t n)
+{
+    size_t got = 0;
+    while (got < n) {
+        const ssize_t r = pread(static_cast<int>(f), p + got, n - got, static_cast<off_t>(pos + got));
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            break;
+        got += static_cast<size_t>(r);
+    }
+    return got;
+}
+
+// a download's directory, kept open: nothing below it is followed
+bool open_root(const std::string& p, intptr_t* root)
+{
+    *root = ::open(p.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    return *root >= 0;
+}
+
+void close_root(intptr_t* root)
+{
+    if (*root >= 0)
+        ::close(static_cast<int>(*root));
+    *root = -1;
 }
 
 // Opens (creating as needed) the directory of rel's parent below root_fd,
@@ -85,50 +540,65 @@ int open_parent(int root_fd, const std::string& rel, std::string* leaf)
     }
 }
 
-int remove_entry(const char* path, const struct stat*, int, struct FTW*) { return ::remove(path); }
-
-void remove_tree(const std::string& dir)
+bool create_below(intptr_t root, const std::string&, const ClipFile& f, FileH* out)
 {
-    if (!dir.empty())
-        nftw(dir.c_str(), remove_entry, 16, FTW_DEPTH | FTW_PHYS);
+    std::string leaf;
+    const int dir = open_parent(static_cast<int>(root), f.path, &leaf);
+    if (dir < 0)
+        return false;
+    if (f.directory) {
+        const bool ok = mkdirat(dir, leaf.c_str(), 0700) == 0 || errno == EEXIST;
+        struct stat st{};
+        const bool is_dir = ok && fstatat(dir, leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode);
+        ::close(dir);
+        return is_dir;
+    }
+    const int fd = openat(dir, leaf.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    ::close(dir);
+    if (fd < 0)
+        return false;  // twice the same name, or something in the way
+    *out = fd;
+    return true;
 }
+
+bool process_gone(long pid) { return !(kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM); }
+
+long self_pid() { return static_cast<long>(getpid()); }
+
+#endif
+
+// the last component of an absolute path
+std::string base_name(const std::string& abs) { return abs.substr(abs.rfind('/') + 1); }
 
 // a local entry and what is below it, depth first; false: too many
 bool walk(const std::string& abs, const std::string& rel, std::vector<ClipFile>* files,
           std::vector<std::string>* where)
 {
-    DIR* d = opendir(abs.c_str());
-    if (!d)
-        return true;
     std::vector<std::string> names;
-    while (dirent* e = readdir(d)) {
-        const std::string n = e->d_name;
-        if (n != "." && n != "..")
-            names.push_back(n);
-    }
-    closedir(d);
+    if (!list_names(abs, &names))
+        return true;
     std::sort(names.begin(), names.end());
     for (const auto& n : names) {
         if (files->size() >= kMaxClipFiles)
             return false;
         const std::string a = abs + "/" + n;
-        struct stat st{};
-        if (lstat(a.c_str(), &st) != 0)
+        Info st;
+        if (!lstat_info(a, &st))
             continue;
         const auto r = clip_safe_relative_path(rel + "/" + n);
         if (!r)
             continue;  // a name the other side cannot take
         ClipFile f;
         f.path = *r;
-        f.write_time = clip_unix_to_filetime(st.st_mtime);
-        if (S_ISDIR(st.st_mode)) {
+        f.write_time = st.write_time;
+        if (st.dir) {
             f.directory = true;
             files->push_back(f);
             where->push_back(a);
             if (!walk(a, *r, files, where))
                 return false;
-        } else if (S_ISREG(st.st_mode)) {
-            f.size = static_cast<uint64_t>(st.st_size);
+        } else if (st.reg) {
+            f.size = st.size;
             f.has_size = true;
             files->push_back(f);
             where->push_back(a);
@@ -141,12 +611,10 @@ bool walk(const std::string& abs, const std::string& rel, std::vector<ClipFile>*
 
 int clip_cache_cleanup(const std::string& cache_dir)
 {
-    DIR* d = opendir(cache_dir.c_str());
-    if (!d)
+    std::vector<std::string> names, gone;
+    if (!list_names(cache_dir, &names))
         return 0;
-    std::vector<std::string> gone;
-    while (dirent* e = readdir(d)) {
-        const std::string n = e->d_name;
+    for (const auto& n : names) {
         const size_t dash = n.find('-');
         if (dash == std::string::npos || dash == 0 || dash > 10 || n.find_first_not_of("0123456789") != dash ||
             n.size() == dash + 1 || n.find_first_not_of("0123456789", dash + 1) != std::string::npos)
@@ -154,11 +622,10 @@ int clip_cache_cleanup(const std::string& cache_dir)
         const long pid = std::strtol(n.substr(0, dash).c_str(), nullptr, 10);
         if (pid <= 0 || pid > INT_MAX)
             continue;
-        if (kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM)
+        if (!process_gone(pid))
             continue;  // still there
         gone.push_back(cache_dir + "/" + n);
     }
-    closedir(d);
     for (const auto& g : gone)
         remove_tree(g);
     return static_cast<int>(gone.size());
@@ -166,6 +633,16 @@ int clip_cache_cleanup(const std::string& cache_dir)
 
 std::string clip_default_cache_dir()
 {
+#if defined(_WIN32)
+    wchar_t buf[32768];
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, 32768);
+    if (n == 0 || n >= 32768)
+        return {};
+    std::string base = our_path(std::wstring(buf, n));
+    if (sys_path(base).empty())
+        return {};
+    return base + "/urdpc/clipboard";
+#else
     const char* home = std::getenv("HOME");
 #ifdef __APPLE__
     if (!home || !*home)
@@ -179,6 +656,7 @@ std::string clip_default_cache_dir()
         return {};
     return std::string(home) + "/.cache/urdpc/clipboard";
 #endif
+#endif
 }
 
 bool clip_list_local_files(const std::vector<std::string>& paths, std::vector<ClipFile>* files,
@@ -187,28 +665,25 @@ bool clip_list_local_files(const std::vector<std::string>& paths, std::vector<Cl
     files->clear();
     where->clear();
     for (const auto& p : paths) {
-        char* real = realpath(p.c_str(), nullptr);
+        Info st;
+        const auto real = real_path(p, &st);
         if (!real)
             continue;
-        const std::string abs = real;
-        free(real);
-        struct stat st{};
-        if (stat(abs.c_str(), &st) != 0)
-            continue;
-        const auto r = clip_safe_relative_path(abs.substr(abs.rfind('/') + 1));
+        const std::string& abs = *real;
+        const auto r = clip_safe_relative_path(base_name(abs));
         if (!r)
             continue;
         ClipFile f;
         f.path = *r;
-        f.write_time = clip_unix_to_filetime(st.st_mtime);
-        if (S_ISDIR(st.st_mode)) {
+        f.write_time = st.write_time;
+        if (st.dir) {
             f.directory = true;
             files->push_back(f);
             where->push_back(abs);
             if (!walk(abs, *r, files, where))
                 return false;
-        } else if (S_ISREG(st.st_mode)) {
-            f.size = static_cast<uint64_t>(st.st_size);
+        } else if (st.reg) {
+            f.size = st.size;
             f.has_size = true;
             files->push_back(f);
             where->push_back(abs);
@@ -425,33 +900,22 @@ void ClipSync::on_file_contents_request(const FileContentsRequest& r)
         }
     }
     if (have && !s.directory && (which == kFileContentsSize || which == kFileContentsRange)) {
-        const int fd = open(s.abs.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        struct stat st{};
-        if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        uint64_t size = 0;
+        const FileH f = open_read(s.abs, &size);
+        if (f != kNoFile) {
             if (which == kFileContentsSize) {
                 Bytes b(8);
-                const auto size = static_cast<uint64_t>(st.st_size);
                 for (int i = 0; i < 8; i++)
                     b[static_cast<size_t>(i)] = static_cast<uint8_t>(size >> (8 * i));
                 out = std::move(b);
-            } else if (r.position <= static_cast<uint64_t>(LLONG_MAX)) {
+            } else if (r.position <= static_cast<uint64_t>(LLONG_MAX)) {  // beyond any file: refused
                 const uint32_t want = std::min(r.requested, cfg_.max_serve_chunk);
                 Bytes b(want);
-                size_t got = 0;
-                while (got < want) {
-                    const ssize_t n = pread(fd, b.data() + got, want - got, static_cast<off_t>(r.position + got));
-                    if (n < 0 && errno == EINTR)
-                        continue;
-                    if (n <= 0)
-                        break;
-                    got += static_cast<size_t>(n);
-                }
-                b.resize(got);
+                b.resize(read_at(f, r.position, b.data(), want));
                 out = std::move(b);
             }
+            close_file(f);
         }
-        if (fd >= 0)
-            ::close(fd);
     }
     const uint32_t id = r.stream_id;
     post_([id, out = std::move(out)](ClipLink& l) { l.provide_file_contents(id, out); });
@@ -460,7 +924,7 @@ void ClipSync::on_file_contents_request(const FileContentsRequest& r)
 void ClipSync::on_file_contents(uint32_t stream_id, std::optional<Bytes> data)
 {
     std::lock_guard lk(mx_);
-    if (!dl_.running || !dl_.on_wire || stream_id != dl_.stream_id || dl_.fd < 0)
+    if (!dl_.running || !dl_.on_wire || stream_id != dl_.stream_id || dl_.fd == kNoFile)
         return;  // nobody asked for it (any more)
     dl_.on_wire = false;
     const ClipFile& f = dl_.files[dl_.index];
@@ -473,8 +937,8 @@ void ClipSync::on_file_contents(uint32_t stream_id, std::optional<Bytes> data)
     dl_.offset += data->size();
     dl_.progress_ms = now_ms();
     if (dl_.offset == f.size) {
-        ::close(dl_.fd);
-        dl_.fd = -1;
+        close_file(dl_.fd);
+        dl_.fd = kNoFile;
         dl_.index++;
         if (!open_next_file_locked()) {
             log("cannot create " + (dl_.index < dl_.files.size() ? dl_.files[dl_.index].path : std::string()));
@@ -489,7 +953,7 @@ void ClipSync::on_file_contents(uint32_t stream_id, std::optional<Bytes> data)
     const uint64_t gen = dl_.gen;
     post_([this, gen](ClipLink& l) {
         std::lock_guard g(mx_);
-        if (dl_.running && dl_.gen == gen && !dl_.on_wire && dl_.fd >= 0)
+        if (dl_.running && dl_.gen == gen && !dl_.on_wire && dl_.fd != kNoFile)
             request_chunk_locked(l);
     });
 }
@@ -498,13 +962,12 @@ bool ClipSync::start_download_locked(ClipLink& link)
 {
     if (cfg_.cache_dir.empty() || !mkdirs(cfg_.cache_dir))
         return false;
-    dl_.root = cfg_.cache_dir + "/" + std::to_string(getpid()) + "-" + std::to_string(++g_dir_counter);
-    if (mkdir(dl_.root.c_str(), 0700) != 0) {
+    dl_.root = cfg_.cache_dir + "/" + std::to_string(self_pid()) + "-" + std::to_string(++g_dir_counter);
+    if (!make_dir(dl_.root)) {
         dl_.root.clear();  // not ours to remove
         return false;
     }
-    dl_.root_fd = open(dl_.root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (dl_.root_fd < 0)
+    if (!open_root(dl_.root, &dl_.root_fd))
         return false;
     dl_.files = remote_files_;
     for (const auto& t : remote_top_)
@@ -525,26 +988,11 @@ bool ClipSync::open_next_file_locked()
 {
     while (dl_.index < dl_.files.size()) {
         const ClipFile& f = dl_.files[dl_.index];
-        std::string leaf;
-        const int dir = open_parent(dl_.root_fd, f.path, &leaf);
-        if (dir < 0)
+        FileH fd = kNoFile;
+        if (!create_below(dl_.root_fd, dl_.root, f, &fd))
             return false;
-        if (f.directory) {
-            const bool ok = mkdirat(dir, leaf.c_str(), 0700) == 0 || errno == EEXIST;
-            struct stat st{};
-            const bool is_dir = ok && fstatat(dir, leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode);
-            ::close(dir);
-            if (!is_dir)
-                return false;
-            dl_.index++;
-            continue;
-        }
-        const int fd = openat(dir, leaf.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-        ::close(dir);
-        if (fd < 0)
-            return false;  // twice the same name, or something in the way
-        if (f.size == 0) {
-            ::close(fd);
+        if (f.directory || f.size == 0) {
+            close_file(fd);
             dl_.index++;
             continue;
         }
@@ -572,12 +1020,9 @@ void ClipSync::request_chunk_locked(ClipLink& link)
 
 void ClipSync::end_download_locked(bool ok)
 {
-    if (dl_.fd >= 0)
-        ::close(dl_.fd);
-    dl_.fd = -1;
-    if (dl_.root_fd >= 0)
-        ::close(dl_.root_fd);
-    dl_.root_fd = -1;
+    close_file(dl_.fd);
+    dl_.fd = kNoFile;
+    close_root(&dl_.root_fd);
     dl_.running = false;
     dl_.on_wire = false;
     if (!ok) {

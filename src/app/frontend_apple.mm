@@ -24,6 +24,7 @@
 #include "app/frontend.h"
 #include "app/mac_input.h"
 #include "app/presenter.h"
+#include "app/window_place.h"
 #include "client/rdp_client.h"
 
 #if !__has_feature(objc_arc)
@@ -96,16 +97,11 @@ public:
             NSApp.delegate = delegate_;  // Quit and shutdown: the session ends as with Close
 
             [NSWindow setAllowsAutomaticWindowTabbing:NO];
-            NSScreen* screen = ab_screen() ?: [NSScreen mainScreen];
             NSRect content = NSMakeRect(0, 0, width, height);
             const NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                             NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
-            if (screen) {
-                // centred, as SDL places a window without a position
-                const NSRect vis = screen.visibleFrame;
-                content.origin.x = vis.origin.x + (vis.size.width - width) / 2;
-                content.origin.y = vis.origin.y + (vis.size.height - height) / 2;
-            }
+            place_key_ = [NSString stringWithFormat:@"urdpc place %s", title.c_str()];
+            NSScreen* screen = place(content);
             window_ = [[NSWindow alloc] initWithContentRect:content
                                                   styleMask:style
                                                     backing:NSBackingStoreBuffered
@@ -145,6 +141,7 @@ public:
 
             [window_ makeKeyAndOrderFront:nil];
             [NSApp activateIgnoringOtherApps:YES];
+            moved();
             if (fullscreen)
                 set_fullscreen(true);
         }
@@ -163,6 +160,8 @@ public:
             screen_observer_ = nil;
             if (window_) {
                 window_.delegate = nil;
+                if (place_key_ && have_place_)
+                    [[NSUserDefaults standardUserDefaults] setObject:NSStringFromPoint(place_) forKey:place_key_];
                 [window_ orderOut:nil];
                 [window_ close];
             }
@@ -507,6 +506,45 @@ private:
         keys_.key(mac_scancode(e.keyCode, iso), e.type == NSEventTypeKeyDown);
     }
 
+    // The window's place (app/window_place.h): URDPC_AB_DISPLAY's display;
+    // where it was the last time for this connection; the display under the
+    // pointer (the manager's, the window it was started from); the main one
+    NSScreen* place(NSRect& content)
+    {
+        NSScreen* ab = ab_screen();
+        NSArray<NSScreen*>* screens = ab ? @[ ab ] : [NSScreen screens];
+        std::vector<PlaceRect> displays;
+        for (NSScreen* s in screens) {
+            const NSRect v = s.visibleFrame;
+            displays.push_back({v.origin.x, v.origin.y, v.size.width, v.size.height});
+        }
+        std::optional<std::pair<double, double>> saved;
+        if (!ab)
+            if (NSString* p = [[NSUserDefaults standardUserDefaults] stringForKey:place_key_]) {
+                const NSPoint pt = NSPointFromString(p);
+                saved = std::pair<double, double>{pt.x, pt.y};
+            }
+        const NSPoint mouse = [NSEvent mouseLocation];
+        const PlaceRect r = place_window(displays, saved, {mouse.x, mouse.y}, content.size.width, content.size.height);
+        content.origin = NSMakePoint(std::round(r.x), std::round(r.y));
+        for (NSScreen* s in screens)
+            if (NSPointInRect(NSMakePoint(r.x + 20, r.y + r.h + 10), s.frame))
+                return s;
+        return screens.firstObject;
+    }
+
+public:
+    // the content's top left corner while not full screen, kept at close
+    void moved()
+    {
+        if (!window_ || fullscreen())
+            return;
+        const NSRect c = [window_ contentRectForFrameRect:window_.frame];
+        place_ = NSMakePoint(c.origin.x, c.origin.y + c.size.height);
+        have_place_ = true;
+    }
+
+private:
     // URDPC_AB_DISPLAY=<part of a display's name>: the window opens there
     // (side by side checks on a spare monitor)
     static NSScreen* ab_screen()
@@ -661,6 +699,9 @@ private:
 
     Size last_px_;
     bool want_fullscreen_ = false;
+    NSString* place_key_ = nil;
+    NSPoint place_ = NSZeroPoint;
+    bool have_place_ = false;
     bool in_transition_ = false;
     MacKeys keys_{[this](const UiEvent& u) { send(u); }};
     uint32_t buttons_ = 0;
@@ -793,8 +834,16 @@ URDPC_MOUSE(scrollWheel)
 
 - (void)windowDidResize:(NSNotification*)n
 {
-    if (self.frontend)
+    if (self.frontend) {
         self.frontend->resized();
+        self.frontend->moved();
+    }
+}
+
+- (void)windowDidMove:(NSNotification*)n
+{
+    if (self.frontend)
+        self.frontend->moved();
 }
 
 - (void)windowDidChangeBackingProperties:(NSNotification*)n

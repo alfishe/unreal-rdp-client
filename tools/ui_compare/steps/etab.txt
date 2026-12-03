@@ -1,0 +1,1 @@
+list=mousemove --window $W 594 14 click 1 sleep 1.5;edit=mousemove --window $W 60 60 click 3 sleep 0.7 mousemove --window $W 100 131 click 1 sleep 1;e1=key Tab;e2=key Tab;e3=key Tab;e4=key Tab;e5=key Tab;e6=key Tab;e7=key Tab;e8=key Tab;e9=key Tab;e10=key Tab;e11=key Tab;e12=key Tab

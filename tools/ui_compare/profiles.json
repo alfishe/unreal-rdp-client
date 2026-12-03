@@ -1,0 +1,8 @@
+{"view": "icons", "profiles": [
+ {"id": "p1", "name": "Office PC", "host": "office.example", "port": 3389, "user": "alice", "domain": "", "width": 0, "height": 0,
+  "fullscreen": false, "audio": true, "clipboard": true, "remote_resize": true, "trust_any_cert": null, "advanced": {}},
+ {"id": "p2", "name": "Build server with a long name", "host": "build.example", "port": 3390, "user": "bob", "domain": "CORP", "width": 1920, "height": 1080,
+  "fullscreen": false, "audio": true, "clipboard": true, "remote_resize": true, "trust_any_cert": null, "advanced": {"quality": "ultimate"}},
+ {"id": "p3", "name": "lab", "host": "10.0.0.5", "port": 3389, "user": "", "domain": "", "width": 0, "height": 0,
+  "fullscreen": false, "audio": false, "clipboard": true, "remote_resize": true, "trust_any_cert": true, "advanced": {}}
+]}

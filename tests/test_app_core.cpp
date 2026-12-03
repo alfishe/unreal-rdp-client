@@ -4,12 +4,25 @@
 #include <SDL3/SDL_scancode.h>
 
 #include "app/cadence.h"
+#include "app/quit_signals.h"
 
 #include <algorithm>
+#include <atomic>
+#include <csignal>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <sys/stat.h>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include <cstdint>
 #include <set>
 #include <string>
@@ -37,6 +50,19 @@
 #include "check.h"
 
 using namespace urdpc;
+
+// sets (null: removes) an environment variable
+static void set_env(const char* name, const char* value)
+{
+#if defined(_WIN32)
+    _putenv_s(name, value ? value : "");
+#else
+    if (value)
+        ::setenv(name, value, 1);
+    else
+        ::unsetenv(name);
+#endif
+}
 
 static void test_normalize()
 {
@@ -794,7 +820,114 @@ void test_sdl_hints()
     for (const auto& [name, value] : sdl_hints())
         menu = menu || (std::string(name) == SDL_HINT_VIDEO_MAC_FULLSCREEN_MENU_VISIBILITY && std::string(value) == "1");
     CHECK(menu);
+    // SDL's signal handlers off: they would only queue an SDL quit event
+    bool no_handlers = false;
+    for (const auto& [name, value] : sdl_hints())
+        no_handlers = no_handlers || (std::string(name) == SDL_HINT_NO_SIGNAL_HANDLERS && std::string(value) == "1");
+    CHECK(no_handlers);
 }
+
+#if !defined(_WIN32)
+// In a child (start() wants no other thread yet): `signals` sent to itself
+// from a thread started after start(), with a handler or none; the child's
+// exit status (128 + a signal when it died of one).
+static int quit_child(bool handler, std::vector<int> signals)
+{
+    const pid_t pid = fork();
+    if (pid == 0) {
+        if (!urdpc::quit_signals::start())
+            _exit(90);
+        std::atomic<int> handled{0};
+        if (handler)
+            urdpc::quit_signals::set_handler([&handled] { handled++; });
+        std::thread([signals] {
+            for (const int s : signals) {
+                kill(getpid(), s);
+                usleep(100'000);
+            }
+        }).join();
+        for (int i = 0; i < 100 && handled.load() == 0; i++)
+            usleep(10'000);
+        urdpc::quit_signals::set_handler(nullptr);
+        if (handled.load() != 1)
+            _exit(91);
+        _exit(urdpc::quit_signals::received() == signals.front() ? 0 : 92);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+void test_quit_signals()
+{
+    CHECK(urdpc::quit_signals::received() == 0);
+    // a session's handler runs once, the process stays
+    CHECK(quit_child(true, {SIGTERM}) == 0);
+    CHECK(quit_child(true, {SIGINT}) == 0);
+    CHECK(quit_child(true, {SIGHUP}) == 0);
+    // no session: the process ends as by the signal
+    CHECK(quit_child(false, {SIGTERM}) == 128 + SIGTERM);
+    // a second signal while quitting ends it at once
+    CHECK(quit_child(true, {SIGTERM, SIGINT}) == 128 + SIGINT);
+}
+#else
+// Windows: a child in its own process group (Ctrl+Break reaches only it),
+// started as "test_app_core quit-child <handler 0/1>"; `breaks` Ctrl+Break
+// events sent to it; its exit code.
+static const char* g_self = nullptr;
+
+static int quit_child_main(bool handler)
+{
+    if (!urdpc::quit_signals::start())
+        return 90;
+    std::atomic<int> handled{0};
+    if (handler)
+        urdpc::quit_signals::set_handler([&handled] { handled++; });
+    std::printf("ready\n");
+    std::fflush(stdout);
+    for (int i = 0; i < 300 && handled.load() == 0; i++)
+        Sleep(10);
+    if (handler)
+        Sleep(400);  // a second event, if one comes, ends the process meanwhile
+    urdpc::quit_signals::set_handler(nullptr);
+    if (handled.load() != 1)
+        return 91;
+    return urdpc::quit_signals::received() == SIGBREAK ? 0 : 92;
+}
+
+static int quit_child(bool handler, int breaks)
+{
+    std::string cmd = std::string("\"") + g_self + "\" quit-child " + (handler ? "1" : "0");
+    STARTUPINFOA si{};
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NEW_PROCESS_GROUP, nullptr, nullptr, &si,
+                        &pi))
+        return -1;
+    Sleep(500);  // started, handler set
+    for (int i = 0; i < breaks; i++) {
+        GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pi.dwProcessId);
+        Sleep(100);
+    }
+    WaitForSingleObject(pi.hProcess, 10000);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(code);
+}
+
+void test_quit_signals()
+{
+    CHECK(urdpc::quit_signals::received() == 0);
+    // a session's handler runs once, the process stays
+    CHECK(quit_child(true, 1) == 0);
+    // no session: the process ends
+    CHECK(quit_child(false, 1) == 128 + SIGBREAK);
+    // a second event while quitting ends it at once
+    CHECK(quit_child(true, 2) == 128 + SIGBREAK);
+}
+#endif
 
 // files in the working directory (ctest: the build directory)
 static void test_known_hosts()
@@ -883,9 +1016,9 @@ static void test_settings()
     // the configuration directory: URDPC_CONFIG_DIR first
     const char* old = std::getenv("URDPC_CONFIG_DIR");
     const std::string saved = old ? old : "";
-    ::setenv("URDPC_CONFIG_DIR", "/some/dir", 1);
+    set_env("URDPC_CONFIG_DIR", "/some/dir");
     CHECK(config_dir() == "/some/dir");
-    ::unsetenv("URDPC_CONFIG_DIR");
+    set_env("URDPC_CONFIG_DIR", nullptr);
     const std::string home = std::getenv("HOME") ? std::getenv("HOME") : "";
 #if defined(__APPLE__)
     CHECK(config_dir() == home + "/Library/Application Support/urdpc");
@@ -894,7 +1027,7 @@ static void test_settings()
         CHECK(config_dir() == home + "/.config/urdpc");
 #endif
     if (old)
-        ::setenv("URDPC_CONFIG_DIR", saved.c_str(), 1);
+        set_env("URDPC_CONFIG_DIR", saved.c_str());
 }
 
 static void test_credentials()
@@ -1437,8 +1570,16 @@ static void test_mac_keys()
     CHECK_EQ(k.lock_mods(), uint32_t{kModNum});
 }
 
-int main()
+int main(int argc, char** argv)
 {
+#if defined(_WIN32)
+    g_self = argv[0];
+    if (argc == 3 && std::string(argv[1]) == "quit-child")
+        return quit_child_main(std::string(argv[2]) == "1");
+#else
+    (void)argc;
+    (void)argv;
+#endif
     test_phase_lock();
     test_jitter_buffer();
     test_day_time();
@@ -1452,6 +1593,7 @@ int main()
     test_settings();
     test_verify_server_cert();
     test_sdl_hints();
+    test_quit_signals();
     test_latency_probe();
     test_present_pacer();
     test_cadence();

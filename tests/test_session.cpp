@@ -127,14 +127,23 @@ bool avc444_combiner_available()
 
 namespace {
 
-// published canvases: the image, in a picture of no kind
+// published canvases: the image, in a picture of no kind; the damage told
+// (as "l,t,r,b " each, "all" for null)
 int publishes = 0;
+std::string last_damage;
 class FakePublisher : public CanvasPublisher
 {
 public:
-    DecodedPicture publish(const Image& im, std::string*) override
+    DecodedPicture publish(const Image& im, const std::vector<GfxRect>* damage, std::string*) override
     {
         publishes++;
+        last_damage.clear();
+        if (!damage)
+            last_damage = "all";
+        else
+            for (const GfxRect& r : *damage)
+                last_damage += std::to_string(r.left) + "," + std::to_string(r.top) + "," + std::to_string(r.right) +
+                               "," + std::to_string(r.bottom) + " ";
         DecodedPicture r;
         r.kind = DecodedPicture::Kind::None;
         r.handle = std::make_shared<Image>(im);
@@ -151,7 +160,7 @@ std::vector<std::vector<GfxRect>> to_canvas;
 }  // namespace
 
 namespace urdpc {
-std::unique_ptr<CanvasPublisher> make_canvas_publisher()
+std::unique_ptr<CanvasPublisher> make_canvas_publisher(int)
 {
     return std::make_unique<FakePublisher>();
 }
@@ -631,6 +640,7 @@ void test_canvas(int threads)
         s.on_wire_to_surface1(w);
     });
     CHECK(ls.size() == 1 && publishes == 1);  // the offscreen surface not shown
+    CHECK(last_damage == "all");              // a new canvas
     if (ls.size() == 1) {
         CHECK(ls[0].src_width == 64 && ls[0].src_height == 32);
         CHECK(pixel(ls[0], 0, 0) == 0xFF112233 && pixel(ls[0], 7, 7) == 0xFF112233);
@@ -650,8 +660,16 @@ void test_canvas(int threads)
         s.on_surface_to_cache({1, 0, 5, {0, 0, 8, 8}});
         fill(1, {0, 0, 8, 8}, 0x00FF0000);
         s.on_cache_to_surface({5, 1, {{40, 10}, {50, 20}}});
+        // the same pixels again: only the damage they make
+        s.on_surface_to_surface({2, 1, {0, 0, 4, 4}, {{10, 0}}});
+        GfxWireToSurface1 w = wire(1, {}, kCodecUncompressed);
+        w.dest = {20, 0, 22, 1};
+        w.bitmap = ByteView(raw, sizeof raw);
+        s.on_wire_to_surface1(w);
     });
     CHECK(ls.size() == 1 && publishes == 2);
+    // what changed since the last publish (the cache taken: nothing)
+    CHECK(last_damage == "0,0,8,8 40,10,48,18 50,20,58,28 10,0,14,4 20,0,22,1 ");
     if (ls.size() == 1) {
         CHECK(pixel(ls[0], 0, 0) == 0xFFFF0000);
         CHECK(pixel(ls[0], 40, 10) == 0xFF112233 && pixel(ls[0], 47, 17) == 0xFF112233 &&
@@ -702,6 +720,7 @@ void test_canvas(int threads)
         fill(1, {2, 2, 4, 4}, 0x0000FF00);
     });
     CHECK(to_canvas.size() == 1 && !to_canvas.empty() && to_canvas[0].size() == 1);
+    CHECK(last_damage == "0,0,8,8 0,0,4,4 2,2,4,4 ");
     CHECK(ls.size() == 1);
     if (ls.size() == 1) {
         CHECK(pixel(ls[0], 0, 0) == 0xFF000008);  // the picture's "value"
@@ -728,6 +747,7 @@ void test_canvas(int threads)
     s.on_create_surface({1, 64, 32, 0x20});
     s.on_map_surface({1, 0, 0});
     ls = frame(9, [&] { fill(1, {0, 0, 1, 1}, 0x00FFFFFF); });
+    CHECK(last_damage == "all");
     CHECK(ls.size() == 2);
     if (ls.size() == 2) {
         CHECK(pixel(ls[0], 0, 0) == 0xFFFFFFFF && pixel(ls[0], 5, 5) == 0xFF000000);

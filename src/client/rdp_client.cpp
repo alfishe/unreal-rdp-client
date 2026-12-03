@@ -42,6 +42,9 @@ RdpClient::RdpClient(ClientConfig cfg, ClientEvents* events) : cfg_(std::move(cf
         channel_names_.push_back(kVsyncChannelName);
     }
     if (cfg_.audio) {
+        // Windows: sound only with device redirection's channel (proto/rdpdr.h)
+        channel_names_.push_back(kRdpdrChannelName);
+        rdpdr_ = std::make_unique<RdpdrClient>(cfg_.client_name);
         channel_names_.push_back(kRdpsndChannelName);
         RdpsndClient::Handlers h;
         h.on_sound = [this](const SoundBlock& b) { return ev_->on_sound(b); };
@@ -354,6 +357,8 @@ bool RdpClient::on_x224(ByteView frame)
                 drdynvc_channel_ = server_.channel_ids[i];
             else if (channel_names_[i] == kRdpsndChannelName)
                 rdpsnd_channel_ = server_.channel_ids[i];
+            else if (channel_names_[i] == kRdpdrChannelName)
+                rdpdr_channel_ = server_.channel_ids[i];
             else if (channel_names_[i] == kCliprdrChannelName)
                 cliprdr_channel_ = server_.channel_ids[i];
             else if (channel_names_[i] == kVsyncChannelName)
@@ -680,6 +685,32 @@ bool RdpClient::on_static_channel(uint16_t channel, ByteView data)
             log("the server follows the display's refreshes");
             ev_->on_vsync_follow();
         }
+        return true;
+    }
+    if (rdpdr_ && rdpdr_channel_ && channel == rdpdr_channel_) {
+        auto [it, inserted] = assemblers_.try_emplace(channel);
+        ByteView msg;
+        switch (it->second.push(data, &msg)) {
+        case ChannelAssembler::Result::Incomplete:
+            return true;
+        case ChannelAssembler::Result::Error:
+            log("device redirection: bad channel chunk, channel off");
+            rdpdr_.reset();
+            return true;
+        case ChannelAssembler::Result::Complete:
+            break;
+        }
+        const bool was_ready = rdpdr_->ready();
+        std::vector<Bytes> replies;
+        if (!rdpdr_->receive(msg, &replies)) {
+            log("device redirection: protocol error, channel off");
+            rdpdr_.reset();
+            return true;
+        }
+        for (const Bytes& r : replies)
+            send_channel(rdpdr_channel_, r);
+        if (!was_ready && rdpdr_->ready())
+            log("device redirection: announced, no devices");
         return true;
     }
     if (snd_ && rdpsnd_channel_ && channel == rdpsnd_channel_) {

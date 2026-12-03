@@ -137,6 +137,9 @@ std::unique_ptr<Presenter> make_sdl_presenter(SDL_Window* window, bool vsync, st
 std::unique_ptr<Presenter> make_native_presenter(SDL_Window* window, NativeMode mode, std::string* err);
 // The SDL window flag the native presenter needs (0: there is none).
 SDL_WindowFlags native_presenter_window_flag();
+// Whether the native presenter draws pictures in memory too (the software
+// decoder's I420; Windows' D3D11), not only the system's surfaces.
+bool native_presenter_shows_memory();
 
 // A view the platform's presenter draws in, as a frontend has it (macOS: an
 // NSView whose layer is a CAMetalLayer). The functions are called on the UI

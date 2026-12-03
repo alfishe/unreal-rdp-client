@@ -1025,6 +1025,46 @@ void test_vsync_channel()
     CHECK_EQ(plain.client.vsync_shifts_sent(), 0u);
 }
 
+// with sound: device redirection's channel too, before "rdpsnd" (Windows
+// sends sound only then; regression: a Windows session had none), and the
+// server's announce on it answered there; without sound neither
+void test_rdpdr_with_sound()
+{
+    auto names = [](bool audio) {
+        ClientConfig cfg;
+        cfg.audio = audio;
+        Harness h(false, cfg);
+        h.client.start();
+        (void)h.out();
+        h.feed(fake::connection_confirm(kProtocolSsl));
+        h.client.tls_established();
+        const auto o = h.out();
+        return o.size() == 1 ? std::string(o[0].begin(), o[0].end()) : std::string();
+    };
+    const std::string with = names(true), without = names(false);
+    CHECK(with.find(std::string("rdpdr") + '\0') != std::string::npos);
+    CHECK(with.find("rdpdr") < with.find("rdpsnd"));
+    CHECK(without.find("rdpdr") == std::string::npos && without.find("rdpsnd") == std::string::npos);
+
+    ClientConfig cfg;
+    cfg.audio = true;
+    Harness h(false, cfg);
+    fake::ServerBlocks sb;
+    sb.channels = {1004, 1005, 1006, 1007};  // drdynvc, rdpdr, rdpsnd, cliprdr
+    h.connect(sb);
+    CHECK(h.client.state() == RdpClient::State::Active);
+    CHECK(h.feed(fake::send_data_indication(1005, fake::channel_message(test::from_hex("72446e4901000c0002000000")))));
+    std::vector<Bytes> got;
+    for (const Bytes& f : h.out())
+        if (auto sd = fake::parse_send_data_request(f); sd && sd->channel == 1005)
+            if (auto p = fake::channel_payload(sd->data))
+                got.push_back(*p);
+    CHECK(got.size() == 2 && got[0] == test::from_hex("7244434301000c0002000000"));
+    // a broken message: the channel goes quiet, the connection stays
+    CHECK(h.feed(fake::send_data_indication(1005, fake::channel_message(test::from_hex("7244")))));
+    CHECK(h.client.state() == RdpClient::State::Active);
+}
+
 void test_share_data_types()
 {
     Harness h(false);
@@ -1644,6 +1684,7 @@ int main()
     test_refresh_channel();
     test_no_quality_channel();
     test_vsync_channel();
+    test_rdpdr_with_sound();
     test_display_control();
     test_avc420_only_caps();
     test_static_channels();

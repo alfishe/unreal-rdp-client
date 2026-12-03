@@ -81,7 +81,7 @@ void test_precise()
     {
         PreciseWaker w([] {});
         wait_ms(20);  // the thread set itself up
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
         CHECK(w.real_time());
 #endif
     }
@@ -101,7 +101,7 @@ void test_precise()
                 late[late.size() * 9 / 10] / 1e6, late.back() / 1e6, w.real_time());
     CHECK(late.front() >= 0);
     CHECK(late[late.size() / 2] < kMs / 5);
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     CHECK(w.real_time());
 #endif
 }

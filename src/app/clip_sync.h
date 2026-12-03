@@ -91,8 +91,9 @@ public:
 // number removed.
 int clip_cache_cleanup(const std::string& cache_dir);
 // The default cache directory: ~/Library/Caches/urdpc/clipboard on macOS,
-// $XDG_CACHE_HOME (or ~/.cache)/urdpc/clipboard elsewhere; empty if there
-// is no home.
+// %LOCALAPPDATA%/urdpc/clipboard on Windows, $XDG_CACHE_HOME (or
+// ~/.cache)/urdpc/clipboard elsewhere; empty if there is no home. Paths
+// are UTF-8 with '/' everywhere, also on Windows ("C:/Users/...").
 std::string clip_default_cache_dir();
 // The entries below these paths, depth first (links left out), and where
 // each is on disk; false if there are none, too many, or a name the other
@@ -153,11 +154,11 @@ private:
     {
         uint64_t gen = 0;
         std::string root;
-        int root_fd = -1;
+        intptr_t root_fd = -1;  // the directory, open (POSIX)
         std::vector<ClipFile> files;
         std::vector<std::string> top;  // absolute, in list order
         size_t index = 0;
-        int fd = -1;
+        intptr_t fd = -1;  // the file written (a descriptor or a HANDLE)
         uint64_t offset = 0;
         uint32_t stream_id = 0;
         uint64_t progress_ms = 0;

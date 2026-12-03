@@ -797,7 +797,11 @@ void test_progressive()
         block(w, 0xCCC2, Bytes(0));
         ProgressiveDecoder d;
         Canvas c(192, 64);
-        CHECK(d.decode(1, w.take(), &c, &err));
+        std::vector<GfxRect> drawn;
+        CHECK(d.decode(1, w.take(), &c, &err, &drawn));
+        // what changed: the region's rectangles (l t r b)
+        CHECK(drawn.size() == 1 && !drawn.empty() && drawn[0].left == 0 && drawn[0].top == 0 &&
+              drawn[0].right == 96 && drawn[0].bottom == 64);
         CHECK(px(c.image(), 0, 0) == 0xFFC8C8C8 && px(c.image(), 63, 63) == 0xFFC8C8C8);
         CHECK(px(c.image(), 95, 10) == 0xFFC8C8C8 && px(c.image(), 96, 10) == 0xFF000000);  // clipped to the rect
         CHECK(px(c.image(), 150, 10) == 0xFF000000);

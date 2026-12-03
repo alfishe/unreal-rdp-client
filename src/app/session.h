@@ -313,13 +313,21 @@ private:
     {
         Canvas canvas;
         bool dirty = true;
+        bool all_damaged = true;  // since the last publish: anything, not only `damage`
+        std::vector<GfxRect> damage;
         DecodedPicture shown;
+        std::unique_ptr<CanvasPublisher> publisher;
+        void touch(const GfxRect& r)
+        {
+            dirty = true;
+            if (!all_damaged)
+                damage.push_back(r);
+        }
     };
     std::map<uint16_t, CanvasState> canvases_;
     std::map<uint16_t, Image> cache_;
     ClearDecoder clear_;
     ProgressiveDecoder progressive_;
-    std::unique_ptr<CanvasPublisher> publisher_;
 };
 
 }  // namespace urdpc

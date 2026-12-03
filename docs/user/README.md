@@ -38,8 +38,12 @@ Alpha codec.
 
 Without `-p` (or `URDPC_PASSWORD`), urdpc uses a remembered password for
 that server, if there is one. Otherwise the login form asks for the user
-name and password: HTML in the system's web view on macOS and Linux
-(WebKitGTK), the terminal elsewhere.
+name and password. The login form and the connection manager are native
+windows drawn to the design of the web pages (light and dark, following
+the system's theme; any display scale), with no web view, so Windows 10
+and Server 2016 need nothing installed. On Linux they need GTK 3; without
+it they are the HTML pages in WebKitGTK, if installed. Where no window can
+be shown, the terminal asks.
 
 With "Remember password" ticked, the password is kept once the server has
 accepted it, in `logins` in the configuration directory (mode 0600, plain

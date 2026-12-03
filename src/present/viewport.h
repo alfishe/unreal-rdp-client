@@ -9,6 +9,16 @@
 
 namespace urdpc {
 
+// A picture's pixels placed in the drawable: scaled by scale_x, scale_y,
+// then moved to x, y (drawable pixels), as a compositor's transform takes it
+struct Placement
+{
+    float x = 0;
+    float y = 0;
+    float scale_x = 1;
+    float scale_y = 1;
+};
+
 class Viewport
 {
 public:
@@ -41,6 +51,20 @@ public:
     float to_drawable_y(float y) const { return y_ + y * scale_y_; }
     float to_desktop_x(float px) const { return (px - x_) / scale_x_; }
     float to_desktop_y(float py) const { return (py - y_) / scale_y_; }
+
+    // `src_w` x `src_h` pixels of a picture shown over the desktop rectangle
+    // at (x, y), `w` x `h` desktop pixels
+    Placement place(float x, float y, float w, float h, float src_w, float src_h) const
+    {
+        Placement p;
+        p.x = to_drawable_x(x);
+        p.y = to_drawable_y(y);
+        if (src_w > 0 && src_h > 0) {
+            p.scale_x = w * scale_x_ / src_w;
+            p.scale_y = h * scale_y_ / src_h;
+        }
+        return p;
+    }
 
 private:
     float x_ = 0;  // the desktop's origin in the drawable

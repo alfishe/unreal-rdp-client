@@ -13,13 +13,16 @@ arrived, when the display can take it, and when its sound plays. It works
 with any RDP server that accepts TLS and sends H.264, and gets the most
 out of the companion server [unreal-rdp](https://github.com/alfishe/unreal-rdp).
 
-Status: v0.2.0: Windows hosts (NLA, their desktops drawn) on top of the first public release.
+Status: v0.2.0 (Windows hosts: NLA, their desktops drawn) and since then:
+Windows on par with macOS (GPU decoding straight to the screen), the login
+form and connection manager drawn natively on all three platforms (no web
+view needed), and sound from Windows hosts.
 
 | Platform | State |
 |---|---|
-| macOS | Complete: its own AppKit window and UI loop (an SDL3 build as well), VideoToolbox decoding, presentation on the display's refresh through Metal / Core Animation straight from the decoder's surfaces, AVC444 combined on the GPU, login form and connection manager in the system's web view, clipboard, sound. |
-| Linux | SDL3 (X11 and Wayland), presentation through SDL's renderer. NVDEC or VA-API decoding (loaded at run time), else software. Login form and connection manager in WebKitGTK, clipboard, sound. |
-| Windows | Early: SDL3, software decoding, login in the terminal. |
+| macOS | Complete: its own AppKit window and UI loop (an SDL3 build as well), VideoToolbox decoding, presentation on the display's refresh through Metal / Core Animation straight from the decoder's surfaces, AVC444 combined on the GPU, login form and connection manager drawn natively as the web pages look (Core Graphics, light and dark themes; no web view), clipboard, sound. |
+| Linux | SDL3 (X11 and Wayland), presentation through SDL's renderer. NVDEC or VA-API decoding (loaded at run time), else software. Login form and connection manager drawn natively as the web pages look (GTK 3 and cairo, loaded at run time; Adwaita light and dark, overlay scrollbars), the WebKitGTK pages where GTK 3 is missing; clipboard, sound. |
+| Windows | SDL3 window; D3D11VA decoding (any GPU), else software; presentation on the display's refresh through D3D11 or DirectComposition layers straight from the decoder's textures, AVC444 combined on the GPU; login form and connection manager drawn natively as the web pages look (Direct2D, light and dark themes, any scale; no web view); clipboard, sound. Windows 10 and Server 2016 on (static C runtime, no redistributable). |
 
 Servers: unreal-rdp, FreeRDP's server in AVC mode, and Windows hosts
 (network level authentication with CredSSP and NTLMv2; the desktop drawn
@@ -106,14 +109,19 @@ Installing the server side on Ubuntu 24.04 LTS, with or without mutter-rt:
   and H.264 regions on them.
 - Display control ([MS-RDPEDISP]): the desktop follows the window size.
 - Sound ([MS-RDPEA]): PCM, G.711 A-law/mu-law, IMA and Microsoft ADPCM
-  (own decoders), Opus, MP3, and AAC in builds with FDK AAC.
+  (own decoders), Opus, MP3, and AAC in builds with FDK AAC. With sound
+  the client also opens device redirection ([MS-RDPEFS], its core only,
+  no devices): Windows servers send sound only to a client that has it.
 - Clipboard ([MS-RDPECLIP]) both ways: text, HTML, RTF, images, files with
   directories.
 - H.264 decoding: VideoToolbox (macOS), NVDEC and VA-API (Linux, loaded at
   run time), FFmpeg's decoder with slice threads (a shared library of its
   own, `urdpc-lavc`, loaded at run time), OpenH264.
 - Connection manager (saved connections as icons or a list) and login
-  form, as HTML in the system's web view. Passwords remembered on request.
+  form: drawn natively everywhere as the HTML pages look (on Linux the
+  pages in WebKitGTK remain the fallback, or with
+  `URDPC_NO_NATIVE_DIALOGS=1`); one design everywhere. Passwords
+  remembered on request.
 - `urdpc-probe`: a headless client for tests and benchmarks (frame rate,
   bitrate, latency, H.264 and sound dumps, scripted mouse and resizes).
 
@@ -135,7 +143,9 @@ ctest --test-dir build
 The libraries are vendored in `3rdparty/` and linked statically. FFmpeg's
 decoder is the exception: it becomes `urdpc-lavc`, a shared library loaded
 at run time. On Linux, the SDL3 build needs the usual X11/Wayland
-development packages, and the login form uses WebKitGTK 4.1 if installed.
+development packages; the drawn login form and manager load GTK 3 at run
+time (nothing to build against), and WebKitGTK 4.1 is used, if installed,
+where GTK 3 is not there.
 
 | Option | Default | |
 |---|---|---|

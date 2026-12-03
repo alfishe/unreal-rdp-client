@@ -1,0 +1,1 @@
+list=mousemove --window $W 594 14 click 1 sleep 1.5;del=mousemove --window $W 60 60 click 3 sleep 0.7 mousemove --window $W 100 186 click 1 sleep 1;delhov=mousemove --window $W 470 116 sleep 0.5;deltab=key Tab sleep 0.5

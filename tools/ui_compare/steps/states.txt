@@ -1,0 +1,1 @@
+k1=key Tab;k2=key Tab;k3=key Tab;k4=key Tab;k5=key Tab;k6=key Tab;k7=key Tab;k8=key Tab;htool=mousemove --window $W 560 14 sleep 0.3;list=mousemove --window $W 594 14 click 1 sleep 1.5 mousemove --window $W 300 400;lt1=key Tab;lt2=key Tab;lt3=key Tab;lhov=mousemove --window $W 200 108 sleep 0.5

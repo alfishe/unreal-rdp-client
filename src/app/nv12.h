@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#ifdef __SSE2__
+#if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
 #endif
 
@@ -17,7 +17,7 @@ namespace urdpc {
 inline void split_chroma(const uint8_t* uv, uint8_t* u, uint8_t* v, size_t n)
 {
     size_t i = 0;
-#ifdef __SSE2__
+#if defined(__SSE2__) || defined(_M_X64)
     const __m128i low = _mm_set1_epi16(0x00ff);
     for (; i + 16 <= n; i += 16) {
         const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(uv + 2 * i));

@@ -236,11 +236,11 @@ using Idct8x8 = void (*)(uint8_t*, const int32_t, int16_t*);
 // only, 3 one large DC
 void fill(std::mt19937& rng, int kind, int16_t* c)
 {
-    std::uniform_int_distribution<int> any(-32768, 32767), small(-600, 600), pct(0, 99);
+    std::uniform_int_distribution<int> any(-32768, 32767), modest(-600, 600), pct(0, 99);
     for (int i = 0; i < 64; i++) {
         switch (kind) {
         case 0:
-            c[i] = static_cast<int16_t>(pct(rng) < 70 ? 0 : small(rng));
+            c[i] = static_cast<int16_t>(pct(rng) < 70 ? 0 : modest(rng));
             break;
         case 1:
             c[i] = static_cast<int16_t>(any(rng));

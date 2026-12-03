@@ -405,6 +405,15 @@ void Session::fin_warn(const std::string& what)
         on_log(what);
 }
 
+namespace {
+// w x h at (x, y), as far as 16 bits reach (the publisher clips to the canvas)
+GfxRect at(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+    auto cap = [](uint32_t v) { return static_cast<uint16_t>(std::min<uint32_t>(v, 0xFFFF)); };
+    return {cap(x), cap(y), cap(x + w), cap(y + h)};
+}
+}  // namespace
+
 void Session::run_ops(std::vector<CanvasOp>& ops, const std::map<uint16_t, DecodedPicture>* pics)
 {
     for (CanvasOp& op : ops)
@@ -415,7 +424,9 @@ void Session::run_op(CanvasOp& op, const std::map<uint16_t, DecodedPicture>* pic
 {
     using K = CanvasOp::Kind;
     if (op.kind == K::Create) {
-        canvases_[op.surface] = CanvasState{Canvas(op.width, op.height), true, {}};
+        CanvasState& cs = canvases_[op.surface];
+        cs = CanvasState{};
+        cs.canvas = Canvas(op.width, op.height);
         progressive_.drop(op.surface);
         return;
     }
@@ -434,22 +445,19 @@ void Session::run_op(CanvasOp& op, const std::map<uint16_t, DecodedPicture>* pic
     Canvas& c = cs.canvas;
     switch (op.kind) {
     case K::Fill:
-        for (const GfxRect& r : op.rects)
+        for (const GfxRect& r : op.rects) {
             c.fill(r, op.color);
-        cs.dirty = true;
+            cs.touch(r);
+        }
         break;
     case K::Copy: {
         auto src = canvases_.find(op.src);
         if (src == canvases_.end())
             return;
-        if (src == it) {
-            for (const auto& [x, y] : op.points)
-                c.copy_from(c, op.rect, x, y);
-        } else {
-            for (const auto& [x, y] : op.points)
-                c.copy_from(src->second.canvas, op.rect, x, y);
+        for (const auto& [x, y] : op.points) {
+            c.copy_from(src == it ? c : src->second.canvas, op.rect, x, y);
+            cs.touch(at(x, y, op.rect.right - op.rect.left, op.rect.bottom - op.rect.top));
         }
-        cs.dirty = true;
         break;
     }
     case K::ToCache:
@@ -461,9 +469,10 @@ void Session::run_op(CanvasOp& op, const std::map<uint16_t, DecodedPicture>* pic
             fin_warn("graphics: cache slot " + std::to_string(op.slot) + " empty");
             return;
         }
-        for (const auto& [x, y] : op.points)
+        for (const auto& [x, y] : op.points) {
             c.put(img->second, x, y);
-        cs.dirty = true;
+            cs.touch(at(x, y, img->second.width, img->second.height));
+        }
         break;
     }
     case K::Video: {
@@ -475,15 +484,18 @@ void Session::run_op(CanvasOp& op, const std::map<uint16_t, DecodedPicture>* pic
         std::string err;
         if (!picture_to_canvas(pic->second, op.rects, &c, &err))
             fin_warn("video on a canvas: " + err);
-        cs.dirty = true;
+        for (const GfxRect& r : op.rects)
+            cs.touch(r);
         break;
     }
     case K::Bitmap: {
         if (op.codec == kCodecProgressive) {  // tiles straight onto the canvas
             std::string err;
-            if (!progressive_.decode(op.surface, op.data, &c, &err))
+            std::vector<GfxRect> drawn;
+            if (!progressive_.decode(op.surface, op.data, &c, &err, &drawn))
                 fin_warn("graphics: " + err);
-            cs.dirty = true;
+            for (const GfxRect& r : drawn)
+                cs.touch(r);
             return;
         }
         const uint32_t w = op.rect.right - op.rect.left, h = op.rect.bottom - op.rect.top;
@@ -515,7 +527,7 @@ void Session::run_op(CanvasOp& op, const std::map<uint16_t, DecodedPicture>* pic
             return;
         }
         c.put(im, op.rect.left, op.rect.top);
-        cs.dirty = true;
+        cs.touch(op.rect);
         break;
     }
     default:
@@ -652,8 +664,6 @@ void Session::finish(FrameJob& job)
             shown[k] = pic;
     }
     run_ops(job.ops, &canvas_pics);
-    if (!publisher_ && !canvases_.empty())
-        publisher_ = make_canvas_publisher();
     for (size_t k = 0; k < job.items.size(); ++k) {
         FrameJob::Item& it = job.items[k];
         if (!it.mapped)
@@ -664,11 +674,15 @@ void Session::finish(FrameJob& job)
                 continue;
             CanvasState& cs = c->second;
             if (cs.dirty || !cs.shown) {
+                if (!cs.publisher)
+                    cs.publisher = make_canvas_publisher();
                 std::string err;
-                DecodedPicture p = publisher_->publish(cs.canvas.image(), &err);
+                DecodedPicture p = cs.publisher->publish(cs.canvas.image(), cs.all_damaged ? nullptr : &cs.damage, &err);
                 if (p) {
                     cs.shown = std::move(p);
                     cs.dirty = false;
+                    cs.all_damaged = false;
+                    cs.damage.clear();
                 } else {
                     fin_warn("canvas: " + err);
                 }

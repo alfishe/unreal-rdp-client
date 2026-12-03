@@ -2,6 +2,7 @@
 #include "proto/audio_codec.h"
 
 #include <cmath>
+#include <numbers>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -263,11 +264,11 @@ std::vector<int16_t> server_signal(uint32_t frames)
         const double t = i / 48000.0;
         double l, r;
         if (i < 48000) {
-            ph += 2 * M_PI * (200 + 3800 * t);
+            ph += 2 * std::numbers::pi * (200 + 3800 * t);
             l = r = 0.5 * std::sin(ph / 48000.0);
         } else {
-            l = 0.5 * std::sin(2 * M_PI * 440 * t);
-            r = 0.5 * std::sin(2 * M_PI * 1000 * t);
+            l = 0.5 * std::sin(2 * std::numbers::pi * 440 * t);
+            r = 0.5 * std::sin(2 * std::numbers::pi * 1000 * t);
         }
         s[2 * i] = static_cast<int16_t>(l * 32767);
         s[2 * i + 1] = static_cast<int16_t>(r * 32767);
@@ -352,9 +353,9 @@ std::vector<int16_t> ffmpeg_source()
     double ph = 0;
     for (int i = 0; i < 48000 * 2; i++) {
         const double t = i / 48000.0;
-        double l = 0.5 * std::sin(2 * M_PI * 440 * t), r = 0.5 * std::sin(2 * M_PI * 1000 * t);
+        double l = 0.5 * std::sin(2 * std::numbers::pi * 440 * t), r = 0.5 * std::sin(2 * std::numbers::pi * 1000 * t);
         if (i < 24000) {
-            ph += 2 * M_PI * (200 + 7600 * t);
+            ph += 2 * std::numbers::pi * (200 + 7600 * t);
             l = r = 0.5 * std::sin(ph / 48000);
         }
         s.push_back(static_cast<int16_t>(l * 32767));

@@ -1,0 +1,1 @@
+list=mousemove --window $W 594 14 click 1 sleep 1.5;edit=mousemove --window $W 60 60 click 3 sleep 0.7 mousemove --window $W 100 131 click 1 sleep 1;drop=mousemove --window $W 240 331 click 1 sleep 1

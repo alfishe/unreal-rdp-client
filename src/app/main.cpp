@@ -32,6 +32,7 @@
 
 #include "app/audio_player.h"
 #include "app/avc444_combiner.h"
+#include "app/utf8_env.h"
 #include "app/quality.h"
 #include "app/av_sync.h"
 #include "app/bitrate.h"
@@ -43,6 +44,9 @@
 #include "app/manager.h"
 #include "app/login.h"
 #include "app/web_dialog.h"
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
+#include "app/native_dialog.h"
+#endif
 #include "app/keymap.h"
 #include "app/latency_probe.h"
 #include "app/present_pacer.h"
@@ -56,10 +60,21 @@
 #include "app/jitter_buffer.h"
 #include "app/phase_lock.h"
 #include "app/resize_policy.h"
+#include "app/quit_signals.h"
 #include "app/sdl_hints.h"
 #include "app/session.h"
 #include "app/system_clipboard.h"
 #include "client/native_connection.h"
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 using namespace urdpc;
 
@@ -74,7 +89,8 @@ uint64_t now_ms()
 // I420 pictures (where there are none) need SDL's renderer.
 bool software_needs_sdl(const Options& o)
 {
-    return !software_surfaces() && (o.decoder == DecoderChoice::Software || o.decoder == DecoderChoice::SoftwareC);
+    return !software_surfaces() && !native_presenter_shows_memory() &&
+           (o.decoder == DecoderChoice::Software || o.decoder == DecoderChoice::SoftwareC);
 }
 
 // The platform's own frontend unless URDPC_FRONTEND=sdl (A/B), the presenter
@@ -270,7 +286,13 @@ public:
                             !ok);
         });
 
+        // SIGTERM, SIGINT, SIGHUP: as the window's close
+        quit_signals::set_handler([this] {
+            quit_signal_ = true;
+            frontend_->wake();
+        });
         frontend_->run(*this);
+        quit_signals::set_handler(nullptr);
 
         if (clip_)
             clip_->close();  // a paste waiting for the server fails now
@@ -299,6 +321,8 @@ public:
     // returns when to come again
     uint64_t on_turn() override
     {
+        if (quit_signal_)
+            running_ = false;
         if (running_)
             turn();
         loops_++;
@@ -439,13 +463,17 @@ private:
                         const AudioStats as = audio_->stats();
                         std::fprintf(stderr,
                                      "stats audio blocks %llu queued_ms %u device_ms %u dropped %llu underruns %llu "
-                                     "ratio %.4f av_late_avg_ms %.1f av_late_max_ms %d spread_ms %u threshold_ms %u\n",
+                                     "ratio %.4f av_late_avg_ms %.1f av_late_max_ms %d spread_ms %u threshold_ms %u gaps %llu "
+                                     "crossfades %llu reopens %llu\n",
                                      static_cast<unsigned long long>(as.blocks), as.queued_ms, as.device_ms,
                                      static_cast<unsigned long long>(as.dropped_blocks),
                                      static_cast<unsigned long long>(as.underruns), as.ratio,
                                      av_late_n_ ? static_cast<double>(av_late_sum_) / static_cast<double>(av_late_n_)
                                                 : 0.0,
-                                     av_late_max_, as.spread_ms, as.threshold_ms);
+                                     av_late_max_, as.spread_ms, as.threshold_ms,
+                                     static_cast<unsigned long long>(as.gaps),
+                                     static_cast<unsigned long long>(as.crossfades),
+                                     static_cast<unsigned long long>(as.reopens));
                         av_late_sum_ = 0;
                         av_late_n_ = 0;
                         av_late_max_ = 0;
@@ -1220,6 +1248,7 @@ private:
     std::unique_ptr<NativeConnection> conn_;
     std::thread io_;
     bool running_ = true;
+    std::atomic<bool> quit_signal_{false};  // SIGTERM and the like, from their thread
     int exit_code_ = 0;
     bool logged_in_ = false;
     std::atomic<bool> denied_{false};
@@ -1318,17 +1347,35 @@ private:
 // urdpc process
 int run_manager()
 {
-#if defined(_WIN32)
-    return -1;
-#else
     const std::string program = self_path();
-    if (program.empty())
+    // drawn as the page (app/native_dialog.h): no web view; Linux: WebKitGTK's
+    // page where the drawn windows cannot be (URDPC_NO_NATIVE_DIALOGS)
+#if defined(_WIN32) || defined(__APPLE__)
+    if (program.empty() || !native_dialogs_available())
         return -1;
+#else
+    if (program.empty() || (!native_dialogs_available() && !web_dialogs_available()))
+        return -1;
+#endif
     const std::string dir = config_dir();
+#if defined(_WIN32)
+    // started from Explorer: the console Windows opened for urdpc.exe (a
+    // console program) is ours alone; the manager is a window, the console goes
+    DWORD procs[2];
+    if (GetConsoleProcessList(procs, 2) == 1)
+        FreeConsole();
+    WinLauncher launcher(program);
+#else
     PosixLauncher launcher(program);
+#endif
     launcher.on_focus = [](int64_t pid) { activate_process(pid); };
     Manager m({dir + "/profiles.json", dir + "/logins", dir + "/logs"}, launcher);
     ManagerWindow w(m);
+#if defined(_WIN32) || defined(__APPLE__)
+    return run_native_manager("Remote desktops", w) ? 0 : -1;
+#else
+    if (native_dialogs_available())
+        return run_native_manager("Remote desktops", w) ? 0 : -1;
     if (!run_web_window({"Remote desktops", manager_page(), 620, 560}, w, 360, 300))
         return -1;
     return 0;
@@ -1339,12 +1386,15 @@ int run_manager()
 
 int main(int argc, char** argv)
 {
+    use_utf8_file_names();  // argv: SDL's, UTF-8 from the UTF-16 command line
     if (argc == 1) {
         const int code = run_manager();
         if (code >= 0)
             return code;
         // no window here: the command line
     }
+    // before any thread (SDL's included)
+    quit_signals::start();
     Options o;
     if (!parse_options(argc, argv, &o)) {
         usage();
@@ -1370,11 +1420,18 @@ int main(int argc, char** argv)
     lc.user = o.user;
     lc.password = o.password;
     lc.store = &store;
-    if (web_dialogs_available())
+#if defined(_WIN32) || defined(__APPLE__)
+    if (native_dialogs_available())
+        lc.form = run_native_login;  // drawn as the page: no web view
+#else
+    if (native_dialogs_available())
+        lc.form = run_native_login;
+    else if (web_dialogs_available())
         lc.form = [](const FlatJson& init) -> std::optional<FlatJson> {
             const auto answer = run_web_dialog({"urdpc", login_page(init), 420, 280});
             return answer ? parse_flat_json(*answer) : std::nullopt;
         };
+#endif
     lc.terminal = read_password;
 
     int code = 0;
@@ -1393,7 +1450,7 @@ int main(int argc, char** argv)
         App app(std::move(run), native);
         code = app.run();
         after_login(lc, *login, app.logged_in(), app.denied());
-        if (!app.denied())
+        if (!app.denied() || quit_signals::received())
             break;
         error = "The server refused the user name or password.";
         std::fprintf(stderr, "urdpc: %s\n", error.c_str());

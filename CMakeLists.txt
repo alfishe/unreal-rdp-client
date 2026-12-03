@@ -7,6 +7,11 @@ if(APPLE)
     enable_language(OBJCXX)  # the web view host of the dialogs
 endif()
 
+# Windows: the C and C++ runtime linked in (every target, the vendored ones
+# too), so the client runs where no Visual C++ redistributable is installed
+# (a fresh Windows Server 2016 has none)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -77,6 +82,8 @@ endif()
 set(URDPC_WARNINGS)
 if(MSVC)
     set(URDPC_WARNINGS /W4)
+    # getenv, fopen, sscanf: the portable calls, not the _s ones
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
 else()
     set(URDPC_WARNINGS -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion)
 endif()
@@ -92,6 +99,7 @@ add_library(urdpc_proto STATIC
     src/proto/zgfx.cpp
     src/proto/gfx.cpp
     src/proto/disp.cpp
+    src/proto/rdpdr.cpp
     src/proto/rdpsnd.cpp
     src/proto/audio_codec.cpp
     src/proto/audio_codec_ext.cpp
@@ -133,6 +141,14 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/app/ui/login.
 configure_file(src/app/web_pages.cpp.in ${CMAKE_CURRENT_BINARY_DIR}/generated/web_pages.cpp @ONLY)
 
 # ---- platform-free parts of the application ----
+# strings from the system in UTF-8 (Windows before 1903: no UTF-8 code page)
+add_library(urdpc_utf8 STATIC src/app/utf8_env.cpp)
+target_include_directories(urdpc_utf8 PUBLIC src)
+target_compile_options(urdpc_utf8 PRIVATE ${URDPC_WARNINGS})
+if(WIN32)
+    target_link_libraries(urdpc_utf8 PUBLIC shell32)
+endif()
+
 add_library(urdpc_appcore STATIC
     src/app/keymap.cpp
     src/app/mac_input.cpp
@@ -151,12 +167,16 @@ add_library(urdpc_appcore STATIC
     src/app/login.cpp
     src/app/av_sync.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/generated/web_pages.cpp
-    src/app/sdl_hints.cpp)
-if(NOT WIN32)
-    # the clipboard shared with the server (POSIX file system calls)
-    target_sources(urdpc_appcore PRIVATE src/app/clip_sync.cpp src/app/launcher_posix.cpp)
+    src/app/sdl_hints.cpp
+    src/app/quit_signals.cpp
+    src/app/clip_sync.cpp)
+if(WIN32)
+    target_sources(urdpc_appcore PRIVATE src/app/precise_waker_win.cpp src/app/launcher_win.cpp)
+    target_link_libraries(urdpc_appcore PUBLIC winmm)
+else()
+    target_sources(urdpc_appcore PRIVATE src/app/launcher_posix.cpp)
 endif()
-target_link_libraries(urdpc_appcore PUBLIC urdpc_proto)
+target_link_libraries(urdpc_appcore PUBLIC urdpc_proto urdpc_utf8)
 # the present core: portable, no graphics API, no transport
 add_library(urdpc_present STATIC src/present/low_latency_pacer.cpp)
 target_include_directories(urdpc_present PUBLIC src)
@@ -215,7 +235,7 @@ if(URDPC_BUILD_APP)
     # the platform's hardware one where there is one
     add_library(urdpc_decode STATIC src/app/openh264_decoder.cpp src/app/lavc_decoder.cpp
                                     src/app/avc444_combiner_cpu.cpp src/app/picture_pixels.cpp)
-    target_link_libraries(urdpc_decode PUBLIC urdpc_codec urdpc_present Threads::Threads PRIVATE urdp3p_openh264
+    target_link_libraries(urdpc_decode PUBLIC urdpc_codec urdpc_present urdpc_utf8 Threads::Threads PRIVATE urdp3p_openh264
                                               ${CMAKE_DL_LIBS})
     target_compile_options(urdpc_decode PRIVATE ${URDPC_WARNINGS})
     if(URDPC_LAVC_TARGET)
@@ -231,7 +251,12 @@ if(URDPC_BUILD_APP)
                                                   "-framework CoreMedia" "-framework CoreVideo" "-framework CoreFoundation"
                                                   "-framework Foundation")
     else()
-        target_sources(urdpc_decode PRIVATE src/app/sw_surfaces_none.cpp src/app/avc444_combiner_none.cpp)
+        target_sources(urdpc_decode PRIVATE src/app/sw_surfaces_none.cpp)
+        if(WIN32)
+            target_sources(urdpc_decode PRIVATE src/app/avc444_combiner_d3d11.cpp)
+        else()
+            target_sources(urdpc_decode PRIVATE src/app/avc444_combiner_none.cpp)
+        endif()
         if(UNIX)
             # NVDEC and VA-API: the NVIDIA driver's libraries and libva are loaded at run time, nothing linked
             target_sources(urdpc_decode PRIVATE src/app/platform_decoder_linux.cpp src/app/nvdec_decoder.cpp
@@ -239,6 +264,11 @@ if(URDPC_BUILD_APP)
             target_include_directories(urdpc_decode SYSTEM PRIVATE 3rdparty/nv-codec-headers/include
                                                                    3rdparty/libva-headers/include)
             target_link_libraries(urdpc_decode PRIVATE ${CMAKE_DL_LIBS})
+        elseif(WIN32)
+            # D3D11VA: the system's own D3D11, every GPU vendor
+            target_sources(urdpc_decode PRIVATE src/app/platform_decoder_win.cpp src/app/d3d11va_decoder.cpp
+                                                src/app/d3d11_device.cpp)
+            target_link_libraries(urdpc_decode PRIVATE d3d11 dxgi dxguid)
         else()
             target_sources(urdpc_decode PRIVATE src/app/platform_decoder_none.cpp)
         endif()
@@ -267,16 +297,27 @@ if(URDPC_BUILD_APP)
         list(APPEND URDPC_APP_SOURCES src/app/frontend_apple.mm)
     endif()
     if(APPLE)
-        list(APPEND URDPC_APP_SOURCES src/app/picture_texture_apple.cpp
-                                      src/app/web_dialog_apple.mm src/app/system_clipboard_apple.mm
+        list(APPEND URDPC_APP_SOURCES src/app/picture_texture_apple.cpp src/app/native_ui_apple.mm src/app/drawn_ui.cpp
+                                      src/app/system_clipboard_apple.mm
                                       src/app/metal_presenter.mm src/app/layer_tree_apple.mm
                                       src/app/metal_draw_apple.mm)
     else()
-        list(APPEND URDPC_APP_SOURCES src/app/picture_texture_none.cpp
-                                      src/app/system_clipboard_sdl.cpp src/app/native_presenter_none.cpp)
+        list(APPEND URDPC_APP_SOURCES src/app/system_clipboard_sdl.cpp)
+        if(WIN32)
+            # the D3D11 presenter on the device the hardware decoder shares
+            list(APPEND URDPC_APP_SOURCES src/app/system_clipboard_win.cpp src/app/picture_texture_win.cpp
+                                          src/app/d3d11_presenter.cpp src/app/d3d11_draw.cpp src/app/dcomp_layers.cpp)
+        else()
+            list(APPEND URDPC_APP_SOURCES src/app/picture_texture_none.cpp src/app/native_presenter_none.cpp)
+        endif()
         if(UNIX)
-            # WebKitGTK, loaded at run time if installed (no build dependency)
-            list(APPEND URDPC_APP_SOURCES src/app/web_dialog_gtk.cpp)
+            # the drawn windows on GTK 3, and WebKitGTK's pages where they cannot be
+            # (URDPC_NO_NATIVE_DIALOGS): both loaded at run time if installed (no build dependency)
+            list(APPEND URDPC_APP_SOURCES src/app/web_dialog_gtk.cpp src/app/native_ui_gtk.cpp src/app/drawn_ui.cpp)
+        elseif(WIN32)
+            # WebView2: the installed runtime, found at run time (the SDK's header only)
+            list(APPEND URDPC_APP_SOURCES src/app/web_dialog_win.cpp src/app/native_dialog_win.cpp
+                src/app/native_manager_win.cpp src/app/drawn_ui.cpp)
         else()
             list(APPEND URDPC_APP_SOURCES src/app/web_dialog_none.cpp)
         endif()
@@ -286,14 +327,22 @@ if(URDPC_BUILD_APP)
         target_link_libraries(urdpc-decode-bench PRIVATE urdpc_decode)
         target_compile_options(urdpc-decode-bench PRIVATE ${URDPC_WARNINGS})
     endif()
+    if(WIN32)
+        list(APPEND URDPC_APP_SOURCES src/app/urdpc.manifest)
+    endif()
     add_executable(urdpc MACOSX_BUNDLE ${URDPC_APP_SOURCES})
     target_link_libraries(urdpc PRIVATE urdpc_net urdpc_codec urdpc_appcore urdpc_present urdpc_decode
                                         SDL3::SDL3-static Threads::Threads ${CMAKE_DL_LIBS})
     target_compile_options(urdpc PRIVATE ${URDPC_WARNINGS})
+    if(WIN32)
+        target_include_directories(urdpc SYSTEM PRIVATE 3rdparty/webview2/include)
+        target_link_libraries(urdpc PRIVATE ole32 shell32 advapi32 user32 comctl32 d3d11 dxgi dcomp dwmapi gdi32 d2d1
+            dwrite windowscodecs)
+    endif()
     if(APPLE)
-        target_link_libraries(urdpc PRIVATE "-framework AppKit" "-framework WebKit" "-framework Metal" "-framework QuartzCore"
+        target_link_libraries(urdpc PRIVATE "-framework AppKit" "-framework Metal" "-framework QuartzCore"
                                             "-framework Carbon" "-framework CoreVideo")
-        set_source_files_properties(src/app/web_dialog_apple.mm src/app/system_clipboard_apple.mm src/app/metal_presenter.mm
+        set_source_files_properties(src/app/native_ui_apple.mm src/app/system_clipboard_apple.mm src/app/metal_presenter.mm
                                     src/app/layer_tree_apple.mm src/app/metal_draw_apple.mm src/app/frontend_apple.mm
                                     PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
         set_target_properties(urdpc PROPERTIES
@@ -328,9 +377,21 @@ if(URDPC_BUILD_TESTS)
     target_link_libraries(test_tls PRIVATE urdpc_net)
     target_include_directories(test_tls PRIVATE tests src)
     add_test(NAME tls COMMAND test_tls)
+    # TLS's AES-GCM on the CPU's AES instructions
+    add_executable(test_crypto_accel tests/test_crypto_accel.cpp)
+    target_link_libraries(test_crypto_accel PRIVATE urdpc_mbedtls)
+    target_include_directories(test_crypto_accel PRIVATE tests src ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/mbedtls/library)
+    add_test(NAME crypto_accel COMMAND test_crypto_accel)
     # an optimised build unless asked for Debug
     add_executable(test_build_type tests/test_build_type.cpp)
     target_compile_definitions(test_build_type PRIVATE URDPC_BUILD_TYPE="${CMAKE_BUILD_TYPE}")
+    if(MSVC)
+        # MSVC tells no optimisation in a macro: the flags of the build type
+        string(TOUPPER "${CMAKE_BUILD_TYPE}" _urdpc_bt)
+        if("${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${_urdpc_bt}}" MATCHES "[/-]O[12x]")
+            target_compile_definitions(test_build_type PRIVATE URDPC_MSVC_OPTIMISED)
+        endif()
+    endif()
     add_test(NAME build_type COMMAND test_build_type)
     # needs only the SDL scancode header, not the library
     add_executable(test_app_core tests/test_app_core.cpp)
@@ -338,6 +399,28 @@ if(URDPC_BUILD_TESTS)
     target_include_directories(test_app_core PRIVATE tests)
     target_include_directories(test_app_core SYSTEM PRIVATE 3rdparty/SDL/include)
     add_test(NAME app_core COMMAND test_app_core)
+    add_executable(test_rdpdr tests/test_rdpdr.cpp)
+    target_link_libraries(test_rdpdr PRIVATE urdpc_proto)
+    target_include_directories(test_rdpdr PRIVATE tests)
+    add_test(NAME rdpdr COMMAND test_rdpdr)
+    add_executable(test_window_place tests/test_window_place.cpp)
+    target_link_libraries(test_window_place PRIVATE urdpc_appcore)
+    target_include_directories(test_window_place PRIVATE tests)
+    add_test(NAME window_place COMMAND test_window_place)
+    if(WIN32 AND TARGET urdpc)
+        # urdpc.exe's manifest: UTF-8 as the process code page
+        add_executable(test_windows_manifest tests/test_windows_manifest.cpp src/app/urdpc.manifest)
+        target_include_directories(test_windows_manifest PRIVATE tests src)
+        target_compile_definitions(test_windows_manifest PRIVATE URDPC_EXE="$<TARGET_FILE:urdpc>")
+        add_dependencies(test_windows_manifest urdpc)
+        add_test(NAME windows_manifest COMMAND test_windows_manifest)
+        # strings from the system in UTF-8 without the manifest's code page (Windows before 10 1903)
+        add_executable(test_utf8_env tests/test_utf8_env.cpp)
+        target_link_libraries(test_utf8_env PRIVATE urdpc_appcore)
+        target_include_directories(test_utf8_env PRIVATE tests)
+        target_compile_options(test_utf8_env PRIVATE ${URDPC_WARNINGS})
+        add_test(NAME utf8_env COMMAND test_utf8_env)
+    endif()
     add_executable(test_present_core tests/test_present_core.cpp)
     target_link_libraries(test_present_core PRIVATE urdpc_present urdpc_proto)
     target_include_directories(test_present_core PRIVATE tests)
@@ -352,12 +435,20 @@ if(URDPC_BUILD_TESTS)
     target_include_directories(test_precise_waker PRIVATE tests src)
     find_package(Threads REQUIRED)
     target_link_libraries(test_precise_waker PRIVATE Threads::Threads)
+    if(WIN32)
+        target_sources(test_precise_waker PRIVATE src/app/precise_waker_win.cpp)
+        target_link_libraries(test_precise_waker PRIVATE winmm)
+    endif()
     add_test(NAME precise_waker COMMAND test_precise_waker)
     add_executable(test_present_handoff tests/test_present_handoff.cpp)
     target_include_directories(test_present_handoff PRIVATE tests src)
     target_link_libraries(test_present_handoff PRIVATE Threads::Threads)
     add_test(NAME present_handoff COMMAND test_present_handoff)
     add_executable(test_manager tests/test_manager.cpp)
+    if(WIN32)
+        # UTF-8 arguments, as urdpc.exe takes them (the launcher test runs this one as the child)
+        target_sources(test_manager PRIVATE src/app/urdpc.manifest)
+    endif()
     target_link_libraries(test_manager PRIVATE urdpc_appcore)
     target_include_directories(test_manager PRIVATE tests)
     add_test(NAME manager COMMAND test_manager)
@@ -367,12 +458,10 @@ if(URDPC_BUILD_TESTS)
         add_test(NAME manager_page COMMAND ${URDPC_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_manager_page.js
                                            ${CMAKE_CURRENT_SOURCE_DIR}/src/app/ui/manager.html)
     endif()
-    if(NOT WIN32)
-        add_executable(test_clip_sync tests/test_clip_sync.cpp)
-        target_link_libraries(test_clip_sync PRIVATE urdpc_appcore Threads::Threads)
-        target_include_directories(test_clip_sync PRIVATE tests)
-        add_test(NAME clip_sync COMMAND test_clip_sync)
-    endif()
+    add_executable(test_clip_sync tests/test_clip_sync.cpp)
+    target_link_libraries(test_clip_sync PRIVATE urdpc_appcore Threads::Threads)
+    target_include_directories(test_clip_sync PRIVATE tests)
+    add_test(NAME clip_sync COMMAND test_clip_sync)
     if(URDPC_BUILD_APP)
         # real time on SDL's dummy output, no device needed
         add_executable(test_audio_player tests/test_audio_player.cpp ${URDPC_AUDIO_SOURCES})
@@ -380,8 +469,8 @@ if(URDPC_BUILD_TESTS)
         target_include_directories(test_audio_player PRIVATE tests)
         add_test(NAME audio_player COMMAND test_audio_player)
         if(APPLE)
-            add_executable(test_audio_output_apple tests/test_audio_output_apple.cpp src/app/audio_output_apple.cpp)
-            target_link_libraries(test_audio_output_apple PRIVATE SDL3::SDL3-static)
+            add_executable(test_audio_output_apple tests/test_audio_output_apple.cpp ${URDPC_AUDIO_SOURCES})
+            target_link_libraries(test_audio_output_apple PRIVATE urdpc_appcore SDL3::SDL3-static)
             target_include_directories(test_audio_output_apple PRIVATE tests src)
             add_test(NAME audio_output_apple COMMAND test_audio_output_apple)
         endif()
@@ -401,7 +490,7 @@ if(URDPC_BUILD_TESTS)
             endif()
             if(NOT APPLE)
                 # the login dialog in WebKitGTK; skipped where it is not installed
-                add_executable(test_web_dialog_gtk tests/test_web_dialog_gtk.cpp src/app/web_dialog_gtk.cpp)
+                add_executable(test_web_dialog_gtk tests/test_web_dialog.cpp src/app/web_dialog_gtk.cpp)
                 target_link_libraries(test_web_dialog_gtk PRIVATE urdpc_appcore ${CMAKE_DL_LIBS})
                 target_include_directories(test_web_dialog_gtk PRIVATE tests)
                 target_compile_options(test_web_dialog_gtk PRIVATE ${URDPC_WARNINGS})
@@ -410,8 +499,46 @@ if(URDPC_BUILD_TESTS)
                     # no accessibility bridge: under Xvfb the AT-SPI bus may not answer, and
                     # WebKitGTK 2.52 then crashes registering the page with it
                     set_tests_properties(web_dialog_gtk PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT NO_AT_BRIDGE=1)
+                    # the drawn windows on GTK 3 (no web view), on a private X server
+                    add_executable(test_native_dialog tests/test_native_dialog.cpp src/app/native_ui_gtk.cpp
+                                                      src/app/drawn_ui.cpp)
+                    target_link_libraries(test_native_dialog PRIVATE urdpc_appcore ${CMAKE_DL_LIBS})
+                    target_include_directories(test_native_dialog PRIVATE tests)
+                    target_compile_options(test_native_dialog PRIVATE ${URDPC_WARNINGS})
+                    add_test(NAME native_dialog COMMAND ${URDPC_XVFB_RUN} -a $<TARGET_FILE:test_native_dialog>)
+                    set_tests_properties(native_dialog PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
+                                         ENVIRONMENT "NO_AT_BRIDGE=1;GDK_BACKEND=x11")
                 endif()
             endif()
+        endif()
+        if(WIN32)
+            # the dialogs in WebView2; skipped where its runtime is not installed
+            add_executable(test_web_dialog_win tests/test_web_dialog.cpp src/app/web_dialog_win.cpp)
+            target_link_libraries(test_web_dialog_win PRIVATE urdpc_appcore ole32 shell32 advapi32 user32)
+            target_include_directories(test_web_dialog_win PRIVATE tests)
+            target_include_directories(test_web_dialog_win SYSTEM PRIVATE 3rdparty/webview2/include)
+            target_compile_options(test_web_dialog_win PRIVATE ${URDPC_WARNINGS})
+            add_test(NAME web_dialog_win COMMAND test_web_dialog_win)
+            set_tests_properties(web_dialog_win PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+            # the drawn windows: the login dialog, the manager; skipped without a desktop
+            add_executable(test_native_dialog tests/test_native_dialog.cpp src/app/native_dialog_win.cpp
+                           src/app/native_manager_win.cpp src/app/drawn_ui.cpp src/app/urdpc.manifest)
+            target_link_libraries(test_native_dialog PRIVATE urdpc_appcore comctl32 user32 gdi32 d2d1 dwrite dwmapi
+                                  advapi32 ole32 windowscodecs)
+            target_include_directories(test_native_dialog PRIVATE tests)
+            target_compile_options(test_native_dialog PRIVATE ${URDPC_WARNINGS})
+            target_compile_definitions(test_native_dialog PRIVATE URDPC_EXE="$<TARGET_FILE:urdpc>")
+            add_dependencies(test_native_dialog urdpc)
+            add_test(NAME native_dialog COMMAND test_native_dialog)
+            set_tests_properties(native_dialog PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+            # the Win32 clipboard; skipped where it is the user's (an interactive session)
+            add_executable(test_system_clipboard_win tests/test_system_clipboard_win.cpp
+                           src/app/system_clipboard_win.cpp src/app/system_clipboard_sdl.cpp)
+            target_link_libraries(test_system_clipboard_win PRIVATE urdpc_appcore SDL3::SDL3-static shell32 user32)
+            target_include_directories(test_system_clipboard_win PRIVATE tests)
+            target_compile_options(test_system_clipboard_win PRIVATE ${URDPC_WARNINGS})
+            add_test(NAME system_clipboard_win COMMAND test_system_clipboard_win)
+            set_tests_properties(system_clipboard_win PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
         endif()
         add_executable(test_openh264_decoder tests/test_openh264_decoder.cpp)
         target_link_libraries(test_openh264_decoder PRIVATE urdpc_decode)
@@ -428,7 +555,50 @@ if(URDPC_BUILD_TESTS)
             # a driver may hang in vaSyncSurface (seen with nvidia-vaapi-driver while
             # another process used the GPU): fail instead of blocking ctest
             set_tests_properties(linux_hw_decoders PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+        elseif(WIN32)
+            # D3D11VA against OpenH264 on the same streams; skipped without a GPU that decodes
+            add_executable(test_windows_hw_decoder tests/test_windows_hw_decoder.cpp)
+            target_link_libraries(test_windows_hw_decoder PRIVATE urdpc_decode)
+            target_include_directories(test_windows_hw_decoder PRIVATE tests)
+            target_compile_definitions(test_windows_hw_decoder PRIVATE URDPC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+            add_test(NAME windows_hw_decoder COMMAND test_windows_hw_decoder)
+            set_tests_properties(windows_hw_decoder PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+            # what the D3D11 presenter draws, offscreen
+            add_executable(test_d3d11_draw tests/test_d3d11_draw.cpp src/app/d3d11_draw.cpp)
+            target_link_libraries(test_d3d11_draw PRIVATE urdpc_decode d3d11 dxgi)
+            target_include_directories(test_d3d11_draw PRIVATE tests)
+            target_compile_options(test_d3d11_draw PRIVATE ${URDPC_WARNINGS})
+            add_test(NAME d3d11_draw COMMAND test_d3d11_draw)
+            set_tests_properties(d3d11_draw PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+            # the presenter's layers mode (DirectComposition); skipped without a desktop
+            add_executable(test_dcomp_layers tests/test_dcomp_layers.cpp src/app/dcomp_layers.cpp src/app/d3d11_draw.cpp)
+            target_link_libraries(test_dcomp_layers PRIVATE urdpc_decode d3d11 dxgi dcomp user32 gdi32)
+            target_include_directories(test_dcomp_layers PRIVATE tests)
+            target_compile_options(test_dcomp_layers PRIVATE ${URDPC_WARNINGS})
+            add_test(NAME dcomp_layers COMMAND test_dcomp_layers)
+            set_tests_properties(dcomp_layers PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+            # the presenter on a window: its refresh clock (also the timer without a vertical blank), screen times
+            add_executable(test_d3d11_presenter tests/test_d3d11_presenter.cpp src/app/d3d11_presenter.cpp
+                                                src/app/d3d11_draw.cpp src/app/dcomp_layers.cpp)
+            target_link_libraries(test_d3d11_presenter PRIVATE urdpc_decode SDL3::SDL3-static d3d11 dxgi dcomp dwmapi gdi32)
+            target_include_directories(test_d3d11_presenter PRIVATE tests)
+            target_compile_options(test_d3d11_presenter PRIVATE ${URDPC_WARNINGS})
+            add_test(NAME d3d11_presenter COMMAND test_d3d11_presenter)
+            set_tests_properties(d3d11_presenter PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+            # AVC444 combined on the GPU
+            add_executable(test_avc444_combine_d3d11 tests/test_avc444_combine_d3d11.cpp)
+            target_link_libraries(test_avc444_combine_d3d11 PRIVATE urdpc_decode d3d11 dxgi)
+            target_include_directories(test_avc444_combine_d3d11 PRIVATE tests)
+            target_compile_options(test_avc444_combine_d3d11 PRIVATE ${URDPC_WARNINGS})
+            target_compile_definitions(test_avc444_combine_d3d11 PRIVATE URDPC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+            add_test(NAME avc444_combine_d3d11 COMMAND test_avc444_combine_d3d11)
+            set_tests_properties(avc444_combine_d3d11 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
         endif()
+        # the canvas publisher, the platform's own buffers
+        add_executable(test_picture_pixels tests/test_picture_pixels.cpp)
+        target_link_libraries(test_picture_pixels PRIVATE urdpc_decode)
+        target_include_directories(test_picture_pixels PRIVATE tests)
+        add_test(NAME picture_pixels COMMAND test_picture_pixels)
         add_executable(test_openh264_simd tests/test_openh264_simd.cpp)
         target_link_libraries(test_openh264_simd PRIVATE urdp3p_openh264 urdpc_proto)
         target_include_directories(test_openh264_simd PRIVATE tests
@@ -480,6 +650,13 @@ if(URDPC_BUILD_TESTS)
         target_include_directories(test_system_clipboard_apple PRIVATE tests)
         target_compile_options(test_system_clipboard_apple PRIVATE -fobjc-arc)
         add_test(NAME system_clipboard_apple COMMAND test_system_clipboard_apple)
+        # the drawn windows: the login dialog, the manager; skipped without a window server session
+        add_executable(test_native_dialog tests/test_native_dialog.cpp src/app/native_ui_apple.mm src/app/drawn_ui.cpp)
+        target_link_libraries(test_native_dialog PRIVATE urdpc_appcore "-framework AppKit")
+        target_include_directories(test_native_dialog PRIVATE tests)
+        set_source_files_properties(src/app/native_ui_apple.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        add_test(NAME native_dialog COMMAND test_native_dialog)
+        set_tests_properties(native_dialog PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     endif()
     if(URDPC_BUILD_APP AND APPLE)
         add_executable(test_vt_decoder tests/test_vt_decoder.cpp src/app/vt_decoder.cpp)

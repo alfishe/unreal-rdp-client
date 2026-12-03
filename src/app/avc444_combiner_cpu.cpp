@@ -17,6 +17,9 @@
 #include <vector>
 
 #include "app/avc444_combiner.h"
+#if defined(_WIN32)
+#include "app/d3d11_device.h"
+#endif
 #include "present/yuv_convert.h"
 
 namespace urdpc {
@@ -161,8 +164,16 @@ public:
                            uint32_t layout_width, const ChromaMask& mask, bool reverse_filter,
                            std::string* err) override
     {
+#if defined(_WIN32)
+        // the hardware decoder's views on the GPU (the D3D11 presenter's),
+        // read back: the GPU combiner does without
+        const DecodedPicture main_mem = d3d11::in_memory(main), aux_mem = d3d11::in_memory(aux);
+        const PlanarPicture* m = main_mem.planar();
+        const PlanarPicture* a = aux_mem.planar();
+#else
         const PlanarPicture* m = main.planar();
         const PlanarPicture* a = aux.planar();
+#endif
         if (!m || !a) {
             *err = "views not in memory (I420)";
             return {};

@@ -11,7 +11,7 @@
 
 int main()
 {
-#ifdef __OPTIMIZE__
+#if defined(__OPTIMIZE__) || defined(URDPC_MSVC_OPTIMISED)
     const bool optimised = true;
 #else
     const bool optimised = false;

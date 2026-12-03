@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "app/config.h"
+#include "app/utf8_env.h"
 
 #include <cstdlib>
 #include <fstream>
@@ -29,8 +30,7 @@ std::optional<bool> parse_bool(const std::string& v)
 
 std::string env(const char* name)
 {
-    const char* v = std::getenv(name);
-    return v ? v : "";
+    return env_utf8(name).value_or("");
 }
 
 }  // namespace

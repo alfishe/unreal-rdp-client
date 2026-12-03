@@ -6,7 +6,8 @@
 // at each size), and the stream's range taken as OpenH264 takes it. Streams
 // with B pictures are shown reordered, which OpenH264 (without delay) does
 // not: their pictures are checked against ffmpeg's, in the order shown, by
-// their hashes (h264dpb/*.fnv, see its README.md).
+// their hashes (h264dpb/*.fnv, see its README.md). Then a stream without
+// them after those: its first picture is the one handed out, not one held.
 #pragma once
 
 #include <cstdio>
@@ -164,7 +165,7 @@ inline const char* const kStreams[] = {
     "h264/baseline_176x144.h264",   "h264/high_200x120.h264",     "h264/fade_200x120.h264",
     "h264/motion4x4_320x240.h264",  "h264/motion8x8_320x240.h264", "avc444/main.h264",
     "avc444/aux_v2.h264",           "h264dpb/refs4_weightp.h264",  "h264dpb/cqm_jvt.h264",
-    "h264dpb/cqm_custom.h264",      "h264dpb/slices_cavlc.h264",
+    "h264dpb/cqm_custom.h264",      "h264dpb/slices_cavlc.h264",   "h264dpb/ltr_openh264.h264",
 };
 
 inline bool try_decoder(const char* what, const std::function<std::unique_ptr<VideoDecoder>(std::string*)>& make)
@@ -191,6 +192,11 @@ inline bool try_decoder(const char* what, const std::function<std::unique_ptr<Vi
             compare_reordered(*one, std::string(f) + ".h264", std::string(f) + ".fnv");
         compare_reordered(*all, std::string(f) + ".h264", std::string(f) + ".fnv");
     }
+    // after reordered pictures still held: the next stream's IDR picture
+    // (the same size: no new decoder that drops them) shows them all at
+    // once, the last of them (that picture) is the one handed out, as
+    // OpenH264 shows it
+    compare(*all, "h264/motion4x4_320x240.h264");
     return true;
 }
 

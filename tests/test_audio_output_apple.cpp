@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "app/audio_output_apple.h"
+#include "app/audio_player.h"
 #include "check.h"
 
 using namespace urdpc;
@@ -98,6 +99,72 @@ void test_live()
     SDL_DestroyAudioStream(s);
 }
 
+// A unit that stops rendering (as every unit does when coreaudiod restarts)
+// goes stale after kRenderSilentMs; one that renders, paused or not, does not
+void test_stale()
+{
+    if (!apple_audio_output_wanted())
+        return;
+    SDL_AudioStream* s = make_stream();
+    const SDL_AudioSpec spec{SDL_AUDIO_S16LE, 2, kRate};
+    std::string err;
+    std::unique_ptr<AppleAudioOutput> o = AppleAudioOutput::open(s, spec, &err);
+    if (!o) {
+        std::printf("stale: skipped (%s)\n", err.c_str());
+        SDL_DestroyAudioStream(s);
+        return;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(AppleAudioOutput::kRenderSilentMs + 300));
+    CHECK(!o->stale());  // paused: renders silence
+    o->stop_for_test();
+    std::this_thread::sleep_for(std::chrono::milliseconds(AppleAudioOutput::kRenderSilentMs + 300));
+    CHECK(o->stale());
+    o.reset();
+    SDL_DestroyAudioStream(s);
+}
+
+// The player makes a stale unit again and plays on: before, a session
+// stayed silent after coreaudiod (and Background Music) restarted
+void test_player_reopens()
+{
+    if (!apple_audio_output_wanted())
+        return;
+    AudioSettings st;
+    AudioPlayer p(st);
+    AudioFormat fmt;
+    fmt.tag = 1;
+    fmt.channels = 2;
+    fmt.rate = 48000;
+    fmt.bits = 16;
+    fmt.block_align = 4;
+    fmt.avg_bytes_per_sec = 192000;
+    const Bytes data(480 * 4, 0);  // 10 ms
+    uint32_t ts = 1'000'000;
+    auto feed = [&](int ms) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        while (std::chrono::steady_clock::now() < end) {
+            SoundBlock b;
+            b.format = &fmt;
+            b.data = data;
+            b.audio_timestamp = ts;
+            ts += 10;
+            p.play(b);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    };
+    feed(500);
+    if (p.stats().blocks == 0 || p.stats().queued_ms > 200) {
+        std::printf("player reopens: skipped (no output plays)\n");
+        return;
+    }
+    p.stop_output_for_test();
+    feed(static_cast<int>(AppleAudioOutput::kRenderSilentMs) + 1500);
+    const AudioStats a = p.stats();
+    std::printf("player reopens: %llu, queued %u ms\n", static_cast<unsigned long long>(a.reopens), a.queued_ms);
+    CHECK_EQ(a.reopens, 1u);
+    CHECK(a.queued_ms < 200);  // playing again, not piling up
+}
+
 }  // namespace
 
 int main()
@@ -105,6 +172,8 @@ int main()
     CHECK(SDL_Init(SDL_INIT_AUDIO));
     test_fill();
     test_live();
+    test_stale();
+    test_player_reopens();
     SDL_Quit();
     return test::result();
 }
