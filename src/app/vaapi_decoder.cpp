@@ -11,16 +11,24 @@
 // VA-API decodes slices, it does not parse the stream: the parameter sets
 // and slice headers are parsed here (codec/h264_syntax.h), and the
 // reference pictures, their lists and the output order are kept here
-// (codec/h264_dpb.h). A decoded picture is copied out of its surface as
-// I420 for SdlPresenter and the CPU AVC444 combiner, as NVDEC's.
+// (codec/h264_dpb.h). A decoded picture is copied out of its surface:
+// - while the Vulkan presenter lives on the same GPU (its render node):
+//   by the GPU into a picture of its device (Kind::Vulkan,
+//   vulkan_pictures.h), the surface exported as DMA-BUFs (a layer per
+//   plane) and imported into Vulkan once;
+// - else into memory as I420 for SdlPresenter and the CPU AVC444 combiner,
+//   as NVDEC's.
 #include "app/vaapi_decoder.h"
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #include <va/va.h>
 #include <va/va_drm.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -33,6 +41,7 @@
 
 #include "app/frame_pool.h"
 #include "app/nv12.h"
+#include "app/vulkan_pictures.h"
 #include "codec/h264.h"
 #include "codec/h264_dpb.h"
 #include "codec/h264_syntax.h"
@@ -76,6 +85,7 @@ struct Va
     URDPC_VA_FN(vaMapBuffer)
     URDPC_VA_FN(vaUnmapBuffer)
     URDPC_VA_FN(vaSetInfoCallback)  // optional (libva 2.3 on)
+    URDPC_VA_FN(vaExportSurfaceHandle)  // optional (libva 2.1 on)
 #undef URDPC_VA_FN
     bool ok = false;
 };
@@ -117,6 +127,8 @@ const Va& va()
         URDPC_VA_LOAD(lib, vaUnmapBuffer)
 #undef URDPC_VA_LOAD
         v.vaSetInfoCallback = reinterpret_cast<decltype(v.vaSetInfoCallback)>(dlsym(lib, "vaSetInfoCallback"));
+        v.vaExportSurfaceHandle =
+            reinterpret_cast<decltype(v.vaExportSurfaceHandle)>(dlsym(lib, "vaExportSurfaceHandle"));
         v.ok = ok;
         return v;
     }();
@@ -205,6 +217,54 @@ std::optional<Device> find_device(std::string* err)
     return std::nullopt;
 }
 
+// libva's va_drmcommon.h (not in the headers we carry; a stable ABI)
+constexpr uint32_t kMemTypeDrmPrime2 = 0x40000000;  // VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2
+struct DrmPrimeDescriptor
+{
+    uint32_t fourcc, width, height, num_objects;
+    struct
+    {
+        int fd;
+        uint32_t size;
+        uint64_t drm_format_modifier;
+    } objects[4];
+    uint32_t num_layers;
+    struct
+    {
+        uint32_t drm_format, num_planes;
+        uint32_t object_index[4], offset[4], pitch[4];
+    } layers[4];
+};
+constexpr uint32_t fourcc(char a, char b, char c, char d)
+{
+    return static_cast<uint32_t>(a) | static_cast<uint32_t>(b) << 8 | static_cast<uint32_t>(c) << 16 |
+           static_cast<uint32_t>(d) << 24;
+}
+constexpr uint32_t kDrmR8 = fourcc('R', '8', ' ', ' ');
+constexpr uint32_t kDrmGR88 = fourcc('G', 'R', '8', '8');
+
+// the Vulkan presenter's device, if it lives and is this render node's GPU
+// and imports DMA-BUFs
+const vk::Device* vulkan_target(int va_fd)
+{
+    if (!vk::gpu_pictures() || !va().vaExportSurfaceHandle)
+        return nullptr;
+    const vk::Device* d = vk::device_if_made();
+    struct stat st{};
+    if (!d || !d->dma_buf || !d->has_render_node || fstat(va_fd, &st) != 0 ||
+        static_cast<int64_t>(major(st.st_rdev)) != d->render_major ||
+        static_cast<int64_t>(minor(st.st_rdev)) != d->render_minor)
+        return nullptr;
+    return d;
+}
+
+// a surface's two planes imported into Vulkan (read only)
+struct Imported
+{
+    VkImage image[2] = {};
+    VkDeviceMemory mem[2] = {};
+};
+
 std::atomic<uint64_t> next_va_id{1};
 std::atomic<uint64_t> next_va_serial{1};
 
@@ -213,11 +273,22 @@ constexpr int kSurfaces = 20;  // the decoded picture buffer (16 at most), the c
 class VaapiDecoder final : public VideoDecoder
 {
 public:
-    VaapiDecoder(Device dev, VideoRange range) : v_(va()), dev_(std::move(dev)), range_(range) {}
+    VaapiDecoder(Device dev, VideoRange range)
+        : v_(va()), dev_(std::move(dev)), range_(range), vk_(vulkan_target(dev_.fd))
+    {
+        if (vk_) {
+            vk_pool_ = std::make_shared<vk::PicturePool>(*vk_, vk::Picture::Format::Nv12, false);
+            vk_shot_ = std::make_unique<vk::OneShot>(*vk_);
+        }
+    }
 
-    ~VaapiDecoder() override { close_context(); }
+    ~VaapiDecoder() override
+    {
+        close_context();
+        vk_shot_.reset();
+    }
 
-    std::string name() const override { return "VA-API (" + dev_.vendor + ")"; }
+    std::string name() const override { return "VA-API (" + dev_.vendor + (vk_ ? ", to Vulkan" : "") + ")"; }
 
     bool decode(ByteView annexb, DecodedPicture* out) override
     {
@@ -374,6 +445,7 @@ private:
 
     void close_context()
     {
+        drop_imports();
         if (image_.image_id != VA_INVALID_ID) {
             v_.vaDestroyImage(dev_.dpy, image_.image_id);
             image_.image_id = VA_INVALID_ID;
@@ -577,6 +649,13 @@ private:
         const VASurfaceID surface = surfaces_[static_cast<size_t>(index)];
         if (v_.vaSyncSurface(dev_.dpy, surface) != VA_STATUS_SUCCESS)
             return false;
+        if (vk_) {
+            if (copy_to_vulkan(surface, out))
+                return true;
+            std::fprintf(stderr, "urdpc: VA-API: pictures to Vulkan failed; through memory\n");
+            drop_imports();
+            vk_ = nullptr;
+        }
         VAImage img{};
         img.image_id = VA_INVALID_ID;
         bool derived = false;
@@ -611,6 +690,146 @@ private:
         if (derived)
             v_.vaDestroyImage(dev_.dpy, img.image_id);
         return ok;
+    }
+
+    void drop_imports()
+    {
+        if (!vk_)
+            return;
+        for (auto& [s, im] : imports_)
+            for (int i = 0; i < 2; i++) {
+                if (im.image[i])
+                    vk_->vkDestroyImage(vk_->dev, im.image[i], nullptr);
+                if (im.mem[i])
+                    vk_->vkFreeMemory(vk_->dev, im.mem[i], nullptr);
+            }
+        imports_.clear();
+    }
+
+    // the surface's planes as Vulkan images: exported as DMA-BUFs (a layer
+    // per plane: R8 and GR88) and imported, the first time it is shown
+    const Imported* import(VASurfaceID surface)
+    {
+        if (auto it = imports_.find(surface); it != imports_.end())
+            return &it->second;
+        DrmPrimeDescriptor desc{};
+        if (v_.vaExportSurfaceHandle(dev_.dpy, surface, kMemTypeDrmPrime2,
+                                     VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS,
+                                     &desc) != VA_STATUS_SUCCESS)
+            return nullptr;
+        Imported im;
+        bool ok = desc.num_layers == 2 && desc.layers[0].drm_format == kDrmR8 &&
+                  desc.layers[1].drm_format == kDrmGR88 && desc.layers[0].num_planes == 1 &&
+                  desc.layers[1].num_planes == 1;
+        for (uint32_t i = 0; i < 2 && ok; i++) {
+            const auto& layer = desc.layers[i];
+            const auto& obj = desc.objects[layer.object_index[0]];
+            VkSubresourceLayout pl{};
+            pl.offset = layer.offset[0];
+            pl.rowPitch = layer.pitch[0];
+            VkImageDrmFormatModifierExplicitCreateInfoEXT mod{
+                VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT};
+            mod.drmFormatModifier = obj.drm_format_modifier;
+            mod.drmFormatModifierPlaneCount = 1;
+            mod.pPlaneLayouts = &pl;
+            VkExternalMemoryImageCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+            ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            ext.pNext = &mod;
+            VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ic.pNext = &ext;
+            ic.imageType = VK_IMAGE_TYPE_2D;
+            ic.format = i ? VK_FORMAT_R8G8_UNORM : VK_FORMAT_R8_UNORM;
+            ic.extent = {i ? (coded_w_ + 1) / 2 : coded_w_, i ? (coded_h_ + 1) / 2 : coded_h_, 1};
+            ic.mipLevels = 1;
+            ic.arrayLayers = 1;
+            ic.samples = VK_SAMPLE_COUNT_1_BIT;
+            ic.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+            ic.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            ic.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (vk_->vkCreateImage(vk_->dev, &ic, nullptr, &im.image[i]) != VK_SUCCESS) {
+                im.image[i] = VK_NULL_HANDLE;
+                ok = false;
+                break;
+            }
+            const int fd = ::dup(obj.fd);  // Vulkan's once imported
+            VkMemoryFdPropertiesKHR fp{VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
+            VkMemoryRequirements mr{};
+            vk_->vkGetImageMemoryRequirements(vk_->dev, im.image[i], &mr);
+            if (fd < 0 || vk_->vkGetMemoryFdPropertiesKHR(vk_->dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd,
+                                                          &fp) != VK_SUCCESS) {
+                if (fd >= 0)
+                    ::close(fd);
+                ok = false;
+                break;
+            }
+            const int type = vk_->memory_type(mr.memoryTypeBits & fp.memoryTypeBits, 0);
+            VkMemoryDedicatedAllocateInfo ded{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+            ded.image = im.image[i];
+            VkImportMemoryFdInfoKHR imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR};
+            imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            imp.fd = fd;
+            imp.pNext = &ded;
+            VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            ma.pNext = &imp;
+            ma.allocationSize = std::max<VkDeviceSize>(mr.size, obj.size);
+            ma.memoryTypeIndex = static_cast<uint32_t>(type);
+            if (type < 0 || vk_->vkAllocateMemory(vk_->dev, &ma, nullptr, &im.mem[i]) != VK_SUCCESS) {
+                ::close(fd);
+                im.mem[i] = VK_NULL_HANDLE;
+                ok = false;
+                break;
+            }
+            ok = vk_->vkBindImageMemory(vk_->dev, im.image[i], im.mem[i], 0) == VK_SUCCESS;
+        }
+        for (uint32_t i = 0; i < desc.num_objects && i < 4; i++)
+            ::close(desc.objects[i].fd);
+        if (!ok) {
+            for (int i = 0; i < 2; i++) {
+                if (im.image[i])
+                    vk_->vkDestroyImage(vk_->dev, im.image[i], nullptr);
+                if (im.mem[i])
+                    vk_->vkFreeMemory(vk_->dev, im.mem[i], nullptr);
+            }
+            return nullptr;
+        }
+        return &imports_.emplace(surface, im).first->second;
+    }
+
+    // the decoded (synced) surface copied into a Vulkan picture by the GPU
+    bool copy_to_vulkan(VASurfaceID surface, DecodedPicture* out)
+    {
+        const Imported* im = import(surface);
+        const uint32_t w = sps_now_.width(), h = sps_now_.height();
+        std::shared_ptr<vk::Picture> p = im ? vk_pool_->take(w, h) : nullptr;
+        if (!p)
+            return false;
+        // the cropped picture's corner: frame_crop_left/top_offset, in pixels
+        const int32_t x0 = sps_now_.frame_cropping ? 2 * static_cast<int32_t>(sps_now_.crop_left) : 0;
+        const int32_t y0 = sps_now_.frame_cropping ? 2 * static_cast<int32_t>(sps_now_.crop_top) : 0;
+        const uint32_t foreign = VK_QUEUE_FAMILY_FOREIGN_EXT;
+        const bool ok = vk_shot_->run([&](VkCommandBuffer cmd) {
+            for (int i = 0; i < 2; i++) {
+                // from the video driver (another queue family's)
+                vk::image_barrier(*vk_, cmd, im->image[i], VK_IMAGE_LAYOUT_GENERAL,
+                                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
+                                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT, foreign, vk_->family);
+                VkImageCopy c{};
+                c.srcSubresource = c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                c.srcOffset = {i ? x0 / 2 : x0, i ? y0 / 2 : y0, 0};
+                c.extent = {i ? (w + 1) / 2 : w, i ? (h + 1) / 2 : h, 1};
+                vk_->vkCmdCopyImage(cmd, im->image[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, p->image[i],
+                                    VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+                // and back to it, for its next decode into the surface
+                vk::image_barrier(*vk_, cmd, im->image[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                  VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                  VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, vk_->family, foreign);
+            }
+        });
+        if (!ok)
+            return false;
+        const bool full = range_ == VideoRange::Auto ? tagged_full_.value_or(true) : range_ == VideoRange::Full;
+        *out = vk::decoded(std::move(p), w, h, id_, full, bt601_);
+        return true;
     }
 
     void copy_picture(const uint8_t* base, const VAImage& img, DecodedPicture* out)
@@ -680,6 +899,10 @@ private:
     std::optional<bool> tagged_full_;
     bool bt601_ = false;
     std::shared_ptr<FramePool> pool_ = std::make_shared<FramePool>();
+    const vk::Device* vk_ = nullptr;  // pictures to Vulkan
+    std::shared_ptr<vk::PicturePool> vk_pool_;
+    std::unique_ptr<vk::OneShot> vk_shot_;
+    std::map<VASurfaceID, Imported> imports_;  // of this context's surfaces
 };
 
 }  // namespace

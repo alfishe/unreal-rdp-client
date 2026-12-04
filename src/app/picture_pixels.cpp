@@ -9,6 +9,8 @@
 
 #if defined(_WIN32)
 #include "app/d3d11_device.h"
+#elif defined(__linux__)
+#include "app/vulkan_pictures.h"
 #endif
 
 #if defined(__APPLE__)
@@ -65,6 +67,8 @@ bool picture_to_canvas(const DecodedPicture& pic_in, const std::vector<GfxRect>&
 {
 #if defined(_WIN32)
     const DecodedPicture pic = d3d11::in_memory(pic_in);  // a GPU picture read back
+#elif defined(__linux__)
+    const DecodedPicture pic = vk::in_memory(pic_in);  // a GPU picture read back
 #else
     const DecodedPicture& pic = pic_in;
 #endif

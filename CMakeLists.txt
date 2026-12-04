@@ -254,15 +254,26 @@ if(URDPC_BUILD_APP)
         target_sources(urdpc_decode PRIVATE src/app/sw_surfaces_none.cpp)
         if(WIN32)
             target_sources(urdpc_decode PRIVATE src/app/avc444_combiner_d3d11.cpp)
+        elseif(UNIX)
+            target_sources(urdpc_decode PRIVATE src/app/avc444_combiner_vulkan.cpp)
         else()
             target_sources(urdpc_decode PRIVATE src/app/avc444_combiner_none.cpp)
         endif()
         if(UNIX)
             # NVDEC and VA-API: the NVIDIA driver's libraries and libva are loaded at run time, nothing linked
+            # Vulkan (the presenter's device, loaded at run time): the decoders copy their pictures into
+            # its images on the GPU while the Vulkan presenter lives
             target_sources(urdpc_decode PRIVATE src/app/platform_decoder_linux.cpp src/app/nvdec_decoder.cpp
-                                                src/app/vaapi_decoder.cpp)
+                                                src/app/vaapi_decoder.cpp src/app/vulkan_api.cpp
+                                                src/app/vulkan_pictures.cpp)
             target_include_directories(urdpc_decode SYSTEM PRIVATE 3rdparty/nv-codec-headers/include
                                                                    3rdparty/libva-headers/include)
+            target_include_directories(urdpc_decode SYSTEM PUBLIC 3rdparty/SDL/src/video/khronos)
+            # Vulkan's structures are filled as {VK_STRUCTURE_TYPE_...}, the rest zero
+            set_source_files_properties(src/app/vulkan_draw.cpp src/app/vulkan_api.cpp src/app/vulkan_presenter.cpp
+                                        src/app/vulkan_pictures.cpp src/app/nvdec_decoder.cpp
+                                        src/app/vaapi_decoder.cpp src/app/avc444_combiner_vulkan.cpp
+                                        PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
             target_link_libraries(urdpc_decode PRIVATE ${CMAKE_DL_LIBS})
         elseif(WIN32)
             # D3D11VA: the system's own D3D11, every GPU vendor
@@ -308,7 +319,40 @@ if(URDPC_BUILD_APP)
             list(APPEND URDPC_APP_SOURCES src/app/system_clipboard_win.cpp src/app/picture_texture_win.cpp
                                           src/app/d3d11_presenter.cpp src/app/d3d11_draw.cpp src/app/dcomp_layers.cpp)
         else()
-            list(APPEND URDPC_APP_SOURCES src/app/picture_texture_none.cpp src/app/native_presenter_none.cpp)
+            # the Vulkan presenter (the loader opened at run time: SDL's renderer where there is none)
+            list(APPEND URDPC_APP_SOURCES src/app/picture_texture_linux.cpp src/app/vulkan_presenter.cpp
+                                          src/app/vulkan_draw.cpp)
+            # its layers mode: Wayland subsurfaces, built where SDL's Wayland driver builds (the
+            # headers and wayland-scanner); libwayland-client's functions are those SDL loaded
+            find_program(URDPC_WAYLAND_SCANNER NAMES wayland-scanner)
+            find_path(URDPC_WAYLAND_INCLUDE wayland-client-core.h)
+            if(URDPC_WAYLAND_SCANNER AND URDPC_WAYLAND_INCLUDE)
+                set(URDPC_WL_GEN ${CMAKE_CURRENT_BINARY_DIR}/wayland-protocols)
+                file(MAKE_DIRECTORY ${URDPC_WL_GEN})
+                set(URDPC_LAYERS_SOURCES src/app/wayland_layers.cpp)
+                # viewporter's code is SDL's (its interfaces linked from there): the header alone
+                foreach(xml 3rdparty/wayland-protocols/linux-dmabuf-v1.xml 3rdparty/wayland-protocols/presentation-time.xml
+                            3rdparty/SDL/wayland-protocols/viewporter.xml)
+                    get_filename_component(name ${xml} NAME_WE)
+                    add_custom_command(OUTPUT ${URDPC_WL_GEN}/${name}-client-protocol.h
+                                       COMMAND ${URDPC_WAYLAND_SCANNER} client-header ${CMAKE_CURRENT_SOURCE_DIR}/${xml}
+                                               ${URDPC_WL_GEN}/${name}-client-protocol.h
+                                       DEPENDS ${xml})
+                    list(APPEND URDPC_LAYERS_SOURCES ${URDPC_WL_GEN}/${name}-client-protocol.h)
+                    if(NOT name STREQUAL "viewporter")
+                        add_custom_command(OUTPUT ${URDPC_WL_GEN}/${name}-protocol.c
+                                           COMMAND ${URDPC_WAYLAND_SCANNER} private-code
+                                                   ${CMAKE_CURRENT_SOURCE_DIR}/${xml} ${URDPC_WL_GEN}/${name}-protocol.c
+                                           DEPENDS ${xml})
+                        list(APPEND URDPC_LAYERS_SOURCES ${URDPC_WL_GEN}/${name}-protocol.c)
+                    endif()
+                endforeach()
+                set_source_files_properties(src/app/wayland_layers.cpp PROPERTIES COMPILE_OPTIONS
+                                            -Wno-missing-field-initializers)
+            else()
+                set(URDPC_LAYERS_SOURCES src/app/wayland_layers_none.cpp)
+            endif()
+            list(APPEND URDPC_APP_SOURCES ${URDPC_LAYERS_SOURCES})
         endif()
         if(UNIX)
             # the drawn windows on GTK 3, and WebKitGTK's pages where they cannot be
@@ -331,6 +375,9 @@ if(URDPC_BUILD_APP)
         list(APPEND URDPC_APP_SOURCES src/app/urdpc.manifest)
     endif()
     add_executable(urdpc MACOSX_BUNDLE ${URDPC_APP_SOURCES})
+    if(URDPC_WL_GEN)
+        target_include_directories(urdpc SYSTEM PRIVATE ${URDPC_WL_GEN})
+    endif()
     target_link_libraries(urdpc PRIVATE urdpc_net urdpc_codec urdpc_appcore urdpc_present urdpc_decode
                                         SDL3::SDL3-static Threads::Threads ${CMAKE_DL_LIBS})
     target_compile_options(urdpc PRIVATE ${URDPC_WARNINGS})
@@ -549,12 +596,45 @@ if(URDPC_BUILD_TESTS)
             # NVDEC and VA-API against OpenH264 on the same streams; skipped without their GPUs
             add_executable(test_linux_hw_decoders tests/test_linux_hw_decoders.cpp)
             target_link_libraries(test_linux_hw_decoders PRIVATE urdpc_decode)
+            set_source_files_properties(tests/test_linux_hw_decoders.cpp tests/test_vulkan_draw.cpp PROPERTIES COMPILE_OPTIONS
+                                        -Wno-missing-field-initializers)
             target_include_directories(test_linux_hw_decoders PRIVATE tests)
             target_compile_definitions(test_linux_hw_decoders PRIVATE URDPC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
             add_test(NAME linux_hw_decoders COMMAND test_linux_hw_decoders)
             # a driver may hang in vaSyncSurface (seen with nvidia-vaapi-driver while
             # another process used the GPU): fail instead of blocking ctest
             set_tests_properties(linux_hw_decoders PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+            # AVC444 combined on the Vulkan device (any: llvmpipe too); skipped without Vulkan 1.3
+            add_executable(test_avc444_combine_vulkan tests/test_avc444_combine_vulkan.cpp)
+            target_link_libraries(test_avc444_combine_vulkan PRIVATE urdpc_decode ${CMAKE_DL_LIBS})
+            target_include_directories(test_avc444_combine_vulkan PRIVATE tests)
+            target_compile_options(test_avc444_combine_vulkan PRIVATE ${URDPC_WARNINGS})
+            target_compile_definitions(test_avc444_combine_vulkan PRIVATE URDPC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+            set_source_files_properties(tests/test_avc444_combine_vulkan.cpp PROPERTIES COMPILE_OPTIONS
+                                        -Wno-missing-field-initializers)
+            add_test(NAME avc444_combine_vulkan COMMAND test_avc444_combine_vulkan)
+            set_tests_properties(avc444_combine_vulkan PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+            # what the Vulkan presenter draws, offscreen (llvmpipe does); skipped without Vulkan 1.3
+            add_executable(test_vulkan_draw tests/test_vulkan_draw.cpp src/app/vulkan_draw.cpp)
+            target_link_libraries(test_vulkan_draw PRIVATE urdpc_decode ${CMAKE_DL_LIBS})
+            target_include_directories(test_vulkan_draw PRIVATE tests)
+            target_compile_options(test_vulkan_draw PRIVATE ${URDPC_WARNINGS})
+            add_test(NAME vulkan_draw COMMAND test_vulkan_draw)
+            set_tests_properties(vulkan_draw PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+            # the presenter on a window: refresh clock, screen times, snapshots; skipped without a display
+            add_executable(test_vulkan_presenter tests/test_vulkan_presenter.cpp ${URDPC_LAYERS_SOURCES}
+                                                 src/app/vulkan_presenter.cpp
+                                                 src/app/vulkan_draw.cpp src/app/sdl_presenter.cpp
+                                                 src/app/texture_cache.cpp src/app/picture_texture.cpp
+                                                 src/app/picture_texture_linux.cpp)
+            target_link_libraries(test_vulkan_presenter PRIVATE urdpc_decode SDL3::SDL3-static ${CMAKE_DL_LIBS})
+            target_include_directories(test_vulkan_presenter PRIVATE tests)
+            if(URDPC_WL_GEN)
+                target_include_directories(test_vulkan_presenter SYSTEM PRIVATE ${URDPC_WL_GEN})
+            endif()
+            target_compile_options(test_vulkan_presenter PRIVATE ${URDPC_WARNINGS})
+            add_test(NAME vulkan_presenter COMMAND test_vulkan_presenter ${CMAKE_CURRENT_BINARY_DIR})
+            set_tests_properties(vulkan_presenter PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
         elseif(WIN32)
             # D3D11VA against OpenH264 on the same streams; skipped without a GPU that decodes
             add_executable(test_windows_hw_decoder tests/test_windows_hw_decoder.cpp)

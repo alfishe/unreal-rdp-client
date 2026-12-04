@@ -8,12 +8,16 @@
 //
 // NVDEC's own parser splits the stream; a picture is shown as soon as it is
 // decoded (no display delay: RDP's AVC has no reordering). The picture, NV12
-// in the GPU's memory, is copied into memory as I420 (luma as it is, chroma
-// split while copied) for SdlPresenter and the CPU AVC444 combiner, as the
-// software decoder's.
+// in the GPU's memory, is copied:
+// - while the Vulkan presenter lives on this same GPU (vulkan_pictures.h):
+//   on the GPU into a picture of its device (Kind::Vulkan), whose images
+//   CUDA imports as external memory (once per picture of the pool);
+// - else into memory as I420 (luma as it is, chroma split while copied)
+//   for SdlPresenter and the CPU AVC444 combiner, as the software decoder's.
 #include "app/nvdec_decoder.h"
 
 #include <dlfcn.h>
+#include <unistd.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +36,7 @@
 
 #include "app/frame_pool.h"
 #include "app/nv12.h"
+#include "app/vulkan_pictures.h"
 #include "codec/h264.h"
 
 namespace urdpc {
@@ -44,6 +49,8 @@ struct Cuda
     CuvidFunctions* cv = nullptr;
     CUcontext ctx = nullptr;
     std::string device;
+    CUuuid uuid{};  // matched against the Vulkan device's
+    bool has_uuid = false;
     std::string error;
     // page-locked memory for the copies out of the GPU (twice as fast as
     // into pageable memory); not in the loader's list
@@ -94,6 +101,10 @@ const Cuda& cuda()
             return c;
         }
         c.device = name;
+        if (c.cu->cuDeviceGetUuid_v2)
+            c.has_uuid = c.cu->cuDeviceGetUuid_v2(&c.uuid, dev) == CUDA_SUCCESS;
+        else if (c.cu->cuDeviceGetUuid)
+            c.has_uuid = c.cu->cuDeviceGetUuid(&c.uuid, dev) == CUDA_SUCCESS;
         if (void* lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD)) {  // loaded above
             c.mem_alloc_host = reinterpret_cast<decltype(c.mem_alloc_host)>(dlsym(lib, "cuMemAllocHost_v2"));
             c.mem_free_host = reinterpret_cast<decltype(c.mem_free_host)>(dlsym(lib, "cuMemFreeHost"));
@@ -116,13 +127,53 @@ struct CtxScope
     }
 };
 
+constexpr unsigned kExternalMemoryDedicated = 0x1;  // CUDA_EXTERNAL_MEMORY_DEDICATED
+
+// A Vulkan picture's planes as CUDA sees them: imported once, kept with the
+// picture (vk::Picture::interop) while the pool reuses it.
+struct CudaPlanes
+{
+    const Cuda* c = nullptr;
+    CUexternalMemory mem[2] = {};
+    CUmipmappedArray mip[2] = {};
+    CUarray array[2] = {};
+    ~CudaPlanes()
+    {
+        CtxScope ctx(*c);
+        for (int i = 0; i < 2; i++) {
+            if (mip[i])
+                c->cu->cuMipmappedArrayDestroy(mip[i]);
+            if (mem[i])
+                c->cu->cuDestroyExternalMemory(mem[i]);
+        }
+    }
+};
+
+// whether pictures can go to the Vulkan presenter's device: it lives, it is
+// this GPU, both sides share memory
+const vk::Device* vulkan_target(const Cuda& c)
+{
+    if (!vk::gpu_pictures() || !c.has_uuid || !c.cu->cuImportExternalMemory || !c.cu->cuDestroyExternalMemory ||
+        !c.cu->cuExternalMemoryGetMappedMipmappedArray || !c.cu->cuMipmappedArrayGetLevel ||
+        !c.cu->cuMipmappedArrayDestroy || !c.cu->cuMemcpy2DAsync || !c.cu->cuStreamSynchronize)
+        return nullptr;
+    const vk::Device* d = vk::device_if_made();
+    if (!d || !d->external_fd || std::memcmp(d->uuid, c.uuid.bytes, VK_UUID_SIZE) != 0)
+        return nullptr;
+    return d;
+}
+
 std::atomic<uint64_t> next_nvdec_id{1};
 std::atomic<uint64_t> next_nvdec_serial{1};
 
 class NvdecDecoder final : public VideoDecoder
 {
 public:
-    NvdecDecoder(const Cuda& c, VideoRange range) : c_(c), range_(range) {}
+    NvdecDecoder(const Cuda& c, VideoRange range) : c_(c), range_(range), vk_(vulkan_target(c))
+    {
+        if (vk_)
+            vk_pool_ = std::make_shared<vk::PicturePool>(*vk_, vk::Picture::Format::Nv12, true);
+    }
 
     ~NvdecDecoder() override
     {
@@ -155,7 +206,10 @@ public:
         return true;
     }
 
-    std::string name() const override { return "NVDEC (" + c_.device + ")"; }
+    std::string name() const override
+    {
+        return "NVDEC (" + c_.device + (vk_ ? ", to Vulkan" : "") + ")";
+    }
 
     bool decode(ByteView annexb, DecodedPicture* out) override
     {
@@ -266,6 +320,19 @@ private:
         CUresult r = c_.cv->cuvidMapVideoFrame(decoder_, index, &src, &pitch, &pp);
         if (r != CUDA_SUCCESS)
             return false;
+        if (vk_) {
+            const bool ok = copy_to_vulkan(src, pitch, out);
+            c_.cv->cuvidUnmapVideoFrame(decoder_, src);
+            if (ok)
+                return true;
+            // the device refused (out of memory?): through memory from now on
+            std::fprintf(stderr, "urdpc: NVDEC: pictures to Vulkan failed; through memory\n");
+            vk_ = nullptr;
+            vk_pool_.reset();
+            r = c_.cv->cuvidMapVideoFrame(decoder_, index, &src, &pitch, &pp);
+            if (r != CUDA_SUCCESS)
+                return false;
+        }
         const size_t w = width_, h = height_;
         const size_t cw = (w + 1) / 2, ch = (h + 1) / 2;
         std::shared_ptr<Frame> f = pool_->take(w * h + 2 * cw * ch);
@@ -315,6 +382,79 @@ private:
         return true;
     }
 
+    // CUDA's view of a pool picture's planes, imported the first time
+    CudaPlanes* planes_of(vk::Picture& p)
+    {
+        if (p.interop)
+            return static_cast<CudaPlanes*>(p.interop.get());
+        auto cp = std::make_shared<CudaPlanes>();
+        cp->c = &c_;
+        for (int i = 0; i < 2; i++) {
+            VkMemoryGetFdInfoKHR gi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+            gi.memory = p.mem[i];
+            gi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+            int fd = -1;
+            if (vk_->vkGetMemoryFdKHR(vk_->dev, &gi, &fd) != VK_SUCCESS)
+                return nullptr;
+            CUDA_EXTERNAL_MEMORY_HANDLE_DESC hd{};
+            hd.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD;
+            hd.handle.fd = fd;  // CUDA's once imported
+            hd.size = p.size[i];
+            hd.flags = kExternalMemoryDedicated;
+            if (c_.cu->cuImportExternalMemory(&cp->mem[i], &hd) != CUDA_SUCCESS) {
+                ::close(fd);
+                return nullptr;
+            }
+            CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC md{};
+            md.arrayDesc.Width = i ? (p.width + 1) / 2 : p.width;
+            md.arrayDesc.Height = i ? (p.height + 1) / 2 : p.height;
+            md.arrayDesc.Format = CU_AD_FORMAT_UNSIGNED_INT8;
+            md.arrayDesc.NumChannels = i ? 2 : 1;
+            md.numLevels = 1;
+            if (c_.cu->cuExternalMemoryGetMappedMipmappedArray(&cp->mip[i], cp->mem[i], &md) != CUDA_SUCCESS ||
+                c_.cu->cuMipmappedArrayGetLevel(&cp->array[i], cp->mip[i], 0) != CUDA_SUCCESS)
+                return nullptr;
+        }
+        p.interop = cp;
+        return cp.get();
+    }
+
+    // the mapped NV12 picture copied into a Vulkan picture by the GPU
+    bool copy_to_vulkan(CUdeviceptr src, unsigned pitch, DecodedPicture* out)
+    {
+        std::shared_ptr<vk::Picture> p = vk_pool_->take(width_, height_);
+        CudaPlanes* cp = p ? planes_of(*p) : nullptr;
+        if (!cp)
+            return false;
+        const size_t w = width_, h = height_, cw = (w + 1) / 2, ch = (h + 1) / 2;
+        CUDA_MEMCPY2D m{};
+        m.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+        m.srcDevice = src;
+        m.srcPitch = pitch;
+        m.dstMemoryType = CU_MEMORYTYPE_ARRAY;
+        m.dstArray = cp->array[0];
+        m.WidthInBytes = w;
+        m.Height = h;
+        CUresult r = c_.cu->cuMemcpy2DAsync(&m, nullptr);
+        if (r == CUDA_SUCCESS) {
+            m.srcDevice = src + static_cast<CUdeviceptr>(pitch) * ((h + 1) & ~size_t{1});
+            m.dstArray = cp->array[1];
+            m.WidthInBytes = 2 * cw;
+            m.Height = ch;
+            r = c_.cu->cuMemcpy2DAsync(&m, nullptr);
+        }
+        // done before the picture is handed over (and the frame unmapped)
+        if (r == CUDA_SUCCESS)
+            r = c_.cu->cuStreamSynchronize(nullptr);
+        if (r != CUDA_SUCCESS) {
+            std::fprintf(stderr, "urdpc: NVDEC: cannot copy the picture to Vulkan (%s)\n", cu_error(c_, r).c_str());
+            return false;
+        }
+        const bool full = range_ == VideoRange::Auto ? tagged_full_.value_or(true) : range_ == VideoRange::Full;
+        *out = vk::decoded(std::move(p), static_cast<uint32_t>(w), static_cast<uint32_t>(h), id_, full, bt601_);
+        return true;
+    }
+
     // the chroma's way out of the GPU: page-locked if the driver gives it
     uint8_t* staging(size_t bytes)
     {
@@ -349,6 +489,8 @@ private:
     void* staging_ = nullptr;
     size_t staging_bytes_ = 0;
     std::shared_ptr<FramePool> pool_ = std::make_shared<FramePool>();
+    const vk::Device* vk_ = nullptr;  // pictures to Vulkan
+    std::shared_ptr<vk::PicturePool> vk_pool_;
 };
 
 }  // namespace

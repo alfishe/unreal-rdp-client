@@ -19,6 +19,8 @@
 #include "app/avc444_combiner.h"
 #if defined(_WIN32)
 #include "app/d3d11_device.h"
+#elif defined(__linux__)
+#include "app/vulkan_pictures.h"
 #endif
 #include "present/yuv_convert.h"
 
@@ -168,6 +170,11 @@ public:
         // the hardware decoder's views on the GPU (the D3D11 presenter's),
         // read back: the GPU combiner does without
         const DecodedPicture main_mem = d3d11::in_memory(main), aux_mem = d3d11::in_memory(aux);
+        const PlanarPicture* m = main_mem.planar();
+        const PlanarPicture* a = aux_mem.planar();
+#elif defined(__linux__)
+        // the same for the Vulkan presenter's (when the GPU combiner is off)
+        const DecodedPicture main_mem = vk::in_memory(main), aux_mem = vk::in_memory(aux);
         const PlanarPicture* m = main_mem.planar();
         const PlanarPicture* a = aux_mem.planar();
 #else

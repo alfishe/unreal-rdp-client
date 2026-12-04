@@ -21,7 +21,7 @@ view needed), and sound from Windows hosts.
 | Platform | State |
 |---|---|
 | macOS | Complete: its own AppKit window and UI loop (an SDL3 build as well), VideoToolbox decoding, presentation on the display's refresh through Metal / Core Animation straight from the decoder's surfaces, AVC444 combined on the GPU, login form and connection manager drawn natively as the web pages look (Core Graphics, light and dark themes; no web view), clipboard, sound. |
-| Linux | SDL3 (X11 and Wayland), presentation through SDL's renderer. NVDEC or VA-API decoding (loaded at run time), else software. Login form and connection manager drawn natively as the web pages look (GTK 3 and cairo, loaded at run time; Adwaita light and dark, overlay scrollbars), the WebKitGTK pages where GTK 3 is missing; clipboard, sound. |
+| Linux | SDL3 (X11 and Wayland), presentation through a Vulkan swap chain (the loader opened at run time; SDL's renderer where there is no Vulkan). NVDEC or VA-API decoding (loaded at run time), else software. Login form and connection manager drawn natively as the web pages look (GTK 3 and cairo, loaded at run time; Adwaita light and dark, overlay scrollbars), the WebKitGTK pages where GTK 3 is missing; clipboard, sound. |
 | Windows | SDL3 window; D3D11VA decoding (any GPU), else software; presentation on the display's refresh through D3D11 or DirectComposition layers straight from the decoder's textures, AVC444 combined on the GPU; login form and connection manager drawn natively as the web pages look (Direct2D, light and dark themes, any scale; no web view); clipboard, sound. Windows 10 and Server 2016 on (static C runtime, no redistributable). |
 
 Servers: unreal-rdp, FreeRDP's server in AVC mode, and Windows hosts

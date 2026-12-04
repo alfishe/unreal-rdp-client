@@ -21,7 +21,7 @@ toggles full screen.
 | `--no-resize` | | Never ask the server to change the desktop size; always scale. |
 | `--no-vsync` | | Present at once, not in step with the display refresh (tearing). |
 | `--no-present-pace` | | With vsync, present every picture as it comes, even faster than the display refresh (blocks input meanwhile). |
-| `--presenter MODE` | native | `native`: the platform's best way. `layers`: hand pictures to the system compositor as they are (macOS: Core Animation). `render`: draw them with the GPU (macOS: Metal). `sdl`: SDL's renderer. |
+| `--presenter MODE` | native | `native`: the platform's best way. `layers`: hand pictures to the system compositor as they are (macOS: Core Animation; Windows: DirectComposition; Linux: Wayland subsurfaces, only when asked). `render`: draw them with the GPU (macOS: Metal; Windows: D3D11; Linux: Vulkan). `sdl`: SDL's renderer. |
 | `--refresh HZ` | auto | The refresh rate asked for the server's monitor, 1 to 999, or `auto` for this display's rate (unreal-rdp servers). |
 | `--video-range R` | auto | How to read the video's values: `auto` (the stream's tag; full without one), `full`, `limited`. |
 
@@ -96,6 +96,9 @@ The configuration directory (`CONFIG_DIR`) is `$URDPC_CONFIG_DIR`, else:
 | `URDPC_NO_VAAPI=1` | Linux: do not use VA-API. |
 | `URDPC_VA_DEVICE=PATH` | Linux: the VA-API render node (default: the first one that decodes H.264). |
 | `URDPC_VA_NO_DERIVE=1` | Linux: copy VA-API pictures on the GPU instead of mapping them. |
+| `URDPC_NO_VULKAN_PRESENTER=1` | Linux: present through SDL's renderer instead of Vulkan. |
+| `URDPC_NO_VULKAN_COMBINER=1` | Linux: combine AVC444's two views on the CPU instead of with Vulkan. |
+| `URDPC_VK_DEVICE=NAME` | Linux: the Vulkan GPU whose name contains NAME (default: a discrete one first). |
 | `URDPC_NO_LAVC=1` | Software decoding with OpenH264 instead of FFmpeg's decoder. |
 | `URDPC_LAVC_LIB=PATH` | Where `urdpc-lavc` is (default: next to the executable, or in the bundle's `Contents/Frameworks`). |
 | `URDPC_LAVC_THREADS=N` | Threads of FFmpeg's decoder (default: one per core, at most 8). |

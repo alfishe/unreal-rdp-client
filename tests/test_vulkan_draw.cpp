@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// What the Linux presenter draws (app/vulkan_draw.h), offscreen: pictures of
+// every kind it takes (I420 in memory, B G R A) must come out as the CPU
+// converts them (present/yuv_convert.h): the picture's matrix and range, the
+// chroma sampled bilinearly between its samples where H.264 sites them (left
+// with the even columns, centred between the rows). Both ranges, both
+// matrices, desktop-like content with sharp coloured edges. Then placement:
+// letterboxing, a cropped picture, several layers, scaling. Pictures on the
+// device (the hardware decoders' and the GPU combiner's, Kind::Vulkan: NV12
+// and B G R A images, app/vulkan_pictures.h) drawn as they are, and read
+// back into memory as they were written. Any Vulkan 1.3
+// device does (a software one too: llvmpipe); exits 77 where there is none.
+#include "app/vulkan_draw.h"
+#include "app/vulkan_pictures.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <thread>
+
+#include "check.h"
+#include "vulkan_upload.h"
+#include "present/yuv_convert.h"
+
+using namespace urdpc;
+
+namespace {
+
+const vk::Device* dev = nullptr;
+std::unique_ptr<VulkanDraw> drawer;
+// GPUs filter exactly enough to be within rounding (0.5-0.6 seen on Intel
+// and NVIDIA); llvmpipe's coarse bilinear weights between chroma samples
+// make up to about 2 levels
+float tolerance = 1.5f;
+
+struct Yuv
+{
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> y, u, v;  // I420, tight
+    uint32_t cw() const { return (w + 1) / 2; }
+    uint32_t ch() const { return (h + 1) / 2; }
+};
+
+// desktop-like: flat areas, coloured edges, a gradient, noise
+Yuv test_yuv(uint32_t w, uint32_t h, uint32_t seed)
+{
+    Yuv p;
+    p.w = w, p.h = h;
+    p.y.resize(static_cast<size_t>(w) * h);
+    p.u.resize(static_cast<size_t>(p.cw()) * p.ch());
+    p.v.resize(p.u.size());
+    uint32_t r = seed;
+    auto rnd = [&] { return (r = r * 1103515245u + 12345u) >> 16; };
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++)
+            p.y[static_cast<size_t>(y) * w + x] =
+                static_cast<uint8_t>(x < w / 3 ? 16 + (x * 7 + y * 3) % 220 : x < 2 * w / 3 ? (y & 4 ? 235 : 16) : rnd() & 255);
+    for (uint32_t y = 0; y < p.ch(); y++)
+        for (uint32_t x = 0; x < p.cw(); x++) {
+            const size_t i = static_cast<size_t>(y) * p.cw() + x;
+            const bool left = x < p.cw() / 2;
+            p.u[i] = static_cast<uint8_t>(left ? (x * 37 + y * 11) & 255 : (y & 2 ? 40 : 220));
+            p.v[i] = static_cast<uint8_t>(left ? (x * 13 + y * 29) & 255 : (x & 1 ? 200 : 60));
+        }
+    return p;
+}
+
+// the CPU's R'G'B' of pixel (x, y)
+void reference(const Yuv& p, bool bt601, bool full, uint32_t x, uint32_t y, float rgb[3])
+{
+    // chroma sample i sits at luma column 2i (left), row 2j + 0.5 (centred)
+    const float fx = static_cast<float>(x) / 2;
+    const float fy = (static_cast<float>(y) + 0.5f) / 2 - 0.5f;
+    auto sample = [&](const std::vector<uint8_t>& plane) {
+        const float cx = std::clamp(fx, 0.0f, static_cast<float>(p.cw() - 1));
+        const float cy = std::clamp(fy, 0.0f, static_cast<float>(p.ch() - 1));
+        const uint32_t x0 = static_cast<uint32_t>(cx), y0 = static_cast<uint32_t>(cy);
+        const uint32_t x1 = std::min(x0 + 1, p.cw() - 1), y1 = std::min(y0 + 1, p.ch() - 1);
+        const float ax = cx - static_cast<float>(x0), ay = cy - static_cast<float>(y0);
+        auto at = [&](uint32_t a, uint32_t b) { return static_cast<float>(plane[static_cast<size_t>(b) * p.cw() + a]); };
+        return ((at(x0, y0) * (1 - ax) + at(x1, y0) * ax) * (1 - ay) + (at(x0, y1) * (1 - ax) + at(x1, y1) * ax) * ay) /
+               255;
+    };
+    const YuvConvert c = YuvConvert::make(bt601, full);
+    const float v[3] = {p.y[static_cast<size_t>(y) * p.w + x] / 255.0f + c.offset[0], sample(p.u) + c.offset[1],
+                        sample(p.v) + c.offset[2]};
+    for (int i = 0; i < 3; i++)
+        rgb[i] = std::clamp(c.m[0][i] * v[0] + c.m[1][i] * v[1] + c.m[2][i] * v[2], 0.0f, 1.0f) * 255;
+}
+
+struct Frame : PlanarPicture
+{
+    Yuv yuv;
+};
+
+DecodedPicture i420_picture(const Yuv& p, bool bt601, bool full, uint64_t surface)
+{
+    static uint64_t serial = 1;
+    auto f = std::make_shared<Frame>();
+    f->yuv = p;
+    f->plane[0] = f->yuv.y.data(), f->plane[1] = f->yuv.u.data(), f->plane[2] = f->yuv.v.data();
+    f->stride[0] = static_cast<int>(p.w);
+    f->stride[1] = f->stride[2] = static_cast<int>(p.cw());
+    f->serial = serial++;
+    DecodedPicture d;
+    d.kind = DecodedPicture::Kind::I420;
+    d.handle = std::static_pointer_cast<void>(std::static_pointer_cast<PlanarPicture>(f));
+    d.width = p.w, d.height = p.h, d.surface = surface, d.bt601 = bt601, d.full_range = full;
+    return d;
+}
+
+// I420 in planes larger than the picture (tw x th, as a decoder's padded
+// buffers), the rest `padding`
+DecodedPicture padded_picture(const Yuv& p, bool bt601, bool full, uint32_t tw, uint32_t th, uint8_t padding = 0)
+{
+    Yuv big;
+    big.w = tw, big.h = th;
+    big.y.assign(static_cast<size_t>(tw) * th, padding);
+    big.u.assign(static_cast<size_t>(big.cw()) * big.ch(), padding);
+    big.v = big.u;
+    for (uint32_t y = 0; y < p.h; y++)
+        std::memcpy(&big.y[static_cast<size_t>(y) * tw], &p.y[static_cast<size_t>(y) * p.w], p.w);
+    for (uint32_t y = 0; y < p.ch(); y++) {
+        std::memcpy(&big.u[static_cast<size_t>(y) * big.cw()], &p.u[static_cast<size_t>(y) * p.cw()], p.cw());
+        std::memcpy(&big.v[static_cast<size_t>(y) * big.cw()], &p.v[static_cast<size_t>(y) * p.cw()], p.cw());
+    }
+    static uint64_t surface = 1000;
+    return i420_picture(big, bt601, full, surface++);
+}
+
+void upload(vk::Picture& pic, int plane, const std::vector<uint8_t>& bytes, uint32_t w, uint32_t h)
+{
+    vktest::upload(*dev, pic, plane, bytes, w, h);
+}
+
+std::shared_ptr<vk::PicturePool> bgra_pool;
+
+// p in a device picture of tw x th (NV12, as a decoder's), the rest `padding`
+DecodedPicture vulkan_picture(const Yuv& p, bool bt601, bool full, uint32_t tw, uint32_t th, uint8_t padding)
+{
+    static std::map<uint64_t, std::shared_ptr<vk::PicturePool>> pools;
+    static uint64_t surface = 5000;
+    DecodedPicture like;
+    like.surface = surface++, like.full_range = full, like.bt601 = bt601;
+    const uint8_t* const planes[3] = {p.y.data(), p.u.data(), p.v.data()};
+    return vktest::nv12_on_device(*dev, pools, planes, p.w, p.h, tw, th, padding, like);
+}
+
+struct Rgb : RgbPicture
+{
+    std::vector<uint8_t> bytes;
+};
+
+DecodedPicture rgb_picture(uint32_t w, uint32_t h, std::vector<uint8_t>* bgra)
+{
+    auto f = std::make_shared<Rgb>();
+    f->bytes.resize(static_cast<size_t>(w) * h * 4);
+    for (size_t i = 0; i < f->bytes.size(); i++)
+        f->bytes[i] = static_cast<uint8_t>(i * 97 % 251);
+    *bgra = f->bytes;
+    f->data = f->bytes.data();
+    f->stride = static_cast<int>(w * 4);
+    f->serial = 1;
+    DecodedPicture d;
+    d.kind = DecodedPicture::Kind::Rgb;
+    d.handle = std::static_pointer_cast<void>(std::static_pointer_cast<RgbPicture>(f));
+    d.width = w, d.height = h, d.surface = 99;
+    return d;
+}
+
+// B G R A pixels of a w x h draw
+struct Image
+{
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> px;
+    const uint8_t* at(uint32_t x, uint32_t y) const { return &px[(static_cast<size_t>(y) * w + x) * 4]; }
+};
+
+Image render(const std::vector<Layer>& layers, uint32_t w, uint32_t h, const Viewport& vp)
+{
+    Image img;
+    img.w = w, img.h = h;
+    CHECK(drawer->draw_to_memory(w, h, layers, vp, &img.px));
+    img.px.resize(static_cast<size_t>(w) * h * 4);
+    return img;
+}
+
+Layer layer(const DecodedPicture& p, int32_t x, int32_t y, uint32_t w, uint32_t h)
+{
+    Layer l;
+    l.picture = p;
+    // the part shown: all of a picture; of a padded one the size it is drawn
+    // at (1:1 where it is used)
+    l.src_width = std::min(p.width, w), l.src_height = std::min(p.height, h);
+    l.x = x, l.y = y, l.width = w, l.height = h;
+    return l;
+}
+
+// the largest difference from the reference over a picture drawn 1:1 at (ox, oy)
+float worst(const Image& img, const Yuv& p, bool bt601, bool full, uint32_t ox = 0, uint32_t oy = 0)
+{
+    float d = 0;
+    for (uint32_t y = 0; y < p.h; y++)
+        for (uint32_t x = 0; x < p.w; x++) {
+            float want[3];
+            reference(p, bt601, full, x, y, want);
+            const uint8_t* got = img.at(ox + x, oy + y);  // B G R
+            for (int i = 0; i < 3; i++)
+                d = std::max(d, std::fabs(static_cast<float>(got[2 - i]) - want[i]));
+            if (got[3] != 255)
+                d = 999;
+        }
+    return d;
+}
+
+void test_conversion()
+{
+    const Yuv p = test_yuv(70, 46, 7);
+    for (const bool bt601 : {false, true})
+        for (const bool full : {false, true}) {
+            const Viewport vp = Viewport::fit(p.w, p.h, p.w, p.h, false);
+            const Image a = render({layer(i420_picture(p, bt601, full, 1), 0, 0, p.w, p.h)}, p.w, p.h, vp);
+            const Image b = render({layer(padded_picture(p, bt601, full, 80, 50, 255), 0, 0, p.w, p.h)}, p.w, p.h, vp);
+            const float da = worst(a, p, bt601, full), db = worst(b, p, bt601, full);
+            std::printf("%s %s range: I420 %.2f, padded %.2f from the reference\n", bt601 ? "BT.601" : "BT.709",
+                        full ? "full" : "limited", da, db);
+            CHECK(da <= tolerance && db <= tolerance);
+        }
+    // B G R A as it is
+    std::vector<uint8_t> want;
+    const DecodedPicture r = rgb_picture(33, 21, &want);
+    const Image img = render({layer(r, 0, 0, 33, 21)}, 33, 21, Viewport::fit(33, 21, 33, 21, false));
+    bool same = true;
+    for (size_t i = 0; i < want.size(); i += 4)
+        same = same && img.px[i] == want[i] && img.px[i + 1] == want[i + 1] && img.px[i + 2] == want[i + 2] &&
+               img.px[i + 3] == 255;
+    CHECK(same);
+}
+
+void test_placement()
+{
+    const Yuv p = test_yuv(32, 24, 3);
+    // letterboxed: a 32x24 desktop in 64x64 is scaled 2x, bars above and below
+    const Viewport vp = Viewport::fit(32, 24, 64, 64, false);
+    const Image img = render({layer(i420_picture(p, false, true, 2), 0, 0, 32, 24)}, 64, 64, vp);
+    for (uint32_t y : {0u, 7u, 56u, 63u})
+        for (uint32_t x : {0u, 31u, 63u})
+            CHECK(img.at(x, y)[0] == 0 && img.at(x, y)[1] == 0 && img.at(x, y)[2] == 0 && img.at(x, y)[3] == 255);
+    // the scaled picture: output (33, 10) samples the source at (16.75, 1.25),
+    // inside a dark stripe (rows 0..3 of the middle third): near pixel (16, 1)
+    float want[3];
+    reference(p, false, true, 16, 1, want);
+    CHECK(std::fabs(img.at(33, 10)[1] - want[1]) <= 40);
+    // and (33, 18) samples (16.75, 5.25), a bright stripe (rows 4..7)
+    reference(p, false, true, 16, 5, want);
+    CHECK(std::fabs(img.at(33, 18)[1] - want[1]) <= 40);
+    // a cropped picture (shown 40x30 of an 80x50 texture) at (5, 7) among other layers, 1:1
+    const Yuv q = test_yuv(40, 30, 11);
+    Layer cropped = layer(padded_picture(q, true, false, 80, 50, 255), 5, 7, 40, 30);
+    std::vector<uint8_t> bgra;
+    const Layer below = layer(rgb_picture(64, 48, &bgra), 0, 0, 64, 48);
+    const Image two = render({below, cropped}, 64, 48, Viewport::fit(64, 48, 64, 48, false));
+    CHECK(worst(two, q, true, false, 5, 7) <= tolerance);
+    // around it the layer below
+    CHECK(two.at(2, 2)[0] == bgra[(2 * 64 + 2) * 4] && two.at(50, 40)[1] == bgra[(40 * 64 + 50) * 4 + 1]);
+    // the planes are wider than the picture: only the picture is shown
+    // (src_width over the texture's width), nothing of the padding
+    CHECK(two.at(46, 20)[0] == bgra[(20 * 64 + 46) * 4]);
+    // stretched: all of the target, no bars
+    const Image s = render({layer(i420_picture(p, false, true, 2), 0, 0, 32, 24)}, 64, 30,
+                           Viewport::fit(32, 24, 64, 30, true));
+    CHECK(s.at(0, 0)[3] == 255 && !(s.at(63, 29)[0] == 0 && s.at(63, 29)[1] == 0 && s.at(63, 29)[2] == 0));
+    // a kind it does not take: left out, counted
+    const uint64_t skipped = drawer->skipped();
+    DecodedPicture odd;
+    odd.kind = DecodedPicture::Kind::CVPixelBuffer;
+    odd.handle = std::make_shared<int>(1);
+    odd.width = odd.height = 4;
+    render({layer(odd, 0, 0, 4, 4)}, 8, 8, Viewport::fit(4, 4, 8, 8, false));
+    CHECK_EQ(drawer->skipped(), skipped + 1);
+}
+
+// a picture scaled up, at a layer position in a letterboxed viewport: just
+// its rectangle, and the texture's padding beyond the picture (the decoder's
+// textures are larger) never blends into its edges
+void test_scaled_layer()
+{
+    Yuv flat;
+    flat.w = flat.h = 16;
+    flat.y.assign(256, 100);
+    flat.u.assign(64, 90);
+    flat.v.assign(64, 170);
+    // desktop 64x48 in 160x96: 2x, bars of 16 left and right
+    const Viewport vp = Viewport::fit(64, 48, 160, 96, false);
+    const Image img = render({layer(padded_picture(flat, false, false, 32, 32, 255), 8, 8, 16, 16)}, 160, 96, vp);
+    float want[3];
+    reference(flat, false, false, 0, 0, want);
+    float d = 0;
+    for (uint32_t y = 16; y < 48; y++)
+        for (uint32_t x = 32; x < 64; x++)
+            for (int i = 0; i < 3; i++)
+                d = std::max(d, std::fabs(static_cast<float>(img.at(x, y)[2 - i]) - want[i]));
+    std::printf("scaled layer: %.2f from the flat colour\n", d);
+    CHECK(d <= tolerance);
+    // outside its rectangle nothing of it
+    for (const auto& [x, y] : {std::pair{30u, 20u}, {65u, 20u}, {40u, 14u}, {40u, 49u}})
+        CHECK(img.at(x, y)[1] == 0);
+}
+
+// a picture in memory shown again is not loaded again; a new one is
+void test_reload()
+{
+    const Yuv a = test_yuv(16, 16, 1), b = test_yuv(16, 16, 2);
+    const Viewport vp = Viewport::fit(16, 16, 16, 16, false);
+    const DecodedPicture pa = i420_picture(a, false, true, 5);
+    CHECK(worst(render({layer(pa, 0, 0, 16, 16)}, 16, 16, vp), a, false, true) <= tolerance);
+    CHECK(worst(render({layer(pa, 0, 0, 16, 16)}, 16, 16, vp), a, false, true) <= tolerance);
+    // the same surface, the next picture
+    CHECK(worst(render({layer(i420_picture(b, false, true, 5), 0, 0, 16, 16)}, 16, 16, vp), b, false, true) <= tolerance);
+}
+
+}  // namespace
+
+// the decoders' NV12 and the combiner's B G R A on the device: drawn as
+// the same pictures in memory are, read back as written
+// The decoders' and the combiner's work never waits behind a present: where
+// the queue family has a second queue it goes there, so a held presenter queue
+// (vkQueuePresentKHR under queue_mx blocks for up to a refresh, far longer
+// presenting to an X server on another GPU) must not stall it.
+void test_work_queue()
+{
+    CHECK(dev->work_queue != VK_NULL_HANDLE);
+    if (!dev->separate_work) {
+        std::printf("  work queue: the presenter's (family has one queue)\n");
+        CHECK(dev->work_queue == dev->queue);
+        return;
+    }
+    CHECK(dev->work_queue != dev->queue);
+    std::atomic<int> done{0};
+    std::thread t;
+    {
+        std::lock_guard held(dev->queue_mx);
+        t = std::thread([&] {
+            vk::OneShot shot(*dev);
+            done = shot.run([](VkCommandBuffer) {}) ? 1 : 2;
+        });
+        for (int i = 0; i < 200 && !done; i++)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::printf("  work queue: separate, ran while the present queue was held: %s\n",
+                    done == 1 ? "yes" : "no");
+        CHECK(done == 1);
+    }
+    t.join();
+}
+
+void test_vulkan_pictures()
+{
+    bgra_pool = std::make_shared<vk::PicturePool>(*dev, vk::Picture::Format::Bgra, false);
+    for (bool full : {false, true})
+        for (bool bt601 : {false, true}) {
+            const Yuv p = test_yuv(53, 37, full * 2 + bt601);
+            const Viewport vp = Viewport::fit(p.w, p.h, p.w, p.h, false);
+            const DecodedPicture v = vulkan_picture(p, bt601, full, 64, 48, 255);
+            const float e = worst(render({layer(v, 0, 0, p.w, p.h)}, p.w, p.h, vp), p, bt601, full);
+            std::printf("  device NV12 full %d bt601 %d: worst %.2f\n", full, bt601, e);
+            CHECK(e <= tolerance);
+            // read back: the picture's I420, tight
+            const DecodedPicture m = vk::in_memory(v);
+            const PlanarPicture* pp = m.planar();
+            CHECK(m.kind == DecodedPicture::Kind::I420 && pp && m.width == p.w && m.height == p.h);
+            bool same = pp != nullptr;
+            for (uint32_t y = 0; same && y < p.h; y++)
+                same = std::memcmp(pp->plane[0] + static_cast<size_t>(y) * pp->stride[0],
+                                   &p.y[static_cast<size_t>(y) * p.w], p.w) == 0;
+            for (uint32_t y = 0; same && y < p.ch(); y++)
+                same = std::memcmp(pp->plane[1] + static_cast<size_t>(y) * pp->stride[1],
+                                   &p.u[static_cast<size_t>(y) * p.cw()], p.cw()) == 0 &&
+                       std::memcmp(pp->plane[2] + static_cast<size_t>(y) * pp->stride[2],
+                                   &p.v[static_cast<size_t>(y) * p.cw()], p.cw()) == 0;
+            CHECK(same);
+        }
+    // B G R A: drawn as the same bytes in memory, read back as they are
+    std::vector<uint8_t> bgra;
+    const DecodedPicture r = rgb_picture(33, 21, &bgra);
+    std::shared_ptr<vk::Picture> pic = bgra_pool->take(40, 24);
+    CHECK(pic != nullptr);
+    if (!pic)
+        return;
+    vk::Picture* const first = pic.get();
+    {
+        std::vector<uint8_t> padded(static_cast<size_t>(40) * 24 * 4, 255);
+        for (uint32_t y = 0; y < 21; y++)
+            std::memcpy(&padded[static_cast<size_t>(y) * 40 * 4], &bgra[static_cast<size_t>(y) * 33 * 4], 33 * 4);
+        upload(*pic, 0, padded, 40, 24);
+        const DecodedPicture v = vk::decoded(pic, 33, 21, 6000, true, false);
+        const Viewport vp = Viewport::fit(33, 21, 33, 21, false);
+        const Image a = render({layer(r, 0, 0, 33, 21)}, 33, 21, vp);
+        const Image b = render({layer(v, 0, 0, 33, 21)}, 33, 21, vp);
+        CHECK(a.px == b.px);
+        const DecodedPicture m = vk::in_memory(v);
+        const RgbPicture* rp = m.rgb();
+        CHECK(m.kind == DecodedPicture::Kind::Rgb && rp && rp->stride == 33 * 4 &&
+              std::memcmp(rp->data, bgra.data(), bgra.size()) == 0);
+    }
+    // a picture back in its pool (once the drawer's frame that showed it is
+    // done) is handed out again
+    pic.reset();
+    render({layer(r, 0, 0, 33, 21)}, 33, 21, Viewport::fit(33, 21, 33, 21, false));
+    std::shared_ptr<vk::Picture> again = bgra_pool->take(40, 24);
+    CHECK(again.get() == first);
+}
+
+int main()
+{
+    std::string err;
+    if (!vk::instance({}, &err) || !(dev = vk::device(VK_NULL_HANDLE, &err))) {
+        std::printf("%s: skipped\n", err.c_str());
+        return 77;
+    }
+    drawer = VulkanDraw::make(*dev, VK_FORMAT_B8G8R8A8_UNORM, &err);
+    CHECK(drawer != nullptr);
+    if (!drawer) {
+        std::printf("%s\n", err.c_str());
+        return test::result();
+    }
+    std::printf("%s\n", dev->name.c_str());
+    if (dev->software)
+        tolerance = 2.5f;
+    test_conversion();
+    test_placement();
+    test_scaled_layer();
+    test_reload();
+    test_vulkan_pictures();
+    test_work_queue();
+    drawer.reset();
+    bgra_pool.reset();
+    return test::result();
+}

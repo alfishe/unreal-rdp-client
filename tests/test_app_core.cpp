@@ -46,6 +46,7 @@
 #include "app/sdl_hints.h"
 #include "app/latency_probe.h"
 #include "app/present_pacer.h"
+#include "app/refresh_clock.h"
 #include "app/texture_cache.h"
 #include "check.h"
 
@@ -695,6 +696,34 @@ void test_cadence()
     s = c.take(200 * kMs);
     CHECK_EQ(s.intervals, 2u);
     CHECK_EQ(s.max_ns, kFrame);
+}
+
+// the presenter's refresh clock (app/refresh_clock.h): a period after the
+// previous due time, on the screen's phase when one comes, never two ticks
+// within half a period
+void test_refresh_clock()
+{
+    const int64_t T = 16'666'667;  // 60 Hz
+    // the first tick: a period from now
+    CHECK(next_tick_due(0, 0, 1000, 0, T) == 1000 + T);
+    // on time: a period after the previous due time, not after the wake-up
+    CHECK(next_tick_due(1000, 1000 + 300'000, 1000 + 400'000, 0, T) == 1000 + T);
+    // after a stall longer than a period: from now
+    CHECK(next_tick_due(1000, 1000, 1000 + 3 * T, 0, T) == 1000 + 4 * T);
+    // the wake-up late by 0.7 of a period (the thread not run): the next due
+    // time would be 0.3 of a period after it, two ticks for one refresh; the
+    // one after instead
+    const int64_t late = 1000 + T * 7 / 10;
+    const int64_t d = next_tick_due(1000, late, late + 10'000, 0, T);
+    CHECK(d - late >= T / 2);
+    CHECK(d == 1000 + 2 * T);  // still on the old due times' phase
+    // late by less than half a period: kept
+    CHECK(next_tick_due(1000, 1000 + T / 3, 1000 + T / 3, 0, T) == 1000 + T);
+    // a phase: the next refresh after now on it
+    CHECK(next_tick_due(1000, 1000, 1000 + 100, 500, T) == 500 + T);
+    // the phase moved back a little: not right after the last tick
+    // (its next refresh 1 ms after the last tick): the one after
+    CHECK(next_tick_due(1000, 1000, 1000 + 100, 1000 - T + 1'000'000, T) == 1000 + 1'000'000 + T);
 }
 
 void test_present_pacer()
@@ -1596,6 +1625,7 @@ int main(int argc, char** argv)
     test_quit_signals();
     test_latency_probe();
     test_present_pacer();
+    test_refresh_clock();
     test_cadence();
     test_options();
     test_quality_offer();
