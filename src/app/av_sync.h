@@ -24,6 +24,11 @@ uint32_t day_add(uint32_t t, int64_t ms);
 // [MS-RDPEGFX] 2.2.2.11: hours:minutes:seconds:ms packed -> ms of the day
 uint32_t gfx_timestamp_to_day_ms(uint32_t ts);
 
+// The server time heard at screen_ns (steady clock), `clock` being the one
+// heard at now_ns: the `timed` policy picks the picture for a refresh by the
+// sound heard when that refresh reaches the screen.
+std::optional<uint32_t> clock_at(std::optional<uint32_t> clock, int64_t now_ns, int64_t screen_ns);
+
 // Which server time is heard now.
 class AudioClock
 {
@@ -81,7 +86,14 @@ public:
     explicit FrameScheduler(Config c) : cfg_(c) {}
     // frames: timestamps (ms of day) of the waiting pictures, oldest first;
     // clock: the server time heard now, nullopt without sound.
-    Decision decide(const std::vector<std::optional<uint32_t>>& frames, std::optional<uint32_t> clock) const;
+    Decision decide(const std::vector<std::optional<uint32_t>>& frames, std::optional<uint32_t> clock) const
+    {
+        return decide(frames, clock, cfg_.lead_ms);
+    }
+    // the same with another lead: half a refresh when the clock is the
+    // refresh's own (clock_at), the refresh shows the picture nearest to it
+    Decision decide(const std::vector<std::optional<uint32_t>>& frames, std::optional<uint32_t> clock,
+                    int32_t lead_ms) const;
 
 private:
     Config cfg_;

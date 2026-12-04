@@ -29,6 +29,13 @@ uint32_t gfx_timestamp_to_day_ms(uint32_t ts)
     return (((h * 60 + m) * 60 + s) * 1000 + ms) % kDayMs;
 }
 
+std::optional<uint32_t> clock_at(std::optional<uint32_t> clock, int64_t now_ns, int64_t screen_ns)
+{
+    if (!clock)
+        return std::nullopt;
+    return day_add(*clock, std::llround(static_cast<double>(screen_ns - now_ns) / 1e6));
+}
+
 void AudioClock::queued(std::optional<uint32_t> ts, uint32_t frames, uint32_t rate)
 {
     if (!frames || !rate)
@@ -88,7 +95,7 @@ void AudioClock::reset()
 }
 
 FrameScheduler::Decision FrameScheduler::decide(const std::vector<std::optional<uint32_t>>& frames,
-                                                std::optional<uint32_t> clock) const
+                                                std::optional<uint32_t> clock, int32_t lead_ms) const
 {
     Decision d;
     if (frames.empty())
@@ -107,12 +114,12 @@ FrameScheduler::Decision FrameScheduler::decide(const std::vector<std::optional<
             continue;
         }
         const int32_t ahead = day_diff(*clock, *ts);
-        if (ahead <= cfg_.lead_ms || ahead > cfg_.max_wait_ms || ahead < -static_cast<int32_t>(kDayMs / 4)) {
+        if (ahead <= lead_ms || ahead > cfg_.max_wait_ms || ahead < -static_cast<int32_t>(kDayMs / 4)) {
             due = i;
             continue;
         }
         if (!d.wait_ms)
-            d.wait_ms = ahead - cfg_.lead_ms;
+            d.wait_ms = ahead - lead_ms;
     }
     if (due) {
         d.show = *due;
@@ -121,7 +128,7 @@ FrameScheduler::Decision FrameScheduler::decide(const std::vector<std::optional<
         d.wait_ms.reset();
         for (size_t i = *due + 1; i < frames.size(); i++)
             if (frames[i]) {
-                d.wait_ms = day_diff(*clock, *frames[i]) - cfg_.lead_ms;
+                d.wait_ms = day_diff(*clock, *frames[i]) - lead_ms;
                 break;
             }
     }

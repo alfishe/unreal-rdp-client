@@ -463,20 +463,26 @@ private:
                         const AudioStats as = audio_->stats();
                         std::fprintf(stderr,
                                      "stats audio blocks %llu queued_ms %u device_ms %u dropped %llu underruns %llu "
-                                     "ratio %.4f av_late_avg_ms %.1f av_late_max_ms %d spread_ms %u threshold_ms %u gaps %llu "
+                                     "ratio %.4f av_late_avg_ms %.1f av_late_max_ms %d av_screen_avg_ms %.1f av_screen_max_ms %d spread_ms %u threshold_ms %u gaps %llu "
                                      "crossfades %llu reopens %llu\n",
                                      static_cast<unsigned long long>(as.blocks), as.queued_ms, as.device_ms,
                                      static_cast<unsigned long long>(as.dropped_blocks),
                                      static_cast<unsigned long long>(as.underruns), as.ratio,
                                      av_late_n_ ? static_cast<double>(av_late_sum_) / static_cast<double>(av_late_n_)
                                                 : 0.0,
-                                     av_late_max_, as.spread_ms, as.threshold_ms,
+                                     av_late_max_,
+                                     av_screen_n_ ? static_cast<double>(av_screen_sum_) / static_cast<double>(av_screen_n_)
+                                                  : 0.0,
+                                     av_screen_max_, as.spread_ms, as.threshold_ms,
                                      static_cast<unsigned long long>(as.gaps),
                                      static_cast<unsigned long long>(as.crossfades),
                                      static_cast<unsigned long long>(as.reopens));
                         av_late_sum_ = 0;
                         av_late_n_ = 0;
                         av_late_max_ = 0;
+                        av_screen_sum_ = 0;
+                        av_screen_n_ = 0;
+                        av_screen_max_ = 0;
                     }
                 }
                 last_stats_ = st;
@@ -579,8 +585,24 @@ private:
         if (waiting_.empty())
             return std::nullopt;
         std::optional<uint32_t> clock;
-        if (audio_ && opt_.av_sync)
+        int32_t lead_ms = FrameScheduler::Config{}.lead_ms;
+        if (audio_ && opt_.av_sync) {
             clock = audio_->clock(now_ms());
+            // timed: the picture whose sound is heard
+            // when the refresh it will go to reaches the screen, not the one
+            // heard now (that one would show a lead and more after its sound)
+            static const bool now_only = std::getenv("URDPC_AB_AV_SYNC_NOW") != nullptr;  // A/B: the sound heard now
+            if (clock && !now_only && pace() && presenter_->has_refresh_clock()) {
+                const int64_t now_ns = steady_ns();
+                std::optional<LowLatencyPacer::Slot> slot = ll_pacer_.slot(now_ns, promised_);
+                if (slot && handoff_.taken(slot->refresh_ns))
+                    slot = ll_pacer_.slot(now_ns);
+                if (slot) {
+                    clock = clock_at(clock, now_ns, slot->refresh_ns);
+                    lead_ms = std::max<int32_t>(1, static_cast<int32_t>(ll_pacer_.period_ns() / 2'000'000));
+                }
+            }
+        }
         // steady motion: in the server's rhythm (no need when the server
         // times its pictures for the refreshes)
         if (!clock && jitter_on_ && !vsync_follow_)
@@ -589,7 +611,7 @@ private:
         ts.reserve(waiting_.size());
         for (const auto& f : waiting_)
             ts.push_back(f.ts);
-        const FrameScheduler::Decision d = scheduler_.decide(ts, clock);
+        const FrameScheduler::Decision d = scheduler_.decide(ts, clock, lead_ms);
         for (size_t i = 0; i < d.drop; i++) {
             // the probe's picture replaced by a newer one: that one shows the change
             if (probe_ && waiting_.size() > 1)
@@ -761,6 +783,15 @@ private:
             for (auto it = present_ts_.begin(); it != present_ts_.end(); ++it) {
                 if (it->first != st.number)
                     continue;
+                if (st.on_screen_ns && audio_ && opt_.av_sync) {
+                    // the picture against the sound heard when it reached the screen
+                    if (const auto c = clock_at(audio_->clock(now_ms()), steady_ns(), st.on_screen_ns)) {
+                        const int32_t late = day_diff(it->second, *c);  // > 0: after its sound
+                        av_screen_sum_ += late;
+                        av_screen_n_++;
+                        av_screen_max_ = std::max(av_screen_max_, std::abs(late));
+                    }
+                }
                 if (st.on_screen_ns) {
                     // the content of the pictures that reached the screen
                     if (screen_ts_ && *screen_ts_ == it->second)
@@ -1322,6 +1353,10 @@ private:
     int64_t av_late_sum_ = 0;
     uint64_t av_late_n_ = 0;
     int32_t av_late_max_ = 0;
+    // the same at the screen time (presenters that report one)
+    int64_t av_screen_sum_ = 0;
+    uint64_t av_screen_n_ = 0;
+    int32_t av_screen_max_ = 0;
     std::vector<uint32_t> acks_;
     std::set<int> pressed_;
     uint16_t buttons_ = 0;

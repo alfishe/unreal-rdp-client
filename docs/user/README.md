@@ -199,13 +199,15 @@ comparison.
 ```
 stats fps 19 rate 965 kbit/s decode_ms 4.62 errors 0 desktop 3840x2020 window 3840x2020 textures 47/5
 stats frames shown 19 start_to_end_ms 4.8 end_to_screen_avg_ms 0.8 end_to_screen_max_ms 1 qoe on
-stats audio blocks 5130 queued_ms 41 device_ms 10 dropped 9 underruns 1 ratio 1.0000 av_late_avg_ms 0.0 av_late_max_ms 0
+stats audio blocks 5130 queued_ms 41 device_ms 10 dropped 9 underruns 1 ratio 1.0000 av_late_avg_ms 0.0 av_late_max_ms 0 av_screen_avg_ms 0.0 av_screen_max_ms 0
 ```
 
 A healthy session has `end_to_screen_avg_ms` of a few ms. Much more means
 pictures wait for something: `--av-sync`, or the display. `queued_ms`
 should be near the cushion (40), and `underruns` and `dropped` should not
-keep growing.
+keep growing. With `--av-sync`, `av_screen_avg_ms` is how long after its
+sound a picture reached the screen (where the display reports screen times):
+within half a refresh of 0 when in step.
 
 The same frame timings go to the server in QoE acknowledgements (graphics
 pipeline 10 and 10.2 to 10.7). unreal-rdp logs them with its own part of

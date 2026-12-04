@@ -629,6 +629,66 @@ static void test_frame_scheduler()
     CHECK(d.show == 1u);
 }
 
+// timed: a 60 fps video with its sound, shown at
+// 60 Hz with each picture handed over a lead (a refresh and 7 ms) before its
+// refresh. Picked by the sound heard at the hand-over, a picture reaches the
+// screen the lead after its sound; picked by the sound heard when the
+// refresh reaches the screen, within half a refresh of it.
+static double av_screen_late(bool timed, double phase_ms, int32_t* worst)
+{
+    FrameScheduler sched;
+    const double period = 1000.0 / 60, lead = period + 7;
+    const uint32_t ts0 = 40'000'000;  // ms of the server's day
+    auto heard = [&](double t) { return day_add(ts0, std::llround(t - 70)); };  // the sound 70 ms behind
+    std::vector<std::optional<uint32_t>> waiting;
+    int next = 0;
+    double sum = 0;
+    int n = 0;
+    *worst = 0;
+    for (int k = 10; k < 300; k++) {
+        const double refresh = phase_ms + k * period, hand = refresh - lead;
+        // pictures come 20 ms after they were drawn, well before their sound
+        while (next * 1000.0 / 60 + 20 <= hand)
+            waiting.push_back(ts0 + static_cast<uint32_t>(std::lround(next++ * 1000.0 / 60)));
+        std::optional<uint32_t> clock = heard(hand);
+        int32_t lead_ms = 4;
+        if (timed) {
+            clock = clock_at(clock, std::llround(hand * 1e6), std::llround(refresh * 1e6));
+            lead_ms = static_cast<int32_t>(period / 2);
+        }
+        const FrameScheduler::Decision d = sched.decide(waiting, clock, lead_ms);
+        waiting.erase(waiting.begin(), waiting.begin() + static_cast<long>(d.drop));
+        if (!d.show)
+            continue;
+        const int32_t late = day_diff(*waiting.front(), heard(refresh));
+        waiting.erase(waiting.begin());
+        if (k > 20) {
+            sum += late;
+            n++;
+            *worst = std::max(*worst, std::abs(late));
+        }
+    }
+    return n ? sum / n : 1e9;
+}
+
+static void test_timed_av_sync()
+{
+    CHECK(!clock_at(std::nullopt, 0, 5'000'000));
+    CHECK(clock_at(1000u, 0, 25'000'000) == 1025u);
+    CHECK(clock_at(1000u, 30'000'000, 5'000'000) == 975u);  // a screen time gone by
+    CHECK(clock_at(kDayMs - 10, 0, 25'000'000) == 15u);      // across midnight
+    for (const double phase : {0.0, 4.0, 9.5, 15.0}) {
+        int32_t worst_now = 0, worst_timed = 0;
+        const double now = av_screen_late(false, phase, &worst_now);
+        const double timed = av_screen_late(true, phase, &worst_timed);
+        CHECK(now > 15);  // a lead after the sound
+        // the nearest picture: within half a refresh (and a ms of rounding),
+        // the average set by the phase of the pictures against the refreshes
+        CHECK(worst_timed <= 9);
+        CHECK(std::fabs(timed) <= 9);
+    }
+}
+
 // the cadence meter: an even 60 fps, a frame missing (a gap) and two close
 // together (bunched), idle intervals and a clock going back left out
 // --quality: what is offered the server (app/quality.h)
@@ -1614,6 +1674,7 @@ int main(int argc, char** argv)
     test_day_time();
     test_audio_clock();
     test_frame_scheduler();
+    test_timed_av_sync();
     test_credentials();
     test_flat_json();
     test_login_page();
