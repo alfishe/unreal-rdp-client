@@ -116,7 +116,9 @@ Installing the server side on Ubuntu 24.04 LTS, with or without mutter-rt:
   directories.
 - H.264 decoding: VideoToolbox (macOS), NVDEC and VA-API (Linux, loaded at
   run time), FFmpeg's decoder with slice threads (a shared library of its
-  own, `urdpc-lavc`, loaded at run time), OpenH264.
+  own, `urdpc-lavc`, loaded at run time), OpenH264. A hardware decoder
+  whose driver stops answering (a picture not finished in 3 s) hands over
+  to the next one at that picture.
 - Connection manager (saved connections as icons or a list) and login
   form: drawn natively everywhere as the HTML pages look (on Linux the
   pages in WebKitGTK remain the fallback, or with
@@ -187,6 +189,8 @@ build-fuzz/fuzz_rdp_client -max_total_time=600 corpus/rdp_client seeds/rdp_clien
 tools/mutate.py --jobs 8 --out mutants.txt
 # against a live unreal-rdp server
 tests/integration/probe_server.sh build/urdpc-probe path/to/unreal-rdp
+# the GPU made to hang under the Vulkan presenter (Linux): urdpc must end, not freeze
+tests/integration/gpu_hang.sh build/urdpc path/to/unreal-rdp
 ```
 
 Fuzz targets cover every parser (X.224, MCS, RDP, fast-path, DVC, ZGFX,

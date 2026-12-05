@@ -14,6 +14,14 @@
 //   CUDA imports as external memory (once per picture of the pool);
 // - else into memory as I420 (luma as it is, chroma split while copied)
 //   for SdlPresenter and the CPU AVC444 combiner, as the software decoder's.
+//
+// The driver's calls have no time limit, and a driver in trouble may never
+// return from one. A picture's whole work (parsing, decoding, the copy) is
+// done on a thread of the decoder's own (urdpc-nvdec, deadline_worker.h),
+// waited for up to 3 s. Not done by then: the decoder says it hangs (hung(),
+// make_video_decoder's wrapper takes the next decoder), NVDEC is not used
+// again in the process, the thread is left in the call (not cancelled: CUDA
+// would keep the locks it holds) with what it works on.
 #include "app/nvdec_decoder.h"
 
 #include <dlfcn.h>
@@ -23,6 +31,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <atomic>
+#include <chrono>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <optional>
 #include <string>
 #include <vector>
@@ -34,6 +46,7 @@
 #define FFNV_DEBUG_LOG_FUNC(logctx, msg, ...)
 #include <ffnvcodec/dynlink_loader.h>
 
+#include "app/deadline_worker.h"
 #include "app/frame_pool.h"
 #include "app/nv12.h"
 #include "app/vulkan_pictures.h"
@@ -115,6 +128,10 @@ const Cuda& cuda()
     return loaded;
 }
 
+// a decoder's thread found the driver hung: nothing more of NVDEC, nothing
+// of it freed either (that could block as well)
+std::atomic<bool> nvdec_hung{false};
+
 // the context current on this thread while one lives
 struct CtxScope
 {
@@ -139,6 +156,8 @@ struct CudaPlanes
     CUarray array[2] = {};
     ~CudaPlanes()
     {
+        if (nvdec_hung)
+            return;
         CtxScope ctx(*c);
         for (int i = 0; i < 2; i++) {
             if (mip[i])
@@ -166,16 +185,17 @@ const vk::Device* vulkan_target(const Cuda& c)
 std::atomic<uint64_t> next_nvdec_id{1};
 std::atomic<uint64_t> next_nvdec_serial{1};
 
-class NvdecDecoder final : public VideoDecoder
+// the decoder's work, on its thread (but made and opened on the caller's)
+class NvdecCore
 {
 public:
-    NvdecDecoder(const Cuda& c, VideoRange range) : c_(c), range_(range), vk_(vulkan_target(c))
+    NvdecCore(const Cuda& c, VideoRange range) : c_(c), range_(range), vk_(vulkan_target(c))
     {
         if (vk_)
             vk_pool_ = std::make_shared<vk::PicturePool>(*vk_, vk::Picture::Format::Nv12, true);
     }
 
-    ~NvdecDecoder() override
+    ~NvdecCore()
     {
         CtxScope ctx(c_);
         if (parser_)
@@ -193,9 +213,9 @@ public:
         p.ulMaxNumDecodeSurfaces = 1;  // the sequence callback says how many
         p.ulMaxDisplayDelay = 0;       // shown as soon as decoded
         p.pUserData = this;
-        p.pfnSequenceCallback = &NvdecDecoder::on_sequence;
-        p.pfnDecodePicture = &NvdecDecoder::on_decode;
-        p.pfnDisplayPicture = &NvdecDecoder::on_display;
+        p.pfnSequenceCallback = &NvdecCore::on_sequence;
+        p.pfnDecodePicture = &NvdecCore::on_decode;
+        p.pfnDisplayPicture = &NvdecCore::on_display;
         CtxScope ctx(c_);
         const CUresult r = c_.cv->cuvidCreateVideoParser(&parser_, &p);
         if (r != CUDA_SUCCESS) {
@@ -206,12 +226,9 @@ public:
         return true;
     }
 
-    std::string name() const override
-    {
-        return "NVDEC (" + c_.device + (vk_ ? ", to Vulkan" : "") + ")";
-    }
+    std::string name() const { return "NVDEC (" + c_.device + (vk_ ? ", to Vulkan" : "") + ")"; }
 
-    bool decode(ByteView annexb, DecodedPicture* out) override
+    bool decode(ByteView annexb, DecodedPicture* out)
     {
         *out = {};
         if (annexb.empty())
@@ -241,12 +258,12 @@ public:
 
 private:
     // a new sequence: the decoder made for its size (again if it changed)
-    static int CUDAAPI on_sequence(void* self, CUVIDEOFORMAT* f) { return static_cast<NvdecDecoder*>(self)->sequence(f); }
-    static int CUDAAPI on_decode(void* self, CUVIDPICPARAMS* p) { return static_cast<NvdecDecoder*>(self)->picture(p); }
+    static int CUDAAPI on_sequence(void* self, CUVIDEOFORMAT* f) { return static_cast<NvdecCore*>(self)->sequence(f); }
+    static int CUDAAPI on_decode(void* self, CUVIDPICPARAMS* p) { return static_cast<NvdecCore*>(self)->picture(p); }
     static int CUDAAPI on_display(void* self, CUVIDPARSERDISPINFO* d)
     {
         if (d)
-            static_cast<NvdecDecoder*>(self)->shown_ = d->picture_index;
+            static_cast<NvdecCore*>(self)->shown_ = d->picture_index;
         return 1;
     }
 
@@ -493,6 +510,81 @@ private:
     std::shared_ptr<vk::PicturePool> vk_pool_;
 };
 
+class NvdecDecoder final : public VideoDecoder
+{
+public:
+    static constexpr auto kDeadline = std::chrono::seconds(3);
+
+    explicit NvdecDecoder(std::shared_ptr<NvdecCore> core) : name_(core->name())
+    {
+        job_->core = std::move(core);
+    }
+    ~NvdecDecoder() override
+    {
+        if (hung_) {
+            // maybe the thread's still, the driver's: never freed (kept where
+            // LeakSanitizer sees it)
+            static std::mutex mx;
+            static auto* kept = new std::vector<std::shared_ptr<Job>>;
+            std::lock_guard lk(mx);
+            kept->push_back(job_);
+        }
+    }
+
+    // the core's while it is not at work (its name loses "to Vulkan" when
+    // copies there fail)
+    std::string name() const override { return hung_ ? name_ : job_->core->name(); }
+    bool hung() const override { return hung_; }
+
+    bool decode(ByteView annexb, DecodedPicture* out) override
+    {
+        *out = {};
+        if (!hung_ && nvdec_hung) {
+            std::fprintf(stderr, "urdpc: %s: another NVDEC decoder hung\n", name_.c_str());
+            hung_ = true;
+        }
+        if (hung_)
+            return false;
+        // the job's own copy: the caller's bytes may be gone while it runs
+        job_->in.assign(annexb.begin(), annexb.end());
+        const bool done = worker_.run(
+            [j = job_, hang = test_hang_] {
+                if (hang)
+                    for (;;)
+                        std::this_thread::sleep_for(std::chrono::hours(1));
+                j->ok = j->core->decode(ByteView(j->in.data(), j->in.size()), &j->out);
+            },
+            kDeadline);
+        if (!done) {
+            std::fprintf(stderr, "urdpc: %s did not finish a picture in %d s: the driver hangs, NVDEC not used again\n",
+                         name_.c_str(), static_cast<int>(kDeadline.count()));
+            nvdec_hung = true;
+            hung_ = true;
+            return false;
+        }
+        *out = std::move(job_->out);
+        job_->out = {};
+        return job_->ok;
+    }
+
+private:
+    // what a picture's work uses: the thread's too
+    struct Job
+    {
+        std::shared_ptr<NvdecCore> core;
+        std::vector<uint8_t> in;
+        DecodedPicture out;
+        bool ok = false;
+    };
+    std::string name_;
+    std::shared_ptr<Job> job_ = std::make_shared<Job>();
+    DeadlineWorker worker_{"urdpc-nvdec", false};
+    bool hung_ = false;
+    // URDPC_TEST_NVDEC_HANG (tests): the first picture's work never ends, as
+    // in a driver call that never returns
+    bool test_hang_ = std::getenv("URDPC_TEST_NVDEC_HANG") != nullptr;
+};
+
 }  // namespace
 
 std::unique_ptr<VideoDecoder> make_nvdec_decoder(std::string* err, VideoRange range)
@@ -506,10 +598,14 @@ std::unique_ptr<VideoDecoder> make_nvdec_decoder(std::string* err, VideoRange ra
         *err = c.error;
         return nullptr;
     }
-    auto d = std::make_unique<NvdecDecoder>(c, range);
-    if (!d->open(err))
+    if (nvdec_hung) {
+        *err = "NVDEC: the driver hung before";
         return nullptr;
-    return d;
+    }
+    auto core = std::make_shared<NvdecCore>(c, range);
+    if (!core->open(err))
+        return nullptr;
+    return std::make_unique<NvdecDecoder>(std::move(core));
 }
 
 }  // namespace urdpc

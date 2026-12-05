@@ -13,10 +13,13 @@
 // and scaled where the viewport puts it, its pixels the picture's, the
 // window's surface told to commit when a layer is added, moved or removed.
 // Exits 77 without a display (X11 or Wayland) or a Vulkan device that
-// presents to it.
+// presents to it. Last, the GPU made to hang (work on the presenter's queue
+// that never ends): the presenter gives up within the deadline and says it
+// failed, instead of waiting for good.
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -328,6 +331,53 @@ bool fresh_window()
     return true;
 }
 
+// work on the presenter's queue that never ends (an event no one sets),
+// then the window resized: the swap chain made again waits for the queue,
+// up to the deadline; the presenter failed (main.cpp ends the session).
+// The GPU let go afterwards: the presenter frees everything then (a swap
+// chain left behind aborts the process at exit on NVIDIA 595).
+void check_hang()
+{
+    if (!fresh_window())
+        return;
+    std::string err;
+    auto p = make_native_presenter(window, NativeMode::Render, &err);
+    const vk::Device* d = vk::device_if_made();
+    CHECK(p && d);
+    if (!p || !d)
+        return;
+    p->set_desktop(320, 240, false);
+    CHECK(p->present({picture_layer(320, 240)}, 0, 0, ""));
+    CHECK(!p->failed());
+    VkEventCreateInfo ec{};
+    ec.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+    VkEvent ev = VK_NULL_HANDLE;
+    CHECK(d->vkCreateEvent(d->dev, &ec, nullptr, &ev) == VK_SUCCESS);
+    auto blocker = VulkanDraw::make(*d, VK_FORMAT_B8G8R8A8_UNORM, &err);
+    CHECK(blocker != nullptr);
+    if (!ev || !blocker)
+        return;
+    VkCommandBuffer cmd = blocker->begin();
+    d->vkCmdWaitEvents(cmd, 1, &ev, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, nullptr, 0,
+                       nullptr, 0, nullptr);
+    CHECK(blocker->submit(VK_NULL_HANDLE, VK_NULL_HANDLE));
+    SDL_SetWindowSize(window, 400, 300);
+    SDL_SyncWindow(window);
+    pump();
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool shown = p->present({picture_layer(320, 240)}, 0, 0, "");
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+    std::printf("GPU made to hang: present %s after %d ms, presenter %s\n", shown ? "done" : "failed",
+                static_cast<int>(ms.count()), p->failed() ? "failed" : "fine");
+    CHECK(!shown && p->failed() && ms.count() < 6000);
+    CHECK(!p->present({picture_layer(320, 240)}, 0, 0, ""));
+    d->vkSetEvent(d->dev, ev);
+    d->vkDeviceWaitIdle(d->dev);
+    d->vkDestroyEvent(d->dev, ev, nullptr);
+    blocker.reset();
+    p.reset();
+}
+
 void run(const char* what, const char* file, NativeMode mode = NativeMode::Auto)
 {
     if (!fresh_window())
@@ -439,6 +489,7 @@ int main(int argc, char** argv)
             check_snapshot(*sdl, "fallback", file.c_str());
         }
     }
+    check_hang();
     SDL_DestroyWindow(window);
     SDL_Quit();
     return test::result();

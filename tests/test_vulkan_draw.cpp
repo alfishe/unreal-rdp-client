@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -357,6 +358,82 @@ void test_work_queue()
     t.join();
 }
 
+// GPU work that never ends (waiting for an event the host sets only
+// afterwards, as a hung device would hold it) fails the one-shot run within
+// its deadline, and every run after it, instead of waiting for good
+void test_one_shot_deadline()
+{
+    VkEventCreateInfo ec{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+    VkEvent ev = VK_NULL_HANDLE;
+    CHECK(dev->vkCreateEvent(dev->dev, &ec, nullptr, &ev) == VK_SUCCESS);
+    if (!ev)
+        return;
+    auto shot = std::make_unique<vk::OneShot>(*dev);
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = shot->run([&](VkCommandBuffer cmd) {
+        dev->vkCmdWaitEvents(cmd, 1, &ev, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, nullptr,
+                             0, nullptr, 0, nullptr);
+    });
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+    std::printf("  one-shot work that never ends: %s after %d ms\n", ok ? "done" : "failed",
+                static_cast<int>(ms.count()));
+    CHECK(!ok && shot->stuck());
+    CHECK(ms.count() < 6000);
+    CHECK(!shot->run([](VkCommandBuffer) {}));  // stuck for good
+    // the GPU let go, then everything freed
+    dev->vkSetEvent(dev->dev, ev);
+    dev->vkDeviceWaitIdle(dev->dev);
+    dev->vkDestroyEvent(dev->dev, ev, nullptr);
+    shot.reset();
+    vk::OneShot fresh(*dev);
+    CHECK(fresh.run([](VkCommandBuffer) {}));
+}
+
+// a frame's work that never ends (it waits for an event no one sets): the
+// draw waits up to the deadline, then is stuck (nothing drawn again);
+// vk::queue_done (vkQueueWaitIdle with the deadline) gives up the same, and
+// says done once the GPU let go
+void test_draw_deadline()
+{
+    VkEventCreateInfo ec{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+    VkEvent ev = VK_NULL_HANDLE;
+    CHECK(dev->vkCreateEvent(dev->dev, &ec, nullptr, &ev) == VK_SUCCESS);
+    if (!ev)
+        return;
+    std::string err;
+    auto draw = VulkanDraw::make(*dev, VK_FORMAT_B8G8R8A8_UNORM, &err);
+    CHECK(draw != nullptr);
+    if (!draw)
+        return;
+    VkCommandBuffer cmd = draw->begin();
+    CHECK(cmd != VK_NULL_HANDLE);
+    dev->vkCmdWaitEvents(cmd, 1, &ev, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, nullptr, 0,
+                         nullptr, 0, nullptr);
+    CHECK(draw->submit(VK_NULL_HANDLE, VK_NULL_HANDLE));
+    auto t0 = std::chrono::steady_clock::now();
+    const bool idle = vk::queue_done(*dev);
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+    std::printf("  queue with work that never ends: %s after %d ms\n", idle ? "done" : "given up",
+                static_cast<int>(ms.count()));
+    CHECK(!idle && ms.count() < 6000);
+    t0 = std::chrono::steady_clock::now();
+    draw->finish();
+    ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+    std::printf("  frame that never ends: %s after %d ms\n", draw->stuck() ? "stuck" : "done",
+                static_cast<int>(ms.count()));
+    CHECK(draw->stuck() && ms.count() < 6000);
+    CHECK(draw->begin() == VK_NULL_HANDLE);  // stuck for good
+    std::vector<uint8_t> bgra;
+    CHECK(!draw->draw_to_memory(8, 8, {}, Viewport::fit(8, 8, 8, 8, false), &bgra));
+    // the GPU let go: the queue done; the draw left as it is
+    dev->vkSetEvent(dev->dev, ev);
+    CHECK(vk::queue_done(*dev));
+    dev->vkDestroyEvent(dev->dev, ev, nullptr);
+    draw.reset();
+    auto fresh = VulkanDraw::make(*dev, VK_FORMAT_B8G8R8A8_UNORM, &err);
+    CHECK(fresh && fresh->draw_to_memory(8, 8, {}, Viewport::fit(8, 8, 8, 8, false), &bgra));
+}
+
 void test_vulkan_pictures()
 {
     bgra_pool = std::make_shared<vk::PicturePool>(*dev, vk::Picture::Format::Bgra, false);
@@ -436,6 +513,8 @@ int main()
     test_reload();
     test_vulkan_pictures();
     test_work_queue();
+    test_one_shot_deadline();
+    test_draw_deadline();
     drawer.reset();
     bgra_pool.reset();
     return test::result();

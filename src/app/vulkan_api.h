@@ -58,6 +58,10 @@ namespace urdpc::vk {
     X(vkCreateFence)                    \
     X(vkDestroyFence)                   \
     X(vkWaitForFences)                  \
+    X(vkCreateEvent)                    \
+    X(vkDestroyEvent)                   \
+    X(vkSetEvent)                       \
+    X(vkCmdWaitEvents)                  \
     X(vkResetFences)                    \
     X(vkGetFenceStatus)                 \
     X(vkCreateSemaphore)                \

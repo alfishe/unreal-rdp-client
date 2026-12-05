@@ -5,9 +5,18 @@
 // 77 (skipped) if neither is here. Then again with their pictures on a
 // Vulkan device (as while the Vulkan presenter lives: copied on the GPU,
 // vulkan_pictures.h), read back to be compared, where the GPU is the
-// Vulkan device's.
+// Vulkan device's. Last, nvidia-vaapi-driver taken on purpose (it hangs in
+// vaSyncSurface, 0.0.8 on driver 580): the decoder must give up in time and
+// make_video_decoder's go on with the next one. Then NVDEC made to hang
+// (a test hook): the same, and NVDEC is not used again in the process.
 #include <stdlib.h>
 #include <unistd.h>
+
+#include <dirent.h>
+
+#include <chrono>
+#include <fstream>
+#include <thread>
 
 #include "app/nvdec_decoder.h"
 #include "app/vaapi_decoder.h"
@@ -104,6 +113,129 @@ static void test_to_vulkan(bool nv, bool va)
     CHECK(plain && plain->name().find("to Vulkan") == std::string::npos);
 }
 
+// the process's threads named `name`
+static int threads_named(const std::string& name)
+{
+    int n = 0;
+    if (DIR* d = opendir("/proc/self/task")) {
+        while (const dirent* e = readdir(d)) {
+            std::ifstream f(std::string("/proc/self/task/") + e->d_name + "/comm");
+            std::string comm;
+            if (e->d_name[0] != '.' && std::getline(f, comm) && comm == name)
+                n++;
+        }
+        closedir(d);
+    }
+    return n;
+}
+
+// waits up to 1 s for the count of threads named `name` to reach `want`
+static int wait_threads_named(const std::string& name, int want)
+{
+    int n = 0;
+    for (int i = 0; i < 100 && (n = threads_named(name)) != want; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return n;
+}
+
+// a VA-API decoder's sync thread is found by its name while the decoder
+// lives, and ends with it: the check after a hang (none left) means
+// something only where the name is there to be found
+static void test_sync_thread_named()
+{
+    std::string err;
+    auto d = make_vaapi_decoder(&err, VideoRange::Auto);
+    if (!d) {
+        std::printf("sync thread name: %s: skipped\n", err.c_str());
+        return;
+    }
+    CHECK(wait_threads_named("urdpc-va-sync", 1) == 1);
+    d.reset();
+    CHECK(wait_threads_named("urdpc-va-sync", 0) == 0);
+    std::printf("sync thread name: found, gone with its decoder\n");
+}
+
+// nvidia-vaapi-driver's render node (URDPC_VA_DEVICE takes it) as the
+// platform's decoder (no NVDEC): a stream decodes the same as in software,
+// whether the driver hangs (then another decoder takes over at the first
+// picture, within the deadline) or works; after a hang the node is not
+// opened again
+static void test_hanging_driver()
+{
+    std::string node;
+    for (int i = 128; i < 192 && node.empty(); i++) {
+        const std::string path = "/dev/dri/renderD" + std::to_string(i);
+        if (access(path.c_str(), R_OK | W_OK) != 0)
+            continue;
+        dectest::set_env("URDPC_VA_DEVICE", path.c_str());
+        std::string err;
+        auto d = make_vaapi_decoder(&err, VideoRange::Auto);
+        if (d && d->name().find("VA-API NVDEC driver") != std::string::npos)
+            node = path;
+    }
+    if (node.empty()) {
+        dectest::unset_env("URDPC_VA_DEVICE");
+        std::printf("nvidia-vaapi-driver: none here: skipped\n");
+        return;
+    }
+    dectest::set_env("URDPC_VA_DEVICE", node.c_str());
+    dectest::set_env("URDPC_NO_NVDEC", "1");
+    std::string err;
+    auto d = make_video_decoder(DecoderChoice::Auto, VideoRange::Auto, &err);
+    CHECK(d && d->name().find("VA-API NVDEC driver") != std::string::npos);
+    CHECK(wait_threads_named("urdpc-va-sync", 1) == 1);  // the one to be cancelled
+    if (d) {
+        std::printf("%s\n", d->name().c_str());
+        const auto t0 = std::chrono::steady_clock::now();
+        dectest::compare(*d, "h264/high_200x120.h264");
+        const auto s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0);
+        std::printf("  in %d s, then %s\n", static_cast<int>(s.count()), d->name().c_str());
+        CHECK(s.count() < 10);
+        if (d->name().find("VA-API") == std::string::npos) {  // it hung
+            auto again = make_vaapi_decoder(&err, VideoRange::Auto);
+            CHECK(!again && err.find("hung") != std::string::npos);
+            std::printf("  then: %s\n", err.c_str());
+            // the thread stuck in vaSyncSurface was cancelled: none left
+            const int left = wait_threads_named("urdpc-va-sync", 0);
+            std::printf("  sync threads left: %d\n", left);
+            CHECK(left == 0);
+        }
+    }
+    dectest::unset_env("URDPC_NO_NVDEC");
+    dectest::unset_env("URDPC_VA_DEVICE");
+}
+
+// an NVDEC decoder whose work never ends (URDPC_TEST_NVDEC_HANG, as a
+// driver call that never returns) as the platform's (no VA-API): it gives
+// up at the deadline, the software decoder takes over at the first picture
+// and decodes the same; NVDEC is refused from then on, its thread left in
+// the call (not cancelled). Last: NVDEC is gone for the process after it.
+static void test_hanging_nvdec()
+{
+    dectest::set_env("URDPC_TEST_NVDEC_HANG", "1");
+    dectest::set_env("URDPC_NO_VAAPI", "1");
+    std::string err;
+    const int others = threads_named("urdpc-nvdec");  // of NVDEC decoders still alive
+    auto d = make_video_decoder(DecoderChoice::Auto, VideoRange::Auto, &err);
+    CHECK(d && d->name().find("NVDEC") == 0);
+    CHECK(wait_threads_named("urdpc-nvdec", others + 1) == others + 1);
+    if (d) {
+        const auto t0 = std::chrono::steady_clock::now();
+        dectest::compare(*d, "h264/high_200x120.h264");
+        const auto s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0);
+        std::printf("NVDEC made to hang: in %d s, then %s\n", static_cast<int>(s.count()), d->name().c_str());
+        CHECK(s.count() < 10);
+        CHECK(d->name().find("NVDEC") == std::string::npos);
+        auto again = make_nvdec_decoder(&err, VideoRange::Auto);
+        CHECK(!again && err.find("hung") != std::string::npos);
+        std::printf("  then: %s\n", err.c_str());
+        // the stuck thread stays: CUDA's locks are not left to a cancelled one
+        CHECK(threads_named("urdpc-nvdec") == others + 1);
+    }
+    dectest::unset_env("URDPC_NO_VAAPI");
+    dectest::unset_env("URDPC_TEST_NVDEC_HANG");
+}
+
 int main()
 {
     test_failed_init_released();
@@ -121,5 +253,9 @@ int main()
     auto p = make_platform_decoder(&err);
     CHECK(p && p->name().find(nv ? "NVDEC" : "VA-API") == 0);
     test_to_vulkan(nv, va);
+    test_sync_thread_named();
+    test_hanging_driver();
+    if (nv)
+        test_hanging_nvdec();
     return test::result();
 }

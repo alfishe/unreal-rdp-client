@@ -105,6 +105,14 @@ public:
     // the picture (FrameSync::Phase::AfterPresent)
     virtual void after_present_off_ui() {}
 
+    // The GPU did not finish the backend's work in time (a device or driver
+    // that hangs): nothing is presented again. Any thread.
+    virtual bool failed() const { return false; }
+    // The GPU's device was lost (reset or removed by the system: Windows'
+    // TDR): nothing is presented again, but a new presenter (on a new
+    // device) may work. Any thread.
+    virtual bool device_lost() const { return false; }
+
     // Window changes posted to `sync` run inside each present, in its
     // window update (present/frame_sync.h); without one they run when
     // overdue only.

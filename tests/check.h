@@ -11,6 +11,18 @@
 
 namespace test {
 
+// stdout line by line even into ctest's pipe: a test killed at its TIMEOUT
+// (a driver that never returns) shows its last line, the stage it hung at.
+// Windows' C runtime buffers _IOLBF fully: unbuffered there.
+inline const bool stdout_by_line = [] {
+#ifdef _WIN32
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+#else
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+#endif
+    return true;
+}();
+
 inline int& failures()
 {
     static int n = 0;

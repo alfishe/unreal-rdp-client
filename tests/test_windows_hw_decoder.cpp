@@ -35,6 +35,55 @@ struct ReadBack : VideoDecoder
     std::string name() const override { return d->name() + ", pictures on the GPU"; }
 };
 
+// the shared device lost (reset by Windows, here taken for lost): the
+// decoder on it says it hangs, make_video_decoder's wrapper hands over to a
+// decoder on a new shared device, which decodes the same
+void test_device_lost()
+{
+    d3d11::set_gpu_pictures(true);
+    std::string err;
+    const d3d11::Device* first = d3d11::shared_device(&err);
+    CHECK(first != nullptr);
+    auto direct = make_d3d11va_decoder(&err, VideoRange::Auto);
+    auto d = make_video_decoder(DecoderChoice::Hardware, VideoRange::Auto, &err);
+    CHECK(direct && d && d->name().find("D3D11VA") == 0);
+    if (!first || !direct || !d) {
+        d3d11::set_gpu_pictures(false);
+        return;
+    }
+    CHECK(!direct->hung());
+    d3d11::test_lose(*first);
+    CHECK(direct->hung());
+    const Bytes s = dectest::read_file("h264/high_200x120.h264");
+    DecodedPicture p;
+    CHECK(!direct->decode(split_access_units(s).front(), &p) && !p);
+    const int before = g_gpu_pictures;
+    ReadBack r;
+    r.d = std::move(d);
+    CHECK(dectest::compare(r, "h264/high_200x120.h264") > 0);
+    const d3d11::Device* second = d3d11::shared_device(&err);
+    std::printf("device lost: then %s, %d pictures on the new device\n", r.name().c_str(),
+                g_gpu_pictures - before);
+    CHECK(second != nullptr && second != first && !d3d11::lost(*second));
+    CHECK(r.name().find("D3D11VA") == 0);  // a new hardware decoder
+    CHECK(g_gpu_pictures - before > 10);
+    // a picture of the new device is not taken for one of the lost
+    if (second) {
+        auto again = make_d3d11va_decoder(&err, VideoRange::Auto);
+        DecodedPicture q;
+        for (const Bytes& au : split_access_units(s))
+            if (again && again->decode(au, &q) && q)
+                break;
+        CHECK(q && q.kind == DecodedPicture::Kind::D3D11);
+        if (q && q.kind == DecodedPicture::Kind::D3D11) {
+            auto* tex = static_cast<const d3d11::Picture*>(q.handle.get())->texture.Get();
+            CHECK(d3d11::made_on(tex, second->dev.Get()));
+            CHECK(!d3d11::made_on(tex, first->dev.Get()));
+        }
+    }
+    d3d11::set_gpu_pictures(false);
+}
+
 }  // namespace
 
 int main()
@@ -62,5 +111,6 @@ int main()
     d3d11::set_gpu_pictures(false);
     std::printf("%d pictures on the GPU\n", g_gpu_pictures);
     CHECK(g_gpu_pictures > 100);
+    test_device_lost();  // last: the first shared device is gone after it
     return test::result();
 }

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "app/vulkan_draw.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <tuple>
 
 #include "app/vulkan_pictures.h"
@@ -71,6 +73,14 @@ public:
         if (!d_.dev)
             return;
         finish();
+        if (stuck_) {
+            // with all the rest, left (kept where LeakSanitizer sees it)
+            static auto* kept = new std::vector<std::vector<DecodedPicture>>;
+            static std::mutex mx;
+            std::lock_guard lk(mx);
+            kept->push_back(std::move(held_));
+            return;
+        }
         for (auto& [k, u] : uploads_)
             free_upload(u);
         free_image(offscreen_);
@@ -154,6 +164,8 @@ public:
     VkCommandBuffer begin() override
     {
         finish();
+        if (stuck_)
+            return VK_NULL_HANDLE;
         held_.clear();
         if (d_.vkResetFences(d_.dev, 1, &fence_) != VK_SUCCESS)
             return VK_NULL_HANDLE;
@@ -268,8 +280,12 @@ public:
         return submitted_;
     }
 
+    bool stuck() const override { return stuck_; }
+
     void finish() override
     {
+        if (stuck_)
+            return;
         if (pending_) {
             // begun, never submitted: closed empty, the fence signalled
             d_.vkEndCommandBuffer(cmd_);
@@ -280,7 +296,12 @@ public:
             submitted_ = true;
         }
         if (submitted_) {
-            d_.vkWaitForFences(d_.dev, 1, &fence_, VK_TRUE, UINT64_MAX);
+            if (d_.vkWaitForFences(d_.dev, 1, &fence_, VK_TRUE, vk::OneShot::kDeadlineNs) == VK_TIMEOUT) {
+                std::fprintf(stderr, "urdpc: Vulkan: a frame not drawn in %d s (%s hangs): nothing drawn again\n",
+                             static_cast<int>(vk::OneShot::kDeadlineNs / 1'000'000'000), d_.name.c_str());
+                stuck_ = true;
+                return;
+            }
             submitted_ = false;
         }
     }
@@ -680,6 +701,7 @@ private:
     VkFence fence_ = VK_NULL_HANDLE;
     bool pending_ = false;    // begun, not submitted
     bool submitted_ = false;  // the fence to wait for
+    std::atomic<bool> stuck_{false};  // read by the presenter from any thread
     VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;

@@ -221,9 +221,9 @@ public:
 
     std::string stats_text() const override
     {
-        char t[64];
+        char t[96];
         std::snprintf(t, sizeof t, "layers %zu nv12 %u bgra %u", visuals_.size(), nv12_n_, bgra_n_);
-        return t;
+        return skipped_ ? t + std::string(" skipped ") + std::to_string(skipped_) : t;
     }
 
 private:
@@ -279,6 +279,10 @@ private:
         if (v.format == DXGI_FORMAT_NV12 || is_bgra_texture(p)) {
             // copied: NV12 in even sizes (the decoder's textures are)
             const auto* pic = static_cast<const d3d11::Picture*>(p.handle.get());
+            if (!d3d11::made_on(pic->texture.Get(), dev_.dev.Get())) {
+                skipped_++;  // a lost device's picture: not copied across devices
+                return false;
+            }
             const UINT cw = v.format == DXGI_FORMAT_NV12 ? (sw + 1) & ~1u : sw;
             const UINT ch = v.format == DXGI_FORMAT_NV12 ? (sh + 1) & ~1u : sh;
             const D3D11_BOX box{0, 0, 0, cw, ch, 1};

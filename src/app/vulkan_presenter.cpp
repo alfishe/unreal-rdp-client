@@ -143,13 +143,18 @@ public:
             clock_.join();
         if (waiter_.joinable())
             waiter_.join();
+        if (d_ && draw_)
+            draw_->finish();
+        // after a hang, a short look whether the GPU let go since (then all is
+        // freed: a swap chain left behind is torn down at the process' exit by
+        // NVIDIA's driver, through the X connection closed by then: abort)
+        if (d_ && !vk::queue_done(*d_, failed() ? 100'000'000 : vk::OneShot::kDeadlineNs)) {
+            // the GPU's still: nothing of it freed, the window's surface kept
+            (void)layers_.release();
+            (void)draw_.release();
+            return;
+        }
         if (d_) {
-            if (draw_)
-                draw_->finish();
-            {
-                std::lock_guard lk(d_->queue_mx);
-                d_->vkQueueWaitIdle(d_->queue);
-            }
             layers_.reset();
             draw_.reset();
             free_swapchain_images();
@@ -161,6 +166,8 @@ public:
         if (surface_)
             SDL_Vulkan_DestroySurface(instance_, surface_, nullptr);
     }
+
+    bool failed() const override { return failed_ || (draw_ && draw_->stuck()); }
 
     std::string describe() const override
     {
@@ -292,6 +299,7 @@ public:
         const bool snap = !snapshot.empty() && can_read_back_ &&
                           draw_->record_read_back(cmd, t.image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, ext_.width,
                                                   ext_.height);
+        test_hang(cmd);
         if (!draw_->submit(acquired_, t.drawn)) {
             // the acquire's semaphore is signalled, never waited: a new one
             renew_acquired();
@@ -536,13 +544,20 @@ private:
         targets_.clear();
     }
 
-    void renew_acquired()
+    // the queue's work done (nothing waits on what is made again), up to the
+    // deadline; false: the GPU hangs, the presenter failed
+    bool idle()
     {
         draw_->finish();
-        {
-            std::lock_guard lk(d_->queue_mx);
-            d_->vkQueueWaitIdle(d_->queue);
-        }
+        if (!failed_ && (draw_->stuck() || !vk::queue_done(*d_)))
+            failed_ = true;
+        return !failed_;
+    }
+
+    void renew_acquired()
+    {
+        if (!idle())
+            return;  // the semaphore left to the GPU
         d_->vkDestroySemaphore(d_->dev, acquired_, nullptr);
         acquired_ = VK_NULL_HANDLE;
         VkSemaphoreCreateInfo sc{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
@@ -567,10 +582,9 @@ private:
             return false;
         }
         // the old chain's images done with: nothing draws or waits on them
-        draw_->finish();
-        {
-            std::lock_guard lk(d_->queue_mx);
-            d_->vkQueueWaitIdle(d_->queue);
+        if (!idle()) {
+            *err = "the GPU hangs";
+            return false;
         }
         // the waiter off the old chain (it holds swap_mx_ while it waits)
         std::lock_guard sk(swap_mx_);
@@ -914,6 +928,24 @@ private:
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
     const vk::Device* d_ = nullptr;
     std::unique_ptr<VulkanDraw> draw_;
+    std::atomic<bool> failed_{false};  // the queue's work not done in time
+    // URDPC_TEST_VK_HANG=N (tests): the N-th frame's work waits for an event
+    // no one sets, as on a GPU that hangs
+    long test_hang_at_ = std::getenv("URDPC_TEST_VK_HANG") ? std::atol(std::getenv("URDPC_TEST_VK_HANG")) : 0;
+    long frames_ = 0;
+    void test_hang(VkCommandBuffer cmd)
+    {
+        if (!test_hang_at_ || ++frames_ != test_hang_at_)
+            return;
+        VkEventCreateInfo ec{};
+        ec.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+        VkEvent ev = VK_NULL_HANDLE;  // never set, never freed
+        if (d_->vkCreateEvent(d_->dev, &ec, nullptr, &ev) != VK_SUCCESS)
+            return;
+        std::fprintf(stderr, "urdpc: vulkan: frame %ld made to hang (URDPC_TEST_VK_HANG)\n", frames_);
+        d_->vkCmdWaitEvents(cmd, 1, &ev, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, nullptr, 0,
+                            nullptr, 0, nullptr);
+    }
     VkFormat format_ = VK_FORMAT_B8G8R8A8_UNORM;
     VkColorSpaceKHR color_space_ = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     VkSwapchainKHR swap_ = VK_NULL_HANDLE;

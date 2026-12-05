@@ -32,10 +32,17 @@ public:
     // recovers.
     virtual bool decode(ByteView annexb, DecodedPicture* out) = 0;
     virtual std::string name() const = 0;
+    // A call into the device's driver did not return, or the device was lost
+    // (Windows reset it): the decoder fails from now on (make_video_decoder's
+    // decoder then goes on with the next one; after a hang decoders made later
+    // skip the device, after a loss they take the new one).
+    virtual bool hung() const { return false; }
 };
 
 // Which decoder (--decoder): Auto takes the hardware one where there is one,
 // else the software one: FFmpeg's where its library is, else OpenH264.
+// A hardware decoder that hangs (VideoDecoder::hung) is replaced by the next
+// of the choice, which gets the access unit again.
 // SoftwareC: OpenH264 without its SIMD routines (A/B tests).
 enum class DecoderChoice { Auto, Hardware, Software, SoftwareC };
 

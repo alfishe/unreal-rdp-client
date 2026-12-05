@@ -164,6 +164,29 @@ public:
         return true;
     }
 
+    // after the device was lost: the pipeline made again on the new one
+    bool renew(std::string* err)
+    {
+        const d3d11::Device* d = d3d11::shared_device(err);
+        if (!d || d3d11::lost(*d)) {
+            if (err->empty())
+                *err = "the D3D11 device was lost";
+            return false;
+        }
+        std::fprintf(stderr, "urdpc: AVC444 on the GPU: its device was lost; on the new one\n");
+        dev_ = d;
+        views_.clear();
+        pools_.clear();
+        mask_tex_.Reset();
+        mask_srv_.Reset();
+        mask_cols_ = mask_rows_ = 0;
+        vs_.Reset();
+        ps_.Reset();
+        cb_.Reset();
+        rs_.Reset();
+        return init(err);
+    }
+
     std::string name() const override { return "D3D11, " + dev_->adapter + " (views in memory: " + cpu_->name() + ")"; }
 
     DecodedPicture combine(const DecodedPicture& main, const DecodedPicture& aux, Avc444Version v,
@@ -176,6 +199,8 @@ public:
         };
         if (!nv12(main) || !nv12(aux))
             return cpu_->combine(main, aux, v, layout_width, mask, reverse_filter, err);
+        if (d3d11::lost(*dev_) && !renew(err))
+            return {};
         const uint32_t w = main.width, h = main.height;
         if (w == 0 || h == 0 || (w & 1) || (h & 1)) {
             *err = "view size " + std::to_string(w) + "x" + std::to_string(h);
@@ -260,6 +285,8 @@ private:
     {
         auto it = views_.find(tex.Get());
         if (it == views_.end()) {
+            if (!d3d11::made_on(tex.Get(), dev_->dev.Get()))
+                return nullptr;  // a lost device's picture
             Views v;
             v.tex = tex;
             if (output) {

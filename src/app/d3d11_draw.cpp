@@ -179,7 +179,8 @@ public:
 
     std::string stats_text() const override
     {
-        return "textures " + std::to_string(created_) + "/" + std::to_string(uploads_.size() + views_.size());
+        return "textures " + std::to_string(created_) + "/" + std::to_string(uploads_.size() + views_.size()) +
+               (skipped_ ? " skipped " + std::to_string(skipped_) : "");
     }
 
 private:
@@ -258,6 +259,8 @@ private:
             return nullptr;
         auto it = views_.find(pic->texture.Get());
         if (it == views_.end()) {
+            if (!d3d11::made_on(pic->texture.Get(), dev_.Get()))
+                return nullptr;  // a lost device's picture: left out
             Views v;
             v.tex = pic->texture;
             const bool nv12 = pic->format == DXGI_FORMAT_NV12;

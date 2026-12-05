@@ -3,10 +3,17 @@
 // Windows (d3d11_device.cpp), and the pictures on it (Kind::D3D11): drawn
 // by the presenter from the GPU, never copied through the CPU on the way.
 //
-// The device is made once, on the default adapter, with video support, and
+// The device is made on the default adapter, with video support, and
 // multithread protected: decoders on their threads and the presenter on the
 // UI thread use its immediate context, D3D11 orders their work (a texture
 // written by a copy and read by a draw later is read after the copy).
+//
+// A device can be lost: removed or reset by Windows (TDR: the GPU did not
+// finish work in ~2 s and was reset; a driver update; the adapter gone).
+// Every call on it fails from then on, nothing waits. Each user finds out
+// for itself (lost()) and goes on with a new one: shared_device() makes a
+// new device once the current one is lost. A lost device is never freed
+// (its users hold it by pointer): a few objects per reset.
 #pragma once
 
 #ifndef NOMINMAX
@@ -37,10 +44,20 @@ struct Device
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
     std::string adapter;
+    mutable std::atomic<bool> test_lost{false};  // test_lose()
 };
 
-// The shared device; null with *err where there is no hardware D3D11 device.
+// The shared device (a new one once the current one is lost); null with
+// *err where there is no hardware D3D11 device.
 const Device* shared_device(std::string* err);
+
+// Removed or reset by Windows (GetDeviceRemovedReason), or test_lose().
+bool lost(const Device& d);
+// Tests (URDPC_TEST_D3D11_LOST): `d` taken for lost, as after a reset.
+void test_lose(const Device& d);
+// Whether `texture` was made on `dev`: a picture of a lost device is not
+// drawn or read with the new one.
+bool made_on(ID3D11Texture2D* texture, ID3D11Device* dev);
 
 // Whether decoders made from now on hand out pictures on the shared device
 // (Kind::D3D11) rather than copies in memory: the D3D11 presenter wants them

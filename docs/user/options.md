@@ -94,7 +94,7 @@ The configuration directory (`CONFIG_DIR`) is `$URDPC_CONFIG_DIR`, else:
 | `URDPC_CONFIG_DIR` | The configuration directory. |
 | `URDPC_NO_NVDEC=1` | Linux: do not use NVDEC. |
 | `URDPC_NO_VAAPI=1` | Linux: do not use VA-API. |
-| `URDPC_VA_DEVICE=PATH` | Linux: the VA-API render node (default: the first one that decodes H.264). |
+| `URDPC_VA_DEVICE=PATH` | Linux: the VA-API render node (default: the first one that decodes H.264; nvidia-vaapi-driver's is taken only this way: 0.0.8 hangs on driver 580, the client then goes on in software). |
 | `URDPC_VA_NO_DERIVE=1` | Linux: copy VA-API pictures on the GPU instead of mapping them. |
 | `URDPC_NO_VULKAN_PRESENTER=1` | Linux: present through SDL's renderer instead of Vulkan. |
 | `URDPC_NO_VULKAN_COMBINER=1` | Linux: combine AVC444's two views on the CPU instead of with Vulkan. |

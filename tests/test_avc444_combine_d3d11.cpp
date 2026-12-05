@@ -337,6 +337,45 @@ void test_outputs(Avc444Combiner& comb)
     CHECK(!comb.combine(om, a, Avc444Version::V2, kW, all, true, &err) && !err.empty());
 }
 
+// the shared device lost (reset by Windows, here taken for lost): the
+// combiner goes on with the new shared device, pictures on it combine as
+// before (the same picture); one of the lost device's is refused, not drawn
+void test_device_lost(Avc444Combiner& comb)
+{
+    std::string err;
+    auto dm = make_video_decoder(DecoderChoice::Software, VideoRange::Auto, &err);
+    auto da = make_video_decoder(DecoderChoice::Software, VideoRange::Auto, &err);
+    DecodedPicture m, a;
+    CHECK(dm && da && dm->decode(split_access_units(avc444_file("main.h264"))[0], &m) &&
+          da->decode(split_access_units(avc444_file("aux_v2.h264"))[0], &a) && m && a);
+    if (!m || !a)
+        return;
+    ChromaMask all;
+    all.resize(kW, kH);
+    all.set(0, 0, kW, kH, true);
+    const DecodedPicture old_m = to_gpu(m, 0), old_a = to_gpu(a, 0);
+    const std::vector<uint8_t> before = read_rgb(comb.combine(old_m, old_a, Avc444Version::V2, kW, all, true, &err));
+    CHECK(!before.empty());
+    const d3d11::Device* first = dev;
+    d3d11::test_lose(*first);
+    dev = d3d11::shared_device(&err);
+    CHECK(dev != nullptr && dev != first);
+    if (!dev || dev == first)
+        return;
+    const DecodedPicture new_m = to_gpu(m, 0), new_a = to_gpu(a, 0);
+    const DecodedPicture after = comb.combine(new_m, new_a, Avc444Version::V2, kW, all, true, &err);
+    CHECK(after && after.kind == DecodedPicture::Kind::D3D11);
+    if (after && after.kind == DecodedPicture::Kind::D3D11) {
+        CHECK(d3d11::made_on(texture_of(after), dev->dev.Get()));
+        const std::vector<uint8_t> rgb = read_rgb(after);
+        CHECK(rgb == before);
+    }
+    std::printf("device lost: %s\n", comb.name().c_str());
+    err.clear();
+    CHECK(!comb.combine(old_m, old_a, Avc444Version::V2, kW, all, true, &err) && !err.empty());
+    CHECK(comb.combine(new_m, new_a, Avc444Version::V2, kW, all, true, &err));
+}
+
 }  // namespace
 
 int main()
@@ -376,5 +415,6 @@ int main()
         }
     test_against_cpu(*comb);
     test_outputs(*comb);
+    test_device_lost(*comb);  // last: the first shared device is gone after it
     return test::result();
 }

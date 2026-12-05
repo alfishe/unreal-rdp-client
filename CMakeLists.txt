@@ -765,6 +765,16 @@ if(URDPC_BUILD_TESTS)
     add_executable(urdpc-make-seeds fuzz/make_seeds.cpp)
     target_link_libraries(urdpc-make-seeds PRIVATE urdpc_codec)
     target_include_directories(urdpc-make-seeds PRIVATE tests)
+    # every test ends: a driver call that never returns fails its test at
+    # TIMEOUT (ctest's default is 1500 s) instead of holding the run; tests
+    # on GPUs and windows set their own, shorter ones above
+    get_property(urdpc_tests DIRECTORY PROPERTY TESTS)
+    foreach(t IN LISTS urdpc_tests)
+        get_test_property(${t} TIMEOUT urdpc_timeout)
+        if(NOT urdpc_timeout)
+            set_tests_properties(${t} PROPERTIES TIMEOUT 300)
+        endif()
+    endforeach()
 endif()
 
 if(URDPC_FUZZ)

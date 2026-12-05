@@ -204,10 +204,13 @@ struct Probe : ClientEvents
 {
     bool verbose = false;
     std::string dump_dir;
-    std::map<uint16_t, std::unique_ptr<std::ofstream>> dumps;
+    // per surface: the AVC420 stream, or AVC444's main view (YUV420 of the
+    // picture, surface-N.h264) and its auxiliary view (aux-N.h264: out of
+    // the way of a surface-*.h264 glob)
+    std::map<uint16_t, std::unique_ptr<std::ofstream>> dumps, aux_dumps;
     // with --dump-h264: one line per frame, "FRAME_ID SURFACE..." for the
-    // surfaces that got a picture in it, to put the pictures of the
-    // separately dumped streams back together
+    // surfaces whose surface-N.h264 got a picture in it, to put the pictures
+    // of the separately dumped streams back together
     std::unique_ptr<std::ofstream> frame_log;
     std::unique_ptr<std::ofstream> frame_times;  // "FRAME_ID MS_OF_DAY", the server's stamp
     std::string frame_surfaces;
@@ -501,18 +504,34 @@ struct Probe : ClientEvents
         frame_bytes += w.bitmap.size();
         if (decode && w.codec == kCodecAvc420)
             decode_picture(w);
-        if (w.codec == kCodecAvc420 && !dump_dir.empty()) {
-            const auto a = parse_avc420(w.bitmap);
-            if (!a)
-                return;
-            auto& f = dumps[w.surface];
-            if (!f)
-                f = std::make_unique<std::ofstream>(dump_dir + "/surface-" + std::to_string(w.surface) + ".h264",
-                                                    std::ios::binary);
-            f->write(reinterpret_cast<const char*>(a->bitstream.data()),
-                     static_cast<std::streamsize>(a->bitstream.size()));
-            frame_surfaces += " " + std::to_string(w.surface);
+        if (dump_dir.empty())
+            return;
+        if (w.codec == kCodecAvc420) {
+            if (const auto a = parse_avc420(w.bitmap))
+                dump(dumps, w.surface, "surface-", a->bitstream);
+        } else if (w.codec == kCodecAvc444 || w.codec == kCodecAvc444v2) {
+            // LC 0: main view then auxiliary view, 1: main only, 2: auxiliary only
+            if (const auto a = parse_avc444(w.bitmap)) {
+                if (a->lc == 2) {
+                    dump(aux_dumps, w.surface, "aux-", a->stream1.bitstream, false);
+                } else {
+                    dump(dumps, w.surface, "surface-", a->stream1.bitstream);
+                    if (a->stream2)
+                        dump(aux_dumps, w.surface, "aux-", a->stream2->bitstream, false);
+                }
+            }
         }
+    }
+    void dump(std::map<uint16_t, std::unique_ptr<std::ofstream>>& files, uint16_t surface, const char* prefix,
+              ByteView bitstream, bool main = true)
+    {
+        auto& f = files[surface];
+        if (!f)
+            f = std::make_unique<std::ofstream>(dump_dir + "/" + prefix + std::to_string(surface) + ".h264",
+                                                std::ios::binary);
+        f->write(reinterpret_cast<const char*>(bitstream.data()), static_cast<std::streamsize>(bitstream.size()));
+        if (main)
+            frame_surfaces += " " + std::to_string(surface);
     }
     void decode_picture(const GfxWireToSurface1& w)
     {
@@ -669,7 +688,8 @@ void usage()
                  "  -p PASSWORD    password\n"
                  "  -s WxH         desktop size (1920x1080)\n"
                  "  -t SECONDS     run time, 0 = until the server disconnects (10)\n"
-                 "  --dump-h264 DIR  write the H.264 stream of every surface to DIR, and\n"
+                 "  --dump-h264 DIR  write the H.264 stream of every surface to DIR (AVC444:\n"
+                 "                   the main view, and the auxiliary one to aux-N.h264), and\n"
                  "                   DIR/frames.txt: per frame its id and surfaces\n"
                  "                   DIR/frame_times.txt: per frame its id and server time\n"
                  "  --audio FILE   play nothing, but take the sound ([MS-RDPEA]) and write it\n"

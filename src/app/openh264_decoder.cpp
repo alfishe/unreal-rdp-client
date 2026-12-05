@@ -21,10 +21,12 @@
 
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "app/frame_pool.h"
@@ -314,12 +316,49 @@ std::unique_ptr<VideoDecoder> make_software_decoder(std::string* err, VideoRange
     return d;
 }
 
+namespace {
+
+// A hardware decoder that, once it hangs (VideoDecoder::hung), hands over to
+// the next decoder of the choice (the hung device skipped), which decodes the
+// access unit the hang came at; a hang comes at the first picture (an IDR
+// one), later ones recover at the next IDR picture.
+class Replaceable final : public VideoDecoder
+{
+public:
+    Replaceable(std::unique_ptr<VideoDecoder> d, DecoderChoice choice, VideoRange range)
+        : d_(std::move(d)), choice_(choice), range_(range)
+    {
+    }
+    bool decode(ByteView annexb, DecodedPicture* out) override
+    {
+        if (!d_)
+            return false;
+        const bool ok = d_->decode(annexb, out);
+        if (ok || !d_->hung())
+            return ok;
+        std::string err;
+        auto next = make_video_decoder(choice_, range_, &err);
+        std::fprintf(stderr, "urdpc: %s gave up (a hung driver or a lost device); decoding with %s\n",
+                     d_->name().c_str(), next ? next->name().c_str() : ("nothing (" + err + ")").c_str());
+        d_ = std::move(next);  // the hung one leaves its device as it is
+        return d_ && d_->decode(annexb, out);
+    }
+    std::string name() const override { return d_ ? d_->name() : "none"; }
+
+private:
+    std::unique_ptr<VideoDecoder> d_;
+    DecoderChoice choice_;
+    VideoRange range_;
+};
+
+}  // namespace
+
 std::unique_ptr<VideoDecoder> make_video_decoder(DecoderChoice choice, VideoRange range, std::string* err)
 {
     if (choice == DecoderChoice::Auto || choice == DecoderChoice::Hardware) {
         std::string hw_err;
         if (auto d = make_platform_decoder(&hw_err, range))
-            return d;
+            return std::make_unique<Replaceable>(std::move(d), choice, range);
         if (choice == DecoderChoice::Hardware) {
             *err = hw_err.empty() ? "no hardware decoder here" : hw_err;
             return nullptr;

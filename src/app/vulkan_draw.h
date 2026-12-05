@@ -48,8 +48,13 @@ public:
     // Ends and submits the frame (waiting on `wait` before drawing into the
     // image, signalling `signal` after, both optional). False on failure.
     virtual bool submit(VkSemaphore wait, VkSemaphore signal) = 0;
-    // waits for the submitted frame's work
+    // waits for the submitted frame's work, up to vk::OneShot::kDeadlineNs;
+    // not done by then: stuck
     virtual void finish() = 0;
+    // A frame's work was not done in time (a device or driver that hangs):
+    // nothing is drawn from now on (begin() fails), and what that frame
+    // uses is never freed (the GPU's still).
+    virtual bool stuck() const = 0;
 
     // The layers drawn offscreen into w x h, read back: B G R A bytes, rows
     // of w * 4 (snapshots, tests). False on failure.

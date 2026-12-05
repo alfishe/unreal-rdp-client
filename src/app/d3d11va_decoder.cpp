@@ -83,6 +83,7 @@ struct Device
     ComPtr<ID3D11VideoContext> video_ctx;
     std::string adapter;
     bool gpu = false;  // the shared device: pictures stay on it
+    const d3d11::Device* shared = nullptr;
 };
 
 std::optional<Device> open_device(std::string* err, bool gpu)
@@ -95,6 +96,7 @@ std::optional<Device> open_device(std::string* err, bool gpu)
         d.dev = shared->dev;
         d.ctx = shared->ctx;
         d.gpu = true;
+        d.shared = shared;
     } else {
         HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                                        nullptr, 0, D3D11_SDK_VERSION, &d.dev, nullptr, &d.ctx);
@@ -144,10 +146,18 @@ public:
 
     std::string name() const override { return "D3D11VA (" + dev_.adapter + ")"; }
 
+    // the device was lost (reset by Windows): make_video_decoder's wrapper
+    // takes a new decoder, on a new device
+    bool hung() const override { return lost_ || device_lost(); }
+
     bool decode(ByteView annexb, DecodedPicture* out) override
     {
         *out = {};
-        if (annexb.empty())
+        if (!lost_ && device_lost()) {
+            std::fprintf(stderr, "urdpc: D3D11VA: the device (%s) was lost\n", dev_.adapter.c_str());
+            lost_ = true;
+        }
+        if (annexb.empty() || lost_)
             return false;
         bool ok = true;
         for (const ByteView unit : split_annexb(annexb)) {
@@ -606,6 +616,11 @@ private:
     ComPtr<ID3D11Texture2D> surfaces_;  // kSurfaces slices
     std::array<ComPtr<ID3D11VideoDecoderOutputView>, kSurfaces> views_;
     ComPtr<ID3D11Texture2D> staging_;  // a picture copied out through it
+    bool lost_ = false;
+    bool device_lost() const
+    {
+        return (dev_.shared && d3d11::lost(*dev_.shared)) || dev_.dev->GetDeviceRemovedReason() != S_OK;
+    }
     int next_surface_ = 0;
     uint32_t coded_w_ = 0, coded_h_ = 0;
     uint32_t report_ = 0;  // StatusReportFeedbackNumber

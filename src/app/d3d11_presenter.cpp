@@ -189,6 +189,7 @@ public:
     }
 
     bool shows_rgb() const override { return true; }
+    bool device_lost() const override { return dev_ && d3d11::lost(*dev_); }
 
     void set_desktop(uint32_t width, uint32_t height, bool stretch) override
     {
@@ -199,6 +200,15 @@ public:
 
     bool present(const std::vector<Layer>& layers, uint64_t number, int64_t, const std::string& snapshot) override
     {
+        // URDPC_TEST_D3D11_LOST=N (tests): the device taken for lost at the
+        // N-th present, as after a reset
+        if (test_lose_at_ && ++presents_ == test_lose_at_) {
+            std::fprintf(stderr, "urdpc: d3d11: device taken for lost at present %ld (URDPC_TEST_D3D11_LOST)\n",
+                         presents_);
+            d3d11::test_lose(*dev_);
+        }
+        if (device_lost())
+            return false;
         int pw = 0, ph = 0;
         SDL_GetWindowSizeInPixels(window_, &pw, &ph);
         if (pw <= 0 || ph <= 0)
@@ -222,7 +232,7 @@ public:
             draw_->draw(target_.Get(), buf_w_, buf_h_, layers, viewport_);
         }
         if (draw_->skipped() && !told_skipped_) {
-            std::fprintf(stderr, "urdpc: d3d11: pictures of a kind it does not draw left out\n");
+            std::fprintf(stderr, "urdpc: d3d11: pictures it cannot draw left out (a kind or a lost device's)\n");
             told_skipped_ = true;
         }
         if (!snapshot.empty()) {
@@ -261,7 +271,7 @@ public:
         if (!ok)
             return false;
         if (layers_->skipped() && !told_skipped_) {
-            std::fprintf(stderr, "urdpc: d3d11: pictures of a kind it does not draw left out\n");
+            std::fprintf(stderr, "urdpc: d3d11: pictures it cannot draw left out (a kind or a lost device's)\n");
             told_skipped_ = true;
         }
         if (!snapshot.empty())
@@ -592,6 +602,8 @@ private:
     bool overlays_ = false;
     std::unique_ptr<DcompLayers> layers_;  // the layers mode
     const d3d11::Device* dev_ = nullptr;
+    long test_lose_at_ = std::getenv("URDPC_TEST_D3D11_LOST") ? std::atol(std::getenv("URDPC_TEST_D3D11_LOST")) : 0;
+    long presents_ = 0;
     std::unique_ptr<D3d11Draw> draw_;
     ComPtr<IDXGISwapChain1> swap_;
     ComPtr<ID3D11RenderTargetView> target_;

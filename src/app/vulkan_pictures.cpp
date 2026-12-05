@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "app/vulkan_pictures.h"
 
+#include <cstdio>
 #include <cstring>
 
 namespace urdpc::vk {
@@ -71,6 +72,8 @@ void image_barrier(const Device& d, VkCommandBuffer cmd, VkImage image, VkImageL
 
 OneShot::~OneShot()
 {
+    if (stuck_)
+        return;  // the command buffer may still be pending: left as it is
     if (fence_)
         d_.vkDestroyFence(d_.dev, fence_, nullptr);
     if (pool_)
@@ -79,6 +82,8 @@ OneShot::~OneShot()
 
 bool OneShot::run(const std::function<void(VkCommandBuffer)>& fill)
 {
+    if (stuck_)
+        return false;
     if (!pool_) {
         VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pc.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -114,8 +119,36 @@ bool OneShot::run(const std::function<void(VkCommandBuffer)>& fill)
     }
     if (r != VK_SUCCESS)
         return false;
-    r = d_.vkWaitForFences(d_.dev, 1, &fence_, VK_TRUE, UINT64_MAX);
+    r = d_.vkWaitForFences(d_.dev, 1, &fence_, VK_TRUE, kDeadlineNs);
+    if (r == VK_TIMEOUT) {
+        std::fprintf(stderr, "urdpc: Vulkan: GPU work not done in %d s (%s hangs): not waited for again\n",
+                     static_cast<int>(kDeadlineNs / 1'000'000'000), d_.name.c_str());
+        stuck_ = true;
+        return false;
+    }
     d_.vkResetFences(d_.dev, 1, &fence_);
+    return r == VK_SUCCESS;
+}
+
+bool queue_done(const Device& d, uint64_t deadline_ns)
+{
+    VkFenceCreateInfo fc{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence = VK_NULL_HANDLE;
+    if (d.vkCreateFence(d.dev, &fc, nullptr, &fence) != VK_SUCCESS)
+        return false;
+    VkResult r;
+    {
+        std::lock_guard lk(d.queue_mx);
+        r = d.vkQueueSubmit(d.queue, 0, nullptr, fence);
+    }
+    if (r == VK_SUCCESS)
+        r = d.vkWaitForFences(d.dev, 1, &fence, VK_TRUE, deadline_ns);
+    if (r == VK_TIMEOUT) {
+        std::fprintf(stderr, "urdpc: Vulkan: the queue's work not done in %.1f s (%s hangs)\n",
+                     static_cast<double>(deadline_ns) / 1e9, d.name.c_str());
+        return false;  // the fence is the GPU's still
+    }
+    d.vkDestroyFence(d.dev, fence, nullptr);
     return r == VK_SUCCESS;
 }
 

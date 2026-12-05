@@ -79,20 +79,33 @@ private:
 
 // One-shot GPU work from a thread of its own (a decoder's): records with
 // `fill` into a command buffer of this object's pool, submits on the shared
-// queue and waits. One per thread (not shared).
+// queue and waits. One per thread (not shared). Work not done within
+// kDeadline (a device or driver that hangs) fails, and so does every run
+// after it: its command buffer is still the GPU's, never touched again
+// (the callers go on through memory, or without the picture).
 class OneShot
 {
 public:
+    static constexpr uint64_t kDeadlineNs = 3'000'000'000;
+
     explicit OneShot(const Device& d) : d_(d) {}
     ~OneShot();
     bool run(const std::function<void(VkCommandBuffer)>& fill);
+    bool stuck() const { return stuck_; }
 
 private:
     const Device& d_;
+    bool stuck_ = false;
     VkCommandPool pool_ = VK_NULL_HANDLE;
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;
 };
+
+// vkQueueWaitIdle of the presenter's queue (d.queue), with a deadline
+// (OneShot's unless given): an empty batch's fence signals once everything
+// submitted before it is done. False: not done in time (a device or driver
+// that hangs; the fence is left to the GPU) or failed.
+bool queue_done(const Device& d, uint64_t deadline_ns = OneShot::kDeadlineNs);
 
 // a memory barrier on an image (one mip, one layer, colour)
 void image_barrier(const Device& d, VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to,

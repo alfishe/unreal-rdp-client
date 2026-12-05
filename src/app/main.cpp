@@ -153,6 +153,8 @@ public:
     // refused (Set Error Info "denied")?
     bool logged_in() const { return logged_in_; }
     bool denied() const { return denied_; }
+    // the session ended because the GPU hangs (Presenter::failed)
+    bool gpu_hung() const { return gpu_hung_; }
 
     // SDL must be initialized (main() does it, with its video for the SDL
     // frontend).
@@ -325,6 +327,16 @@ public:
             running_ = false;
         if (running_)
             turn();
+        if (running_ && presenter_ && presenter_->failed()) {
+            // nothing would be shown again: said, not a frozen window
+            std::fprintf(stderr, "urdpc: the GPU hangs, nothing can be shown: the session ends (--presenter sdl "
+                                 "draws with SDL's renderer)\n");
+            running_ = false;
+            exit_code_ = 1;
+            gpu_hung_ = true;
+        }
+        if (running_ && presenter_ && presenter_->device_lost())
+            renew_presenter();
         loops_++;
         // the system tells no one of clipboard changes: look often
         uint64_t wake_at = now_ms() + (clip_ ? 250 : 1000);
@@ -669,6 +681,33 @@ private:
         if (presenter_->can_present_off_ui() && presenter_->has_refresh_clock())
             present_thread_ = std::make_unique<PreciseWaker>([this] { present_off_ui(); }, 2'000'000, 6'000'000);
         return true;
+    }
+
+    // The GPU's device was lost (Windows reset it, TDR): a new presenter on a
+    // new device, the decoders renew themselves (VideoDecoder::hung); the
+    // server is asked for the whole desktop again (the pictures held are the
+    // lost device's, not drawn). Lost three times within a minute, or no
+    // presenter made: the session ends.
+    void renew_presenter()
+    {
+        const uint64_t now = now_ms();
+        std::erase_if(losses_, [&](uint64_t t) { return now - t > 60'000; });
+        losses_.push_back(now);
+        std::fprintf(stderr, "urdpc: the GPU's device was lost (reset by the system): a new presenter\n");
+        present_thread_.reset();
+        layers_.clear();
+        presenter_.reset();
+        if (losses_.size() >= 3 || !make_presenter()) {
+            std::fprintf(stderr, "urdpc: %s: the session ends\n",
+                         losses_.size() >= 3 ? "the device was lost 3 times within a minute" : "no new presenter");
+            running_ = false;
+            exit_code_ = 1;
+            return;
+        }
+        set_presentation();
+        conn_->post([w = desktop_.width, h = desktop_.height](RdpClient& c) {
+            c.refresh(static_cast<uint16_t>(w), static_cast<uint16_t>(h));
+        });
     }
 
     // The presenting thread, at a hand-over: the job armed, presented.
@@ -1281,6 +1320,8 @@ private:
     bool running_ = true;
     std::atomic<bool> quit_signal_{false};  // SIGTERM and the like, from their thread
     int exit_code_ = 0;
+    bool gpu_hung_ = false;
+    std::vector<uint64_t> losses_;  // when the GPU's device was lost (ms)
     bool logged_in_ = false;
     std::atomic<bool> denied_{false};
     bool dirty_ = false;
@@ -1484,6 +1525,12 @@ int main(int argc, char** argv)
         run.password = login->password;
         App app(std::move(run), native);
         code = app.run();
+        if (app.gpu_hung()) {
+            // what is left of the GPU's work is not freed: the driver's
+            // teardown at exit would wait for it for good (NVIDIA) or abort
+            std::fflush(nullptr);
+            std::_Exit(code);
+        }
         after_login(lc, *login, app.logged_in(), app.denied());
         if (!app.denied() || quit_signals::received())
             break;

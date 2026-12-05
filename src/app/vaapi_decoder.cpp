@@ -31,14 +31,18 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
+#include "app/deadline_worker.h"
 #include "app/frame_pool.h"
 #include "app/nv12.h"
 #include "app/vulkan_pictures.h"
@@ -135,11 +139,23 @@ const Va& va()
     return loaded;
 }
 
+// Render nodes whose driver hung in this process (a vaSyncSurface that
+// never returned): not opened again.
+std::mutex hung_mx;
+std::set<std::string> hung_paths;
+
+bool hung_before(const std::string& path)
+{
+    std::lock_guard lk(hung_mx);
+    return hung_paths.count(path) != 0;
+}
+
 // A render node with a display that decodes H.264.
 struct Device
 {
     int fd = -1;
     VADisplay dpy = nullptr;
+    std::string path;
     std::string vendor;
     std::vector<VAProfile> profiles;
 
@@ -151,6 +167,7 @@ struct Device
     {
         std::swap(fd, o.fd);
         std::swap(dpy, o.dpy);
+        path.swap(o.path);
         vendor.swap(o.vendor);
         profiles.swap(o.profiles);
         return *this;
@@ -175,6 +192,9 @@ std::optional<Device> open_device(const std::string& path, bool nvdec_wrapper_ok
 {
     const Va& v = va();
     Device d;
+    if (hung_before(path))
+        return std::nullopt;
+    d.path = path;
     d.fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
     if (d.fd < 0)
         return std::nullopt;
@@ -207,7 +227,8 @@ std::optional<Device> find_device(std::string* err)
     if (const char* path = std::getenv("URDPC_VA_DEVICE")) {
         if (auto d = open_device(path, true))
             return d;
-        *err = std::string("VA-API: ") + path + " does not decode H.264";
+        *err = std::string("VA-API: ") + path +
+               (hung_before(path) ? "'s driver hung before" : " does not decode H.264");
         return std::nullopt;
     }
     for (int i = 128; i < 192; i++)
@@ -265,6 +286,37 @@ struct Imported
     VkDeviceMemory mem[2] = {};
 };
 
+// vaSyncSurface with a deadline. libva cannot cancel a call, and a driver
+// may never return: nvidia-vaapi-driver 0.0.8 waits for a surface without a
+// time limit, and it is never signalled when the driver fails to export the
+// decoded picture (its EGL backend on driver 580: "CUDA ERROR 'invalid
+// resource handle'"). The call is made on a thread of its own (named
+// urdpc-va-sync, deadline_worker.h); one that has not returned in time is
+// cancelled: the wait that never ends is a cancellation point there
+// (pthread_cond_wait), the thread unwinds and frees what it holds. Elsewhere
+// the cancel stays pending, the thread is left in the call. The display is
+// left as it is either way.
+class Syncer
+{
+public:
+    static constexpr auto kDeadline = std::chrono::seconds(3);
+
+    explicit Syncer(VADisplay dpy) : dpy_(dpy) {}
+
+    // nullopt: no answer within the deadline (the thread is still in the call)
+    std::optional<VAStatus> sync(VASurfaceID surface)
+    {
+        if (!worker_.run([dpy = dpy_, surface, r = result_] { *r = va().vaSyncSurface(dpy, surface); }, kDeadline))
+            return std::nullopt;
+        return *result_;
+    }
+
+private:
+    VADisplay dpy_;
+    std::shared_ptr<VAStatus> result_ = std::make_shared<VAStatus>(VA_STATUS_SUCCESS);  // the job's too
+    DeadlineWorker worker_{"urdpc-va-sync", true};
+};
+
 std::atomic<uint64_t> next_va_id{1};
 std::atomic<uint64_t> next_va_serial{1};
 
@@ -284,16 +336,27 @@ public:
 
     ~VaapiDecoder() override
     {
-        close_context();
+        if (hung_) {
+            // the driver is inside a call on this display: nothing of it is
+            // touched again (freeing could block as well), all of it is left
+            new Device(std::move(dev_));
+            imports_.clear();
+        } else {
+            close_context();
+        }
         vk_shot_.reset();
     }
+
+    bool hung() const override { return hung_; }
 
     std::string name() const override { return "VA-API (" + dev_.vendor + (vk_ ? ", to Vulkan" : "") + ")"; }
 
     bool decode(ByteView annexb, DecodedPicture* out) override
     {
         *out = {};
-        if (annexb.empty())
+        if (!hung_ && hung_before(dev_.path))
+            hung_ = true;  // another decoder on the device found it hung
+        if (annexb.empty() || hung_)
             return false;
         bool ok = true;
         for (const ByteView unit : split_annexb(annexb)) {
@@ -647,7 +710,16 @@ private:
     bool copy_out(int index, DecodedPicture* out)
     {
         const VASurfaceID surface = surfaces_[static_cast<size_t>(index)];
-        if (v_.vaSyncSurface(dev_.dpy, surface) != VA_STATUS_SUCCESS)
+        const auto synced = syncer_.sync(surface);
+        if (!synced) {
+            std::fprintf(stderr, "urdpc: VA-API: %s (%s) did not finish a picture in %d s: its driver hangs, not used again\n",
+                         dev_.path.c_str(), dev_.vendor.c_str(), static_cast<int>(Syncer::kDeadline.count()));
+            hung_ = true;
+            std::lock_guard lk(hung_mx);
+            hung_paths.insert(dev_.path);
+            return false;
+        }
+        if (*synced != VA_STATUS_SUCCESS)
             return false;
         if (vk_) {
             if (copy_to_vulkan(surface, out))
@@ -903,6 +975,8 @@ private:
     std::shared_ptr<vk::PicturePool> vk_pool_;
     std::unique_ptr<vk::OneShot> vk_shot_;
     std::map<VASurfaceID, Imported> imports_;  // of this context's surfaces
+    Syncer syncer_{dev_.dpy};
+    bool hung_ = false;
 };
 
 }  // namespace
