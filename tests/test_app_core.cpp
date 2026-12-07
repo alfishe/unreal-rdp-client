@@ -1621,13 +1621,23 @@ static void test_mac_scancodes()
 
 static void test_mac_wheel()
 {
-    // a wheel: whole notches away from zero, x as SDL negates it
+    // a wheel: one notch an event whatever macOS scaled it to, x negated
     WheelNotches w = mac_wheel(false, 0.2, -0.3, 0, 0);
     CHECK_EQ(w.x, -1.0f);
     CHECK_EQ(w.y, -1.0f);
-    w = mac_wheel(false, -2.5, 1.0, 0, 0);
+    w = mac_wheel(false, -2.5, 8.7, 0, 0);
+    CHECK_EQ(w.x, 1.0f);
+    CHECK_EQ(w.y, 1.0f);
+    w = mac_wheel(false, 0, -12.0, 0, 0);
+    CHECK_EQ(w.x, 0.0f);
+    CHECK_EQ(w.y, -1.0f);
+    // A/B: the scaled delta in whole notches away from zero
+    w = mac_wheel(false, -2.5, 1.0, 0, 0, true);
     CHECK_EQ(w.x, 3.0f);
     CHECK_EQ(w.y, 1.0f);
+    w = mac_wheel(false, 0.2, -0.3, 0, 0, true);
+    CHECK_EQ(w.x, -1.0f);
+    CHECK_EQ(w.y, -1.0f);
     w = mac_wheel(false, 0, 0, 5, 5);
     CHECK_EQ(w.x, 0.0f);
     CHECK_EQ(w.y, 0.0f);

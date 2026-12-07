@@ -63,7 +63,8 @@ int mac_scancode(unsigned keycode, bool iso)
     return keycode < 128 ? kDarwinScancodes[keycode] : 0;
 }
 
-WheelNotches mac_wheel(bool precise, double delta_x, double delta_y, double scrolling_x, double scrolling_y)
+WheelNotches mac_wheel(bool precise, double delta_x, double delta_y, double scrolling_x, double scrolling_y,
+                       bool accelerated)
 {
     WheelNotches w;
     if (precise) {
@@ -71,10 +72,12 @@ WheelNotches mac_wheel(bool precise, double delta_x, double delta_y, double scro
         w.y = static_cast<float>(scrolling_y * 0.1);
         return w;
     }
-    // a wheel: whole notches, a part of one counts as one
+    // a wheel: one notch an event (its sign), or (A/B) the scaled delta in
+    // whole notches, a part of one counting as one
+    const auto one = [](double v) { return v > 0 ? 1.0 : v < 0 ? -1.0 : 0.0; };
     const auto away = [](double v) { return v > 0 ? std::ceil(v) : v < 0 ? std::floor(v) : 0.0; };
-    w.x = static_cast<float>(away(-delta_x));
-    w.y = static_cast<float>(away(delta_y));
+    w.x = static_cast<float>(accelerated ? away(-delta_x) : one(-delta_x));
+    w.y = static_cast<float>(accelerated ? away(delta_y) : one(delta_y));
     return w;
 }
 

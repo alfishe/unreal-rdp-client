@@ -467,9 +467,11 @@ public:
             break;
         }
         case NSEventTypeScrollWheel: {
-            // the direction setting is applied by the system already
-            const WheelNotches w =
-                mac_wheel(e.hasPreciseScrollingDeltas, e.deltaX, e.deltaY, e.scrollingDeltaX, e.scrollingDeltaY);
+            // the direction setting is applied by the system already;
+            // URDPC_AB_WHEEL_ACCEL=1 (A/B): macOS's wheel speed-up passed on
+            static const bool accel = std::getenv("URDPC_AB_WHEEL_ACCEL") != nullptr;
+            const WheelNotches w = mac_wheel(e.hasPreciseScrollingDeltas, e.deltaX, e.deltaY, e.scrollingDeltaX,
+                                             e.scrollingDeltaY, accel);
             u.kind = UiEvent::Kind::Wheel;
             u.wheel_x = w.x;
             u.wheel_y = w.y;

@@ -33,13 +33,20 @@ enum : unsigned {
 // an ISO keyboard, whose keys left of 1 and left of Z come swapped.
 int mac_scancode(unsigned keycode, bool iso);
 
-// A scroll event in notches: y up, x right (SDL's Cocoa_HandleMouseWheel).
+// A scroll event in notches: y up, x right. A wheel (not `precise`): one
+// notch an event, as a Windows client sends a click of the wheel. macOS
+// sends an event a click but scales its delta with the wheel's speed (1, then
+// 3, 8...), and the remote system accelerates again: slow, then a jump.
+// `accelerated` (A/B): the scaled delta in whole notches, as SDL's
+// Cocoa_HandleMouseWheel. A trackpad or Magic Mouse (`precise`): a tenth of
+// its pixels, fractions kept.
 struct WheelNotches
 {
     float x = 0;
     float y = 0;
 };
-WheelNotches mac_wheel(bool precise, double delta_x, double delta_y, double scrolling_x, double scrolling_y);
+WheelNotches mac_wheel(bool precise, double delta_x, double delta_y, double scrolling_x, double scrolling_y,
+                       bool accelerated = false);
 
 // The keys held and the lock states; key events out as SDL sends them: each
 // change once, a press of a held key as a repeat, no release of a key not
