@@ -731,7 +731,8 @@ if(URDPC_BUILD_TESTS)
             target_include_directories(test_d3d11_presenter PRIVATE tests)
             target_compile_options(test_d3d11_presenter PRIVATE ${URDPC_WARNINGS})
             add_test(NAME d3d11_presenter COMMAND test_d3d11_presenter)
-            set_tests_properties(d3d11_presenter PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+            # measures the display's real period: label timing, as audio_output_apple
+            set_tests_properties(d3d11_presenter PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60 LABELS timing)
             # AVC444 combined on the GPU
             add_executable(test_avc444_combine_d3d11 tests/test_avc444_combine_d3d11.cpp)
             target_link_libraries(test_avc444_combine_d3d11 PRIVATE urdpc_decode d3d11 dxgi)

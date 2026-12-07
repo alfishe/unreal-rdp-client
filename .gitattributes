@@ -1,3 +1,10 @@
+# LF everywhere, also on a Windows checkout (core.autocrlf, as on the CI's
+# runners): pages and files are embedded or compared byte for byte.
+# Later lines win.
+* text=auto eol=lf
+*.png binary
+*.icns binary
+*.ico binary
 # kept byte for byte: test data, vendored sources as released
 tests/data/** binary
-3rdparty/** -text
+3rdparty/** -text -eol
