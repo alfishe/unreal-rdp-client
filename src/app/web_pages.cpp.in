@@ -5,13 +5,24 @@
 namespace urdpc {
 
 namespace {
-const char* const kLoginHtml = R"urdpc_html(@URDPC_LOGIN_HTML@)urdpc_html";
-const char* const kManagerHtml = R"urdpc_html(@URDPC_MANAGER_HTML@)urdpc_html";
+// each page in pieces (MSVC before VS 18 takes no literal over 16 KB)
+const char* const kLoginHtml[] = {
+@URDPC_LOGIN_HTML@    nullptr};
+const char* const kManagerHtml[] = {
+@URDPC_MANAGER_HTML@    nullptr};
+
+std::string joined(const char* const* pieces)
+{
+    std::string s;
+    for (; *pieces; pieces++)
+        s += *pieces;
+    return s;
+}
 }  // namespace
 
 std::string login_page(const FlatJson& init)
 {
-    std::string page = kLoginHtml;
+    std::string page = joined(kLoginHtml);
     const std::string marker = "/*INIT*/{}";
     const auto at = page.find(marker);
     if (at != std::string::npos)
@@ -21,7 +32,7 @@ std::string login_page(const FlatJson& init)
 
 std::string manager_page()
 {
-    return kManagerHtml;
+    return joined(kManagerHtml);
 }
 
 }  // namespace urdpc

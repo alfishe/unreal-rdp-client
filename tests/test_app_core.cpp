@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Platform-free parts of the application: the resize policy and the key map.
+#include <iterator>
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_scancode.h>
 
@@ -1242,6 +1243,22 @@ static void test_login_page()
     CHECK(page.find("urdpc_answer(") != std::string::npos);
 }
 
+// the pages embedded (in pieces, web_pages.cpp.in) are the files byte for byte
+static void test_embedded_pages()
+{
+    auto file = [](const char* name) {
+        std::ifstream f(std::string(URDPC_UI_DIR) + "/" + name, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    };
+    const std::string manager = file("manager.html");
+    CHECK(manager.size() > 16000);  // more than one piece
+    CHECK(manager_page() == manager);
+    const std::string login = file("login.html");
+    const auto at = login.find("/*INIT*/{}");
+    CHECK(at != std::string::npos);
+    CHECK(login_page(FlatJson{}) == login.substr(0, at) + "{}" + login.substr(at + 10));
+}
+
 static void test_login_choice()
 {
     const std::string path = "test_login.d/logins";
@@ -1709,6 +1726,7 @@ int main(int argc, char** argv)
     test_credentials();
     test_flat_json();
     test_login_page();
+    test_embedded_pages();
     test_login_choice();
     test_known_hosts();
     test_settings();
