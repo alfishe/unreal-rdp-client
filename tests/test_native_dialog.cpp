@@ -27,6 +27,7 @@
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -34,6 +35,7 @@
 #include "app/credentials.h"
 #include "app/json.h"
 #include "app/manager.h"
+#include "app/session_phase.h"
 #include "app/native_dialog.h"
 #include "app/profiles.h"
 #include "app/utf8_env.h"
@@ -510,6 +512,14 @@ void test_manager()
         at(4);
         const std::string second = item_field(d, 1, "id");
         press(d, "item:" + second);
+        // connecting until the session says the desktop shows (app/session_phase.h)
+        CHECK(wait_until([&] { return item_field(d, 1, "state") == "Connecting\xe2\x80\xa6"; }));
+        CHECK(str_of(d, "count") == "2 connections");
+        const std::string phase_file = phase_file_for_log(dir + "/logs/" + second + ".log");
+        std::filesystem::create_directories(dir + "/logs");
+        std::ofstream(phase_file) << "certificate\n";
+        CHECK(wait_until([&] { return item_field(d, 1, "state") == "Waiting: the server's certificate changed"; }));
+        std::ofstream(phase_file) << "connected\n";
         CHECK(wait_until([&] { return item_field(d, 1, "state") == "Connected"; }));
         CHECK(str_of(d, "count") == "2 connections, 1 connected");
         shot(d, "connected-dark");
@@ -523,7 +533,7 @@ void test_manager()
         fl.end(100, 0);
         CHECK(wait_until([&] { return item_field(d, 1, "state").empty(); }));
         press(d, "item:" + second);
-        CHECK(wait_until([&] { return item_field(d, 1, "state") == "Connected"; }));
+        CHECK(wait_until([&] { return item_field(d, 1, "state") == "Connecting\xe2\x80\xa6"; }));
         fl.end(101, 1);
         CHECK(wait_until([&] { return item_field(d, 1, "state").find("error (1)") != std::string::npos; }));
 

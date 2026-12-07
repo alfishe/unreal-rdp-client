@@ -266,6 +266,10 @@ struct Probe : ClientEvents
     bool get_asked = false;
     std::atomic<int> get_result{0};  // 0 waiting, 1 done, -1 failed
     bool clip_stop = false;          // stop once the get is done
+    // --clip-clear-after: the clipboard emptied that long after it is ready
+    int clear_after_ms = 0;
+    std::thread clearer;
+    std::atomic<bool> ending{false};
     // files being fetched
     std::vector<ClipFile> get_files;
     size_t get_index = 0;
@@ -306,6 +310,19 @@ struct Probe : ClientEvents
             const ClipKind k = put->kind;
             conn->post([k](RdpClient& c) { c.clip_local_changed({k}); });
         }
+        if (clear_after_ms > 0 && !clearer.joinable())
+            clearer = std::thread([this] {
+                for (int t = 0; t < clear_after_ms && !ending; t += 50)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                if (ending)
+                    return;
+                conn->post([this](RdpClient& c) {
+                    put.reset();
+                    c.clip_local_changed({});
+                    std::printf("clip: cleared\n");
+                    std::fflush(stdout);
+                });
+            });
     }
 
     void on_clip_remote_formats(const std::vector<ClipKind>& kinds) override
@@ -718,6 +735,7 @@ void usage()
                  "  --clip-get KIND:OUT  once the server's clipboard has KIND, fetch it to\n"
                  "                 OUT (files: into the directory OUT); \"clip: get KIND ok\"\n"
                  "  --clip-stop    end once the --clip-get is done (exit 4 if it failed)\n"
+                 "  --clip-clear-after SECONDS  empty the clipboard SECONDS after it is ready\n"
                  "  --no-clipboard no clipboard channel\n"
                  "  -v             verbose\n"
                  "  --trace        log every frame in and out\n");
@@ -848,6 +866,14 @@ int main(int argc, char** argv)
             probe.put = d;
         } else if (a == "--clip-stop")
             probe.clip_stop = true;
+        else if (a == "--clip-clear-after") {
+            const double v = std::atof(next().c_str());
+            if (v <= 0 || v > 3600) {
+                std::fprintf(stderr, "--clip-clear-after: 0..3600 s\n");
+                return 2;
+            }
+            probe.clear_after_ms = static_cast<int>(v * 1000);
+        }
         else if (a == "--no-clipboard")
             cfg.clipboard = false;
         else if (a == "--no-qoe")
@@ -973,6 +999,9 @@ int main(int argc, char** argv)
     std::string err;
     const bool ok = conn.run(host, port, &err);
     done = true;
+    probe.ending = true;
+    if (probe.clearer.joinable())
+        probe.clearer.join();
     if (timer.joinable())
         timer.join();
     if (mouser.joinable())

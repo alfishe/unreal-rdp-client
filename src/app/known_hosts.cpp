@@ -51,7 +51,7 @@ CertDecision decide_cert(bool trust_any, CertCheck check)
 }
 
 bool verify_server_cert(bool trust_any, const KnownHosts& known, const std::string& host, uint16_t port,
-                        const std::string& fingerprint, std::string* err, std::string* note)
+                        const std::string& fingerprint, std::string* err, std::string* note, CertChange* change)
 {
     std::string stored;
     const CertCheck c = trust_any ? CertCheck::New : known.check(host, port, fingerprint, &stored);
@@ -68,9 +68,35 @@ bool verify_server_cert(bool trust_any, const KnownHosts& known, const std::stri
     case CertDecision::Refuse:
         break;
     }
+    if (change)
+        *change = {stored, normalize(fingerprint)};
     *err = "the server's certificate changed (now " + fingerprint + ", known " + stored +
-           "); if that is expected, remove the line from " + known.path() + " or connect with --trust-any-cert";
+           "); if that is expected, trust the new one when asked, remove the line from " + known.path() +
+           " or connect with --trust-any-cert";
     return false;
+}
+
+std::string changed_cert_question(const std::string& host, uint16_t port, const CertChange& change)
+{
+    return "The certificate of " + key_of(host, port) + " changed.\n\nKnown: " + change.known +
+           "\nNow:   " + change.now +
+           "\n\nTrust the new one if the server's certificate was renewed or the server set up again. "
+           "Otherwise another computer may be answering in its name.";
+}
+
+bool trust_changed_cert(const KnownHosts& known, const std::string& host, uint16_t port, const CertChange& change,
+                        const std::function<bool(const std::string& question)>& ask, std::string* note)
+{
+    if (change.now.empty() || !ask || !ask(changed_cert_question(host, port, change))) {
+        *note = "the new certificate was not trusted";
+        return false;
+    }
+    if (!known.remember(host, port, change.now)) {
+        *note = "the new certificate " + change.now + " is trusted, but " + known.path() + " cannot be written";
+        return false;
+    }
+    *note = "the new certificate " + change.now + " trusted, remembered in " + known.path();
+    return true;
 }
 
 CertCheck KnownHosts::check(const std::string& host, uint16_t port, const std::string& sha256_hex,

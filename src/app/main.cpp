@@ -16,6 +16,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -23,12 +24,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string>
 #include <thread>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #include "app/audio_player.h"
 #include "app/avc444_combiner.h"
@@ -38,8 +44,10 @@
 #include "app/bitrate.h"
 #include "app/clip_sync.h"
 #include "app/frontend.h"
+#include "app/gpu_fallback.h"
 #include "app/config.h"
 #include "app/known_hosts.h"
+#include "app/session_phase.h"
 #include "app/launcher.h"
 #include "app/manager.h"
 #include "app/login.h"
@@ -107,6 +115,37 @@ bool use_native_frontend(const Options& o)
     return !(f && std::string(f) == "sdl");
 }
 
+// The server's certificate changed (app/known_hosts.h): a message box where
+// windows can be shown (SDL's: the system's alert, before or without SDL's
+// video), else the terminal; no answer is no.
+bool ask_trust_new_cert(const std::string& question)
+{
+    if (native_dialogs_available()) {
+        const SDL_MessageBoxButtonData buttons[] = {
+            {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 0, "Cancel"},
+            {0, 1, "Trust the new certificate"},
+        };
+        const SDL_MessageBoxData box{SDL_MESSAGEBOX_WARNING, nullptr, "urdpc: the server's certificate changed",
+                                     question.c_str(), 2, buttons, nullptr};
+        int id = 0;
+        if (SDL_ShowMessageBox(&box, &id))
+            return id == 1;
+        std::fprintf(stderr, "urdpc: no message box: %s\n", SDL_GetError());
+    }
+#if defined(_WIN32)
+    return false;
+#else
+    if (!isatty(STDIN_FILENO))
+        return false;
+    std::fprintf(stderr, "%s\nTrust the new certificate? [y/N] ", question.c_str());
+    std::fflush(stderr);
+    std::string answer;
+    if (!std::getline(std::cin, answer))
+        return false;
+    return answer == "y" || answer == "Y" || answer == "yes" || answer == "Yes";
+#endif
+}
+
 // ClipSync's side of the connection: RdpClient's clipboard, on the I/O thread
 struct RdpClipLink : ClipLink
 {
@@ -139,10 +178,11 @@ public:
             std::fprintf(stderr, "urdpc: %s: %s\n", conf.c_str(), w.c_str());
         const bool trust_any = opt_.trust_any_cert.value_or(s.trust_any_certificate.value_or(false));
         KnownHosts known(opt_.known_hosts.empty() ? dir + "/known_hosts" : opt_.known_hosts);
-        return [trust_any, known, host = opt_.host, port = opt_.port](const std::vector<uint8_t>& sha256,
-                                                                      std::string* err) {
+        return [trust_any, known, host = opt_.host, port = opt_.port,
+                change = cert_change_](const std::vector<uint8_t>& sha256, std::string* err) {
             std::string note;
-            const bool ok = verify_server_cert(trust_any, known, host, port, hex(sha256, ':'), err, &note);
+            const bool ok =
+                verify_server_cert(trust_any, known, host, port, hex(sha256, ':'), err, &note, change.get());
             if (!note.empty())
                 std::fprintf(stderr, "urdpc: %s\n", note.c_str());
             return ok;
@@ -153,8 +193,15 @@ public:
     // refused (Set Error Info "denied")?
     bool logged_in() const { return logged_in_; }
     bool denied() const { return denied_; }
-    // the session ended because the GPU hangs (Presenter::failed)
+    // refused because the server's certificate changed: what changed
+    std::optional<CertChange> cert_change() const
+    {
+        return cert_change_->now.empty() ? std::nullopt : std::optional<CertChange>(*cert_change_);
+    }
+    // the session ended because the GPU hangs (Presenter::failed), and the
+    // window then (for urdpc started again without the GPU)
     bool gpu_hung() const { return gpu_hung_; }
+    const GpuFallback& hung_window() const { return hung_window_; }
 
     // SDL must be initialized (main() does it, with its video for the SDL
     // frontend).
@@ -328,12 +375,17 @@ public:
         if (running_)
             turn();
         if (running_ && presenter_ && presenter_->failed()) {
-            // nothing would be shown again: said, not a frozen window
-            std::fprintf(stderr, "urdpc: the GPU hangs, nothing can be shown: the session ends (--presenter sdl "
-                                 "draws with SDL's renderer)\n");
+            // nothing would be shown again: said, not a frozen window; main()
+            // starts urdpc again without the GPU where it can
+            std::fprintf(stderr, "urdpc: the GPU hangs, nothing can be shown through it\n");
             running_ = false;
             exit_code_ = 1;
             gpu_hung_ = true;
+            const float density = std::max(frontend_->pixel_density(), 0.5f);
+            const Size px = frontend_->pixel_size();
+            hung_window_.width = static_cast<int>(std::lround(static_cast<float>(px.width) / density));
+            hung_window_.height = static_cast<int>(std::lround(static_cast<float>(px.height) / density));
+            hung_window_.fullscreen = frontend_->fullscreen();
         }
         if (running_ && presenter_ && presenter_->device_lost())
             renew_presenter();
@@ -559,8 +611,10 @@ private:
         }
         for (const auto& p : u.pointers)
             pointer(p);
-        if (!u.frames.empty() || u.desktop)
+        if ((!u.frames.empty() || u.desktop) && !logged_in_) {
             logged_in_ = true;
+            report_phase(kPhaseConnected);
+        }
         for (auto& f : u.frames) {
             if (probe_)
                 probe_->decoded(ticks_ms(), f.frame_id, probe_luma(f.layers));
@@ -1321,9 +1375,12 @@ private:
     std::atomic<bool> quit_signal_{false};  // SIGTERM and the like, from their thread
     int exit_code_ = 0;
     bool gpu_hung_ = false;
+    GpuFallback hung_window_;
     std::vector<uint64_t> losses_;  // when the GPU's device was lost (ms)
     bool logged_in_ = false;
     std::atomic<bool> denied_{false};
+    // written by the certificate check (connection thread), read after run()
+    std::shared_ptr<CertChange> cert_change_ = std::make_shared<CertChange>();
     bool dirty_ = false;
     Size desktop_;
     ResizePolicy policy_;
@@ -1476,8 +1533,28 @@ int main(int argc, char** argv)
         usage();
         return 2;
     }
+    // started again after the GPU hung (app/gpu_fallback.h): nothing on the
+    // GPU, the login and the window handed over
+    const bool without_gpu = gpu_fallback_active();
+    if (without_gpu) {
+        std::fprintf(stderr, "urdpc: started again without the GPU (it hung): decoding on the CPU, drawing with "
+                             "SDL's software renderer\n");
+        o.decoder = DecoderChoice::Software;
+        o.native_presenter = false;
+        if (auto f = gpu_fallback_take()) {
+            o.user = f->user;
+            o.password = f->password;
+            if (f->width > 0 && f->height > 0) {
+                o.width = f->width;
+                o.height = f->height;
+            }
+            o.fullscreen = f->fullscreen;
+        }
+    }
     for (const auto& [name, value] : sdl_hints())
         SDL_SetHint(name, value);
+    if (without_gpu)
+        SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");
     // the output's buffer: SDL's default on macOS is 1024 frames, two of
     // which (~43 ms at 48 kHz) are always ahead of what is heard
     if (o.audio_device_frames > 0)
@@ -1514,6 +1591,7 @@ int main(int argc, char** argv)
     std::string error;
     std::optional<LoginChoice> last;
     for (bool retry = false;; retry = true) {
+        report_phase(kPhaseLogin);
         const auto login = choose_login(lc, error, last ? &*last : nullptr);
         if (!login) {
             code = retry ? 1 : 0;
@@ -1523,11 +1601,36 @@ int main(int argc, char** argv)
         Options run = o;
         run.user = login->user;
         run.password = login->password;
-        App app(std::move(run), native);
-        code = app.run();
+        report_phase(kPhaseConnecting);
+        auto app_ptr = std::make_unique<App>(run, native);
+        code = app_ptr->run();
+        // the server's certificate changed: the user decides; trusted, the
+        // same login connects again
+        if (const auto change = app_ptr->cert_change()) {
+            const KnownHosts known(o.known_hosts.empty() ? config_dir() + "/known_hosts" : o.known_hosts);
+            std::string note;
+            report_phase(kPhaseCertificate);
+            const bool trusted = trust_changed_cert(known, o.host, o.port, *change, ask_trust_new_cert, &note);
+            std::fprintf(stderr, "urdpc: %s\n", note.c_str());
+            if (trusted) {
+                report_phase(kPhaseConnecting);
+                app_ptr = std::make_unique<App>(run, native);
+                code = app_ptr->run();
+            }
+        }
+        App& app = *app_ptr;
         if (app.gpu_hung()) {
             // what is left of the GPU's work is not freed: the driver's
-            // teardown at exit would wait for it for good (NVIDIA) or abort
+            // teardown at exit would wait for it for good (NVIDIA) or abort.
+            // Once: urdpc again without the GPU (returns only if it cannot)
+            if (!without_gpu) {
+                GpuFallback f = app.hung_window();
+                f.user = login->user;
+                f.password = login->password;
+                std::fprintf(stderr, "urdpc: starting again without the GPU\n");
+                (void)gpu_fallback_restart(argv, f);
+            }
+            std::fprintf(stderr, "urdpc: the session ends (--presenter sdl draws with SDL's renderer)\n");
             std::fflush(nullptr);
             std::_Exit(code);
         }

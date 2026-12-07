@@ -4,7 +4,8 @@
 // RDP servers mostly present self-signed certificates, so there is no CA to
 // check them against. The first certificate of a host is remembered; a
 // different one later means another server, or one that changed its
-// certificate, and the connection is refused until the user decides. With
+// certificate: the connection is refused, the user is asked, and if the new
+// one is trusted it replaces the old one and urdpc connects again. With
 // "trust any certificate" (a global setting, for home networks) nothing is
 // checked or remembered.
 //
@@ -12,6 +13,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -22,11 +24,30 @@ enum class CertDecision { Accept, AcceptAndRemember, Refuse };
 
 CertDecision decide_cert(bool trust_any, CertCheck check);
 
+// A certificate refused because the server's changed: the remembered one
+// and the one it showed
+struct CertChange
+{
+    std::string known;
+    std::string now;
+};
+
 class KnownHosts;
 // The whole check for a connection: false with *err to refuse; *note gets a
-// line for the log (certificate not checked, new server remembered, ...).
+// line for the log (certificate not checked, new server remembered, ...);
+// *change (if given) what changed when it was refused for that.
 bool verify_server_cert(bool trust_any, const KnownHosts& known, const std::string& host, uint16_t port,
-                        const std::string& fingerprint, std::string* err, std::string* note);
+                        const std::string& fingerprint, std::string* err, std::string* note,
+                        CertChange* change = nullptr);
+
+// The question for the user after a refused CertChange
+std::string changed_cert_question(const std::string& host, uint16_t port, const CertChange& change);
+// After a refused CertChange: ask (the user, with changed_cert_question)
+// whether the new certificate is trusted. Yes: it replaces the old one and
+// true (connect again); no, or it cannot be written: false. *note gets a
+// line for the log.
+bool trust_changed_cert(const KnownHosts& known, const std::string& host, uint16_t port, const CertChange& change,
+                        const std::function<bool(const std::string& question)>& ask, std::string* note);
 
 class KnownHosts
 {

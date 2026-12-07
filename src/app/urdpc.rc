@@ -1,0 +1,3 @@
+// urdpc.exe's icon (assets/icons/urdpc.ico, made by tools/icon-generator):
+// resource 1, the one Explorer shows and the windows load (LoadIconW(..., 1))
+1 ICON "../../assets/icons/urdpc.ico"

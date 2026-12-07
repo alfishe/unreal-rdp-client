@@ -127,10 +127,23 @@ std::string subtitle(const Json& p)
     return p.str("user").empty() ? addr : p.str("user") + " @ " + addr;
 }
 
+// a running connection's phase as the session wrote it (connected only once
+// the desktop shows; app/session_phase.h), as ui/manager.html's phaseText
+std::string phase_text(const std::string& phase)
+{
+    if (phase == "connected")
+        return "Connected";
+    if (phase == "certificate")
+        return "Waiting: the server's certificate changed";
+    if (phase == "login")
+        return "Waiting for the login";
+    return "Connecting\xe2\x80\xa6";
+}
+
 std::string state_text(const Json& p)
 {
     if (p.flag("running", false))
-        return "Connected";
+        return phase_text(p.str("phase"));
     return p.str("error");
 }
 
@@ -789,8 +802,10 @@ void DrawnUi::status_texts(std::string& left, bool& err, std::string& count) con
     err = false;
     if (p) {
         const std::string addr = subtitle(*p);
-        if (p->flag("running", false))
+        if (p->flag("running", false) && p->str("phase") == "connected")
             left = (title_of(*p) + " \xe2\x80\x94 connected to " + addr);
+        else if (p->flag("running", false))
+            left = (title_of(*p) + " \xe2\x80\x94 " + phase_text(p->str("phase")) + " (" + addr + ")");
         else if (!p->str("error").empty())
             left = (title_of(*p) + " \xe2\x80\x94 " + p->str("error")), err = true;
         else
@@ -801,7 +816,7 @@ void DrawnUi::status_texts(std::string& left, bool& err, std::string& count) con
     const size_t n = profiles().items.size();
     size_t on = 0;
     for (const auto& q : profiles().items)
-        on += q.flag("running", false);
+        on += q.flag("running", false) && q.str("phase") == "connected";
     count.clear();
     if (n)
         count = (n == 1 ? std::string("1 connection") : std::to_string(n) + " connections") +

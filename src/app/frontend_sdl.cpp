@@ -14,6 +14,9 @@
 #include "app/frontend.h"
 #include "app/presenter.h"
 #include "client/rdp_client.h"
+#if !defined(_WIN32) && !defined(__APPLE__)
+#include "urdpc-48.rgba.h"  // assets/icons
+#endif
 
 namespace urdpc {
 namespace {
@@ -66,6 +69,15 @@ public:
             *err = std::string("SDL_CreateWindow: ") + SDL_GetError();
             return false;
         }
+#if !defined(_WIN32) && !defined(__APPLE__)
+        // Linux: the icon also when urdpc is not installed (no urdpc.desktop);
+        // macOS takes the bundle's, Windows the executable's
+        if (SDL_Surface* icon = SDL_CreateSurfaceFrom(kAppIconWidth, kAppIconHeight, SDL_PIXELFORMAT_RGBA32,
+                                                      const_cast<unsigned char*>(kAppIconRgba), kAppIconWidth * 4)) {
+            SDL_SetWindowIcon(window_, icon);
+            SDL_DestroySurface(icon);
+        }
+#endif
         return true;
     }
 

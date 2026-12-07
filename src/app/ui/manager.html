@@ -313,20 +313,29 @@ const Logic = {
     const addr = p.port && p.port !== 3389 ? p.host + ":" + p.port : p.host;
     return p.user ? p.user + " @ " + addr : addr;
   },
+  // a running connection's phase as the session wrote it (connected only
+  // once the desktop shows; app/session_phase.h)
   stateText(p) {
-    if (p.running) return "Connected";
+    if (p.running) return Logic.phaseText(p.phase);
     if (p.error) return p.error;
     return "";
+  },
+  phaseText(phase) {
+    if (phase === "connected") return "Connected";
+    if (phase === "certificate") return "Waiting: the server's certificate changed";
+    if (phase === "login") return "Waiting for the login";
+    return "Connecting\u2026";
   },
   // the status bar: [text, is it an error] for a machine; the totals
   statusFor(p) {
     const addr = Logic.subtitle(p);
-    if (p.running) return [Logic.title(p) + " \u2014 connected to " + addr, false];
+    if (p.running && p.phase === "connected") return [Logic.title(p) + " \u2014 connected to " + addr, false];
+    if (p.running) return [Logic.title(p) + " \u2014 " + Logic.phaseText(p.phase) + " (" + addr + ")", false];
     if (p.error) return [Logic.title(p) + " \u2014 " + p.error, true];
     return [Logic.title(p) + " \u2014 " + addr, false];
   },
   statusCount(profiles) {
-    const n = profiles.length, on = profiles.filter(p => p.running).length;
+    const n = profiles.length, on = profiles.filter(p => p.running && p.phase === "connected").length;
     if (!n) return "";
     return (n === 1 ? "1 connection" : n + " connections") + (on ? ", " + on + " connected" : "");
   },

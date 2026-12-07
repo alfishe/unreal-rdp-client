@@ -159,11 +159,13 @@ add_library(urdpc_appcore STATIC
     src/app/config.cpp
     src/app/known_hosts.cpp
     src/app/credentials.cpp
+    src/app/gpu_fallback.cpp
     src/app/flat_json.cpp
     src/app/json.cpp
     src/app/private_file.cpp
     src/app/profiles.cpp
     src/app/manager.cpp
+    src/app/session_phase.cpp
     src/app/login.cpp
     src/app/av_sync.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/generated/web_pages.cpp
@@ -177,7 +179,7 @@ else()
     target_sources(urdpc_appcore PRIVATE src/app/launcher_posix.cpp)
 endif()
 target_link_libraries(urdpc_appcore PUBLIC urdpc_proto urdpc_utf8)
-# the present core: portable, no graphics API, no transport
+# the present core (docs/presenter.md): portable, no graphics API, no transport
 add_library(urdpc_present STATIC src/present/low_latency_pacer.cpp)
 target_include_directories(urdpc_present PUBLIC src)
 target_compile_options(urdpc_present PRIVATE ${URDPC_WARNINGS})
@@ -374,10 +376,19 @@ if(URDPC_BUILD_APP)
     if(WIN32)
         list(APPEND URDPC_APP_SOURCES src/app/urdpc.manifest)
     endif()
+    # the icon (assets/icons, made by tools/icon-generator/generate.py)
+    if(APPLE)
+        set(URDPC_ICNS ${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/urdpc.icns)
+        set_source_files_properties(${URDPC_ICNS} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+        list(APPEND URDPC_APP_SOURCES ${URDPC_ICNS})
+    elseif(WIN32)
+        list(APPEND URDPC_APP_SOURCES src/app/urdpc.rc)
+    endif()
     add_executable(urdpc MACOSX_BUNDLE ${URDPC_APP_SOURCES})
     if(URDPC_WL_GEN)
         target_include_directories(urdpc SYSTEM PRIVATE ${URDPC_WL_GEN})
     endif()
+    target_include_directories(urdpc PRIVATE assets/icons)  # urdpc-48.rgba.h: the Linux window icon
     target_link_libraries(urdpc PRIVATE urdpc_net urdpc_codec urdpc_appcore urdpc_present urdpc_decode
                                         SDL3::SDL3-static Threads::Threads ${CMAKE_DL_LIBS})
     target_compile_options(urdpc PRIVATE ${URDPC_WARNINGS})
@@ -404,7 +415,18 @@ if(URDPC_BUILD_APP)
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:${URDPC_LAVC_TARGET}>
                         $<TARGET_BUNDLE_CONTENT_DIR:urdpc>/Frameworks/)
         endif()
+        # the whole bundle signed (ad hoc): the linker signs the executable
+        # alone, and a bundle with resources beside such a signature is
+        # "damaged" to Gatekeeper once downloaded
+        # then readable by everyone: the files (the signature's too) are made
+        # with the builder's umask, and 077 leaves Resources unreadable to
+        # anyone else; modes are not part of the signature
+        add_custom_command(TARGET urdpc POST_BUILD
+            COMMAND codesign --force --deep --sign - $<TARGET_BUNDLE_DIR:urdpc>
+            COMMAND chmod -R u+rwX,go+rX,go-w $<TARGET_BUNDLE_DIR:urdpc>
+            COMMENT "Signing urdpc.app (ad hoc)")
     endif()
+    include(cmake/packaging.cmake)
 endif()
 
 if(URDPC_BUILD_TESTS)
@@ -450,6 +472,24 @@ if(URDPC_BUILD_TESTS)
     target_link_libraries(test_rdpdr PRIVATE urdpc_proto)
     target_include_directories(test_rdpdr PRIVATE tests)
     add_test(NAME rdpdr COMMAND test_rdpdr)
+    # the icon's files and where the build put it (tools/icon-generator)
+    add_executable(test_app_icons tests/test_app_icons.cpp)
+    target_include_directories(test_app_icons PRIVATE tests src assets/icons)
+    target_compile_definitions(test_app_icons PRIVATE URDPC_ICONS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets/icons"
+        URDPC_DESKTOP_FILE="${CMAKE_CURRENT_SOURCE_DIR}/packaging/linux/urdpc.desktop")
+    if(TARGET urdpc AND APPLE)
+        target_compile_definitions(test_app_icons PRIVATE URDPC_BUNDLE="$<TARGET_BUNDLE_DIR:urdpc>")
+        add_dependencies(test_app_icons urdpc)
+    elseif(TARGET urdpc AND WIN32)
+        target_compile_definitions(test_app_icons PRIVATE URDPC_EXE="$<TARGET_FILE:urdpc>")
+        add_dependencies(test_app_icons urdpc)
+    endif()
+    add_test(NAME app_icons COMMAND test_app_icons)
+    # the committed SVGs are the generator's drawing, every packed file there
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME icon_generator COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/icon-generator/generate.py --check)
+    endif()
     add_executable(test_window_place tests/test_window_place.cpp)
     target_link_libraries(test_window_place PRIVATE urdpc_appcore)
     target_include_directories(test_window_place PRIVATE tests)
@@ -593,6 +633,12 @@ if(URDPC_BUILD_TESTS)
         target_compile_definitions(test_openh264_decoder PRIVATE URDPC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
         add_test(NAME openh264_decoder COMMAND test_openh264_decoder)
         if(UNIX AND NOT APPLE)
+            # urdpc started again without the GPU: the login and window across the exec
+            add_executable(test_gpu_fallback tests/test_gpu_fallback.cpp)
+            target_link_libraries(test_gpu_fallback PRIVATE urdpc_appcore)
+            target_include_directories(test_gpu_fallback PRIVATE tests)
+            target_compile_options(test_gpu_fallback PRIVATE ${URDPC_WARNINGS})
+            add_test(NAME gpu_fallback COMMAND test_gpu_fallback)
             # NVDEC and VA-API against OpenH264 on the same streams; skipped without their GPUs
             add_executable(test_linux_hw_decoders tests/test_linux_hw_decoders.cpp)
             target_link_libraries(test_linux_hw_decoders PRIVATE urdpc_decode)

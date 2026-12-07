@@ -914,6 +914,15 @@ void test_sdl_hints()
     for (const auto& [name, value] : sdl_hints())
         no_handlers = no_handlers || (std::string(name) == SDL_HINT_NO_SIGNAL_HANDLERS && std::string(value) == "1");
     CHECK(no_handlers);
+    // the window's icon: Linux finds urdpc.desktop by the app id, Windows
+    // takes the executable's icon resource 1 (src/app/urdpc.rc)
+    int icon = 0;
+    for (const auto& [name, value] : sdl_hints()) {
+        const std::string n = name, v = value;
+        icon += (n == SDL_HINT_APP_ID && v == "urdpc") + (n == SDL_HINT_WINDOWS_INTRESOURCE_ICON && v == "1") +
+                (n == SDL_HINT_WINDOWS_INTRESOURCE_ICON_SMALL && v == "1");
+    }
+    CHECK(icon == 3);
 }
 
 #if !defined(_WIN32)
@@ -1070,6 +1079,28 @@ static void test_verify_server_cert()
     CHECK(verify_server_cert(false, k, "h", 1, "aa", &err, &note) && note.empty());
     CHECK(!verify_server_cert(false, k, "h", 1, "bb", &err, &note));
     CHECK(err.find("changed") != std::string::npos && err.find(path) != std::string::npos);
+    // what changed, for the question to the user
+    CertChange change;
+    CHECK(!verify_server_cert(false, k, "h", 1, "B:B", &err, &note, &change));
+    CHECK(change.known == "aa" && change.now == "bb");
+    const std::string q = changed_cert_question("H", 1, change);
+    CHECK(q.find("h:1") != std::string::npos && q.find("aa") != std::string::npos && q.find("bb") != std::string::npos);
+    // not trusted: nothing written, still refused
+    std::string asked;
+    CHECK(!trust_changed_cert(k, "h", 1, change, [&](const std::string& s) { asked = s; return false; }, &note));
+    CHECK(asked == q && k.check("h", 1, "aa") == CertCheck::Known);
+    // nothing to ask about (no change recorded): not asked
+    asked.clear();
+    CHECK(!trust_changed_cert(k, "h", 1, CertChange{}, [&](const std::string& s) { asked = s; return true; }, &note));
+    CHECK(asked.empty());
+    // trusted: the new one replaces the old one, the next connection is let in
+    CHECK(trust_changed_cert(k, "h", 1, change, [](const std::string&) { return true; }, &note));
+    CHECK(note.find("trusted") != std::string::npos);
+    CHECK(k.check("h", 1, "bb") == CertCheck::Known && k.check("h", 1, "aa") == CertCheck::Changed);
+    CHECK(verify_server_cert(false, k, "h", 1, "bb", &err, &note));
+    CHECK(!verify_server_cert(false, k, "h", 1, "aa", &err, &note));
+    // the old one is refused again from here
+    CHECK(k.remember("h", 1, "aa"));
     // trust any: accepted, nothing written
     err.clear();
     note.clear();

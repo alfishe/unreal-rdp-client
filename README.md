@@ -160,6 +160,31 @@ where GTK 3 is not there.
 | `URDPC_TSAN` | OFF | ThreadSanitizer |
 | `URDPC_FUZZ` | OFF | libFuzzer targets (clang with libFuzzer) |
 
+### Packages
+
+```sh
+cpack --config build/CPackConfig.cmake -B packages
+```
+
+| System | Packages |
+|---|---|
+| macOS | `urdpc-VERSION-Darwin.dmg`: `urdpc.app`, signed ad hoc |
+| Windows | `urdpc-VERSION-win64.exe` (NSIS installer, `makensis` on `PATH`) and `.zip` |
+| Linux | `urdpc_VERSION_amd64.deb` and `.tar.gz`: `/usr/lib/urdpc`, `urdpc` in `/usr/bin`, a desktop entry and hicolor icons |
+
+`.github/workflows/build.yml` builds, tests and packages on all three for
+every push and pull request; a `v*` tag attaches the packages to a release.
+
+### Icon
+
+The icon is drawn by `tools/icon-generator/generate.py` (Python 3, with
+`cairosvg` or `rsvg-convert` for the PNGs). It writes `assets/icons`: the
+SVGs, the PNGs from 16 to 1024 px, `urdpc.icns` (the macOS bundle),
+`urdpc.ico` (the Windows exe and installer) and `urdpc-48.rgba.h` (the
+window icon on Linux). Run it after changing the drawing and commit what it
+writes; `generate.py --check` (the `icon_generator` test) fails when the
+committed SVGs no longer match the script.
+
 ## Use
 
 ```sh

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=urdpc
+GenericName=Remote Desktop Client
+Comment=Connect to remote desktops over RDP
+Exec=urdpc
+Icon=urdpc
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=RDP;remote;desktop;
+StartupNotify=true
+StartupWMClass=urdpc

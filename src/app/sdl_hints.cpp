@@ -16,6 +16,12 @@ std::vector<std::pair<const char*, const char*>> sdl_hints()
         // SIGINT and SIGTERM end the session cleanly (quit_signals.h), not
         // as an SDL quit event the native frontend does not read
         {SDL_HINT_NO_SIGNAL_HANDLERS, "1"},
+        // Linux: the window's Wayland app_id and X11 class, which the desktop
+        // finds urdpc.desktop and its icon by
+        {SDL_HINT_APP_ID, "urdpc"},
+        // Windows: the window class's icons from urdpc.exe's icon (resource 1)
+        {SDL_HINT_WINDOWS_INTRESOURCE_ICON, "1"},
+        {SDL_HINT_WINDOWS_INTRESOURCE_ICON_SMALL, "1"},
     };
 }
 

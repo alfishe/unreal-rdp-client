@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "app/manager.h"
+#include "app/session_phase.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <fstream>
 
 namespace urdpc {
@@ -145,6 +147,10 @@ std::string Manager::state() const
     for (const auto& p : list_.profiles) {
         Json o = profile_to_json(p);
         o.set("running", Json::boolean(running(p.id)));
+        // where the running connection is: "connecting" until it says more
+        const auto r = running_.find(p.id);
+        o.set("phase", Json::string(r == running_.end() ? ""
+                                    : r->second.phase.empty() ? kPhaseConnecting : r->second.phase));
         const auto login = store_.find(p.host, p.port);
         o.set("has_password", Json::boolean(login && !login->password.empty()));
         const auto e = errors_.find(p.id);
@@ -204,7 +210,7 @@ void Manager::connect(const std::string& id, std::vector<std::string>* /*out*/)
         errors_[id] = clean_utf8(error.empty() ? "The connection could not be started." : error);
         return;
     }
-    running_[id] = Running{*h, false};
+    running_[id] = Running{*h, false, {}};
 }
 
 void Manager::disconnect(const std::string& id)
@@ -330,6 +336,13 @@ void Manager::duplicate(const std::string& id)
 void Manager::tick(std::vector<std::string>* out)
 {
     bool changed = false;
+    for (auto& [id, r] : running_) {
+        const std::string phase = read_phase(phase_file_for_log(log_path(id)));
+        if (!phase.empty() && phase != r.phase) {
+            r.phase = phase;
+            changed = true;
+        }
+    }
     for (const auto& e : launcher_.reap()) {
         for (auto it = running_.begin(); it != running_.end(); ++it) {
             if (it->second.handle != e.handle)
@@ -342,6 +355,7 @@ void Manager::tick(std::vector<std::string>* out)
                                       : "The connection ended with an error (" + std::to_string(e.code) + ").";
                 errors_[it->first] = line;
             }
+            std::remove(phase_file_for_log(log_path(it->first)).c_str());
             running_.erase(it);
             changed = true;
             break;

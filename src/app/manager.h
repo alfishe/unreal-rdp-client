@@ -104,6 +104,7 @@ private:
     {
         int64_t handle;
         bool stopping = false;
+        std::string phase;  // as the session last wrote it (app/session_phase.h)
     };
     std::map<std::string, Running> running_;     // by profile id
     std::map<std::string, std::string> errors_;  // last error by profile id

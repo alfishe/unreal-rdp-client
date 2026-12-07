@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0.35" y2="1">
+      <stop offset="0" stop-color="#1d3fa0"/>
+      <stop offset="1" stop-color="#0ea5e9"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0b1424"/>
+      <stop offset="1" stop-color="#16284a"/>
+    </linearGradient>
+    <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.18"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <g>
+    <rect x="98" y="111" width="828" height="828" rx="187" fill="#000000" fill-opacity="0.035"/>
+    <rect x="96" y="110" width="832" height="832" rx="189" fill="#000000" fill-opacity="0.035"/>
+    <rect x="94" y="109" width="836" height="836" rx="191" fill="#000000" fill-opacity="0.035"/>
+    <rect x="92" y="108" width="840" height="840" rx="193" fill="#000000" fill-opacity="0.035"/>
+    <rect x="90" y="107" width="844" height="844" rx="195" fill="#000000" fill-opacity="0.035"/>
+    <rect x="88" y="106" width="848" height="848" rx="197" fill="#000000" fill-opacity="0.035"/>
+    <rect x="86" y="105" width="852" height="852" rx="199" fill="#000000" fill-opacity="0.035"/>
+    <rect x="84" y="104" width="856" height="856" rx="201" fill="#000000" fill-opacity="0.035"/>
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#gloss)"/>
+    <rect x="241.6" y="286.7" width="540.8" height="366.9" rx="41.8" fill="#ffffff"/>
+    <rect x="270.6" y="315.7" width="482.8" height="309.0" rx="17.7" fill="url(#screen)"/>
+    <path d="M463.7,653.6 L560.3,653.6 L579.6,724.4 L444.4,724.4 Z" fill="#ffffff"/>
+    <rect x="383.2" y="718.0" width="257.5" height="35.4" rx="17.7" fill="#ffffff"/>
+    <path d="M394.5,380.0 L450.8,380.0 L545.8,470.2 L450.8,560.3 L394.5,560.3 L489.5,470.2 Z" fill="#38bdf8"/>
+    <path d="M502.3,380.0 L558.7,380.0 L653.6,470.2 L558.7,560.3 L502.3,560.3 L597.3,470.2 Z" fill="#a5f3fc"/>
+  </g>
+</svg>

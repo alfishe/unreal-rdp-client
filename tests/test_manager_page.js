@@ -31,12 +31,16 @@ check("splitHost", () => {
 check("status bar", () => {
   const p = { id: "a", name: "Lab", host: "h", port: 3390, user: "u" };
   assert.deepStrictEqual(plain(L.statusFor(p)), ["Lab \u2014 u @ h:3390", false]);
-  assert.deepStrictEqual(plain(L.statusFor(Object.assign({}, p, { running: true }))),
+  assert.deepStrictEqual(plain(L.statusFor(Object.assign({}, p, { running: true, phase: "connected" }))),
                          ["Lab \u2014 connected to u @ h:3390", false]);
+  assert.deepStrictEqual(plain(L.statusFor(Object.assign({}, p, { running: true, phase: "connecting" }))),
+                         ["Lab \u2014 Connecting\u2026 (u @ h:3390)", false]);
   assert.deepStrictEqual(plain(L.statusFor(Object.assign({}, p, { error: "refused" }))), ["Lab \u2014 refused", true]);
   assert.strictEqual(L.statusCount([]), "");
   assert.strictEqual(L.statusCount([p]), "1 connection");
-  assert.strictEqual(L.statusCount([p, Object.assign({}, p, { running: true })]), "2 connections, 1 connected");
+  assert.strictEqual(L.statusCount([p, Object.assign({}, p, { running: true, phase: "connected" })]),
+                     "2 connections, 1 connected");
+  assert.strictEqual(L.statusCount([p, Object.assign({}, p, { running: true, phase: "login" })]), "2 connections");
 });
 
 const form = over => Object.assign({ host: "h", port: "", name: "", user: "", domain: "", size: "default",
@@ -125,7 +129,12 @@ check("texts", () => {
   assert.strictEqual(L.title({ name: "N", host: "h" }), "N");
   assert.strictEqual(L.subtitle({ host: "h", port: 3389, user: "" }), "h");
   assert.strictEqual(L.subtitle({ host: "h", port: 3390, user: "u" }), "u @ h:3390");
-  assert.strictEqual(L.stateText({ running: true, error: "x" }), "Connected");
+  // running: the phase the session wrote; connected only once the desktop shows
+  assert.strictEqual(L.stateText({ running: true, phase: "connected", error: "x" }), "Connected");
+  assert.strictEqual(L.stateText({ running: true, phase: "connecting" }), "Connecting\u2026");
+  assert.strictEqual(L.stateText({ running: true, phase: "" }), "Connecting\u2026");
+  assert.strictEqual(L.stateText({ running: true, phase: "certificate" }), "Waiting: the server's certificate changed");
+  assert.strictEqual(L.stateText({ running: true, phase: "login" }), "Waiting for the login");
   assert.strictEqual(L.stateText({ running: false, error: "x" }), "x");
   assert.strictEqual(L.stateText({}), "");
 });

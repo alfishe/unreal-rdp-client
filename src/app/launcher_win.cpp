@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "app/launcher.h"
+#include "app/session_phase.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -7,6 +8,7 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <cstdio>
 #include <windows.h>
 
 #include <filesystem>
@@ -50,16 +52,19 @@ std::string last_error_text()
     return narrow(w);
 }
 
-// this process's environment without URDPC_PASSWORD, as CreateProcessW takes it
-std::vector<wchar_t> environment_without_password()
+// this process's environment without URDPC_PASSWORD, as CreateProcessW
+// takes it, and `extra` (NAME=VALUE) added
+std::vector<wchar_t> environment_without_password(const std::wstring& extra)
 {
     std::vector<wchar_t> block;
     wchar_t* env = GetEnvironmentStringsW();
     for (const wchar_t* e = env; e && *e; e += wcslen(e) + 1) {
-        if (_wcsnicmp(e, L"URDPC_PASSWORD=", 15) == 0)
+        if (_wcsnicmp(e, L"URDPC_PASSWORD=", 15) == 0 || _wcsnicmp(e, L"URDPC_PHASE_FILE=", 17) == 0)
             continue;
         block.insert(block.end(), e, e + wcslen(e) + 1);
     }
+    if (!extra.empty())
+        block.insert(block.end(), extra.c_str(), extra.c_str() + extra.size() + 1);
     if (env)
         FreeEnvironmentStringsW(env);
     block.push_back(L'\0');
@@ -154,7 +159,10 @@ std::optional<int64_t> WinLauncher::start(const std::vector<std::string>& args, 
         cmd += " " + quote_windows_arg(a);
     std::wstring wcmd = widen(cmd);
     const std::wstring wprogram = widen(program_);
-    std::vector<wchar_t> env = environment_without_password();
+    // where it writes its phase for the manager (app/session_phase.h)
+    std::remove(phase_file_for_log(log_path).c_str());
+    std::vector<wchar_t> env =
+        environment_without_password(widen(std::string(kPhaseFileEnv) + "=" + phase_file_for_log(log_path)));
     PROCESS_INFORMATION pi{};
     // a console of its own, not shown; its own process group (our Ctrl+C
     // is not its)

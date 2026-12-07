@@ -20,6 +20,7 @@
 #include "app/json.h"
 #include "app/launcher.h"
 #include "app/manager.h"
+#include "app/session_phase.h"
 #include "app/options.h"
 #include "app/private_file.h"
 #include "app/profiles.h"
@@ -537,6 +538,19 @@ void test_manager()
     CHECK(fl.starts.size() == 1 && fl.starts[0].log == dir + "/logs/p1.log");
     CHECK((fl.starts[0].args == std::vector<std::string>{"-u", "u", "a.example:3390"}));
     CHECK(m.running("p1") && profile_in(last_state(out), "p1")->flag("running", false));
+    // its phase: connecting until the session writes one (app/session_phase.h)
+    CHECK(profile_in(last_state(out), "p1")->str("phase") == "connecting");
+    fs::create_directories(dir + "/logs");
+    const std::string phase_file = phase_file_for_log(dir + "/logs/p1.log");
+    for (const char* ph : {"certificate", "login", "connected"}) {
+        write_text(phase_file, std::string(ph) + "\n");
+        out.clear();
+        m.tick(&out);
+        CHECK(profile_in(last_state(out), "p1")->str("phase") == ph);
+    }
+    out.clear();
+    m.tick(&out);
+    CHECK(out.empty());  // unchanged: no message
     // twice: no second process, the running one to the front
     m.on_message(R"({"cmd":"connect","id":"p1"})", &out);
     CHECK(fl.starts.size() == 1 && fl.focused == std::vector<int64_t>{100});
@@ -556,6 +570,8 @@ void test_manager()
     m.tick(&out);
     st = last_state(out);
     CHECK(!m.running("p1") && profile_in(st, "p1")->str("error") == "connect: Connection refused");
+    // ended: no phase, its file gone (the next start writes its own)
+    CHECK(profile_in(st, "p1")->str("phase").empty() && !fs::exists(phase_file));
     // nothing ended: no message
     out.clear();
     m.tick(&out);
@@ -825,6 +841,10 @@ void test_posix_launcher()
     CHECK(h.has_value());
     CHECK(wait_end(*h) == 3);
     CHECK(read_file(dir + "/logs/a.log", 1000) == "out\nerr none\nin[]\n");
+    // the session learns where to write its phase: next to its log
+    h = sh.start({"-c", "echo \"$URDPC_PHASE_FILE\""}, dir + "/logs/p.log", &error);
+    CHECK(h.has_value() && wait_end(*h) == 0);
+    CHECK(read_file(dir + "/logs/p.log", 1000) == phase_file_for_log(dir + "/logs/p.log") + "\n");
     // stopped: SIGTERM, reported once
     h = sh.start({"-c", "sleep 30"}, dir + "/b.log", &error);
     CHECK(h.has_value());
@@ -877,7 +897,7 @@ void test_posix_launcher()
 }
 #else
 // The Windows launcher on this test program itself, as the child
-// (child_main: "child-io", "child-args", "child-window", "child-sleep").
+// (child_main: "child-io", "child-phase", "child-args", "child-window", "child-sleep").
 const char* g_self = nullptr;
 
 int child_main(int argc, char** argv)
@@ -895,6 +915,11 @@ int child_main(int argc, char** argv)
         const bool got = std::fgets(line, sizeof line, stdin) != nullptr;
         std::printf("in[%s]\n", got ? line : "");
         return 3;
+    }
+    if (mode == "child-phase") {
+        const char* f = std::getenv("URDPC_PHASE_FILE");
+        std::printf("%s\n", f ? f : "none");
+        return 0;
     }
     if (mode == "child-args") {
         // UTF-8 as the client reads them (SDL's argv), also where the
@@ -958,6 +983,10 @@ void test_windows_launcher()
     CHECK(h.has_value());
     CHECK(h && wait_end(*h) == 3);
     CHECK(read_file(dir + "/logs/a.log", 1000) == "out\nerr none\nin[]\n");
+    // the session learns where to write its phase: next to its log
+    h = l.start({"child-phase"}, dir + "/logs/p.log", &error);
+    CHECK(h && wait_end(*h) == 0);
+    CHECK(read_file(dir + "/logs/p.log", 1000) == phase_file_for_log(dir + "/logs/p.log") + "\n");
     // arguments arrive as given
     const std::vector<std::string> args = {"a b", "\"q\"", "back\\", "C:\\with space\\", "x\\\"y", "", "plain", "t\tab", "\xc3\xa9"};
     std::vector<std::string> with = {"child-args"};

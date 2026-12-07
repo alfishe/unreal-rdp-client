@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "app/launcher.h"
+#include "app/session_phase.h"
 
 #include <cerrno>
 #include <csignal>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
@@ -50,10 +52,14 @@ std::optional<int64_t> PosixLauncher::start(const std::vector<std::string>& args
     for (const auto& a : args)
         argv.push_back(const_cast<char*>(a.c_str()));
     argv.push_back(nullptr);
+    // where it writes its phase for the manager (app/session_phase.h)
+    const std::string phase_env = std::string(kPhaseFileEnv) + "=" + phase_file_for_log(log_path);
+    std::remove(phase_file_for_log(log_path).c_str());
     std::vector<char*> envp;
     for (char** e = environ; e && *e; e++)
-        if (std::strncmp(*e, "URDPC_PASSWORD=", 15) != 0)
+        if (std::strncmp(*e, "URDPC_PASSWORD=", 15) != 0 && std::strncmp(*e, "URDPC_PHASE_FILE=", 17) != 0)
             envp.push_back(*e);
+    envp.push_back(const_cast<char*>(phase_env.c_str()));
     envp.push_back(nullptr);
 
     posix_spawn_file_actions_t fa;
