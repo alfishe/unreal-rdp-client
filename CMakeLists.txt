@@ -11,6 +11,10 @@ endif()
 # too), so the client runs where no Visual C++ redistributable is installed
 # (a fresh Windows Server 2016 has none)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+# C++ through MSVC's conforming preprocessor: the traditional one (VS 2022's
+# default) splits raw strings with quotes in macro arguments, as
+# R"({"host":")" in a CHECK
+add_compile_options("$<$<AND:$<CXX_COMPILER_ID:MSVC>,$<COMPILE_LANGUAGE:CXX>>:/Zc:preprocessor>")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -575,6 +579,8 @@ if(URDPC_BUILD_TESTS)
             target_link_libraries(test_audio_output_apple PRIVATE urdpc_appcore SDL3::SDL3-static)
             target_include_directories(test_audio_output_apple PRIVATE tests src)
             add_test(NAME audio_output_apple COMMAND test_audio_output_apple)
+            # measures real time: wrong on a shared virtual machine (ctest -LE timing there)
+            set_tests_properties(audio_output_apple PROPERTIES LABELS timing)
         endif()
         if(NOT WIN32)
             # the clipboard through SDL's (Linux's system clipboard); on SDL's
@@ -814,6 +820,7 @@ if(URDPC_BUILD_TESTS)
         target_compile_options(test_present_pictures PRIVATE -fobjc-arc ${URDPC_WARNINGS})
         target_compile_definitions(test_present_pictures PRIVATE URDPC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
         add_test(NAME present_pictures COMMAND test_present_pictures)
+        set_tests_properties(present_pictures PROPERTIES LABELS timing)  # real time, as audio_output_apple
         # AVC444's two views combined on the GPU, against the CPU reference
         add_executable(test_avc444_combine tests/test_avc444_combine.mm)
         target_link_libraries(test_avc444_combine PRIVATE urdpc_decode "-framework Foundation")

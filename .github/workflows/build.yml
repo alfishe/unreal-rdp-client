@@ -68,8 +68,10 @@ jobs:
         run: cmake --build build
 
       - name: Test
-        # tests needing a GPU, a display or a window station skip themselves
-        run: ctest --test-dir build --output-on-failure -j 4
+        # tests needing a GPU, a display or a window station skip themselves;
+        # those measuring real time (label timing) are left out: a shared
+        # virtual machine has none to give
+        run: ctest --test-dir build --output-on-failure -j 4 -LE timing
 
       - name: Packages
         run: cpack --config build/CPackConfig.cmake -B packages

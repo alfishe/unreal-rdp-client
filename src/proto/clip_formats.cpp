@@ -355,7 +355,10 @@ std::optional<ClipImage> clip_dib_decode(const uint8_t* data, size_t size)
     if (planes != 1 || width <= 0 || height == 0 || height == INT32_MIN)
         return std::nullopt;
     const uint32_t w = static_cast<uint32_t>(width);
-    const uint32_t h = static_cast<uint32_t>(height < 0 ? -static_cast<int64_t>(height) : height);
+    // the sign from the raw bits: MSVC 14.44 /O2 (VS 2022) lost "height < 0"
+    // in the row loop and drew top-down images upside down
+    const bool top_down = (rd32(data + 8) & 0x80000000u) != 0;
+    const uint32_t h = top_down ? 0u - rd32(data + 8) : rd32(data + 8);
     if (!image_size_ok(w, h))
         return std::nullopt;
     if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32)
@@ -426,7 +429,7 @@ std::optional<ClipImage> clip_dib_decode(const uint8_t* data, size_t size)
     img.rgba.resize(static_cast<size_t>(w) * h * 4);
     bool any_alpha = false;
     for (uint32_t y = 0; y < h; y++) {
-        const uint32_t src_row = height < 0 ? y : h - 1 - y;
+        const uint32_t src_row = top_down ? y : h - 1 - y;
         const uint8_t* row = data + off + static_cast<size_t>(src_row) * stride;
         uint8_t* dst = img.rgba.data() + static_cast<size_t>(y) * w * 4;
         for (uint32_t x = 0; x < w; x++, dst += 4) {
