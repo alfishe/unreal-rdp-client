@@ -1,5 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The system clipboard on macOS: NSPasteboard. Main thread.
+// The system clipboard on macOS: NSPasteboard. Main thread, except read()
+// and file_paths() on ClipSync's reader thread.
+//
+// NSPasteboard is not thread-safe, and every NSPasteboard of a name is the
+// same object: the reader reading while the main thread asked for the change
+// count crashed in -[NSPasteboard _updateTypeCacheIfNeeded] (its type cache
+// replaced under the reader). Every use of the pasteboard holds mx_. The
+// reader may hold it long (the application that copied answers late or
+// never), so the main thread's poll does not wait for it: change_count()
+// gives the last count while a read runs, and the change is seen once it
+// is done (kinds() waits only if a read starts between the two). offer()
+// and clear() wait. A read never asks our own promises: their providers
+// answer on the main thread, which may be the one waiting.
 //
 // The server's clipboard is put there as promises (NSPasteboardItem with a
 // data provider): nothing crosses the network until something pastes, and
@@ -11,8 +23,10 @@
 #import <AppKit/AppKit.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -172,17 +186,26 @@ public:
     explicit AppleClipboard(const std::string& name)
     {
         pb_ = name.empty() ? [NSPasteboard generalPasteboard] : [NSPasteboard pasteboardWithName:ns_string(name)];
+        last_count_ = static_cast<uint64_t>([pb_ changeCount]);
     }
     ~AppleClipboard() override
     {
+        std::lock_guard lk(mx_);
         if (offer_)
             offer_->provider = nullptr;
     }
 
-    uint64_t change_count() override { return static_cast<uint64_t>([pb_ changeCount]); }
+    uint64_t change_count() override
+    {
+        std::unique_lock lk(mx_, std::try_to_lock);
+        if (!lk.owns_lock())
+            return last_count_;  // a read runs: the change is seen after it
+        return count_locked();
+    }
 
     std::vector<ClipKind> kinds() override
     {
+        std::lock_guard lk(mx_);
         @autoreleasepool {
             std::vector<ClipKind> k;
             NSArray<NSPasteboardType>* types = [pb_ types];
@@ -204,6 +227,12 @@ public:
 
     std::optional<ClipData> read(ClipKind kind) override
     {
+        std::lock_guard lk(mx_);
+        // the server's own clipboard since the read was asked: reading it would
+        // ask our providers, which answer on the main thread (that may be
+        // waiting for mx_ in offer())
+        if (holds_ours_locked())
+            return std::nullopt;
         @autoreleasepool {
             ClipData d;
             d.kind = kind;
@@ -250,6 +279,9 @@ public:
 
     std::vector<std::string> file_paths() override
     {
+        std::lock_guard lk(mx_);
+        if (holds_ours_locked())
+            return {};
         @autoreleasepool {
             std::vector<std::string> out;
             NSArray* urls = [pb_ readObjectsForClasses:@[ [NSURL class] ] options:file_options()];
@@ -266,6 +298,7 @@ public:
 
     uint64_t offer(const std::vector<ClipKind>& kinds, size_t file_items, ClipProvider* provider) override
     {
+        std::lock_guard lk(mx_);
         @autoreleasepool {
             if (offer_)
                 offer_->provider = nullptr;
@@ -300,25 +333,41 @@ public:
             [pb_ clearContents];
             if (items.count)
                 [pb_ writeObjects:items];
-            return change_count();
+            ours_count_ = count_locked();
+            has_ours_ = true;
+            return ours_count_;
         }
     }
 
     uint64_t clear() override
     {
+        std::lock_guard lk(mx_);
         if (offer_)
             offer_->provider = nullptr;
         offer_.reset();
         providers_ = nil;
+        has_ours_ = false;
         [pb_ clearContents];
-        return change_count();
+        return count_locked();
     }
 
 private:
+    // with mx_ held
+    uint64_t count_locked()
+    {
+        last_count_ = static_cast<uint64_t>([pb_ changeCount]);
+        return last_count_;
+    }
+    bool holds_ours_locked() { return has_ours_ && count_locked() == ours_count_; }
+
     static NSDictionary* file_options() { return @{NSPasteboardURLReadingFileURLsOnlyKey : @YES}; }
     bool has_files() { return [pb_ canReadObjectForClasses:@[ [NSURL class] ] options:file_options()]; }
 
+    std::mutex mx_;  // held for every use of pb_ and of what follows
     NSPasteboard* pb_ = nil;
+    std::atomic<uint64_t> last_count_{0};
+    uint64_t ours_count_ = 0;  // the count offer() left
+    bool has_ours_ = false;
     std::shared_ptr<Offer> offer_;
     NSArray* providers_ = nil;  // the items' providers, kept alive
 };

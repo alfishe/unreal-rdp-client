@@ -8,11 +8,34 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <chrono>
 #include <fstream>
+#include <functional>
+#include <thread>
 
 #include "check.h"
 
 using namespace urdpc;
+
+// another application's promise that answers only when released
+@interface SlowOwner : NSObject <NSPasteboardItemDataProvider>
+@property(atomic) BOOL inside;
+@property(atomic) BOOL released;
+@end
+
+@implementation SlowOwner
+- (void)pasteboard:(NSPasteboard*)pasteboard item:(NSPasteboardItem*)item provideDataForType:(NSPasteboardType)type
+{
+    self.inside = YES;
+    while (!self.released)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    [item setString:@"late" forType:type];
+}
+- (void)pasteboardFinishedWithDataProvider:(NSPasteboard*)pasteboard
+{
+}
+@end
 
 namespace {
 
@@ -197,6 +220,65 @@ void test_offer(NSPasteboard* pb, LocalClipboard& c)
 
 }  // namespace
 
+// NSPasteboard is not thread-safe (one object per name): a read on
+// ClipSync's reader thread ran while the main thread asked for the change
+// count and crashed in -[NSPasteboard _updateTypeCacheIfNeeded]. A read
+// waiting for a slow owner must keep the main thread's offer() out, and
+// change_count() must not wait for it.
+void test_reader_excludes_main(NSPasteboard* pb, LocalClipboard& c)
+{
+    using clk = std::chrono::steady_clock;
+    const auto spin_until = [](const std::function<bool()>& f, int ms) {
+        const auto end = clk::now() + std::chrono::milliseconds(ms);
+        while (!f() && clk::now() < end)
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.002, true);
+        return f();
+    };
+    SlowOwner* owner = [[SlowOwner alloc] init];
+    NSPasteboardItem* item = [[NSPasteboardItem alloc] init];
+    [item setDataProvider:owner forTypes:@[ NSPasteboardTypeString ]];
+    [pb clearContents];
+    [pb writeObjects:@[ item ]];
+    const uint64_t count = c.change_count();
+
+    std::optional<ClipData> got;
+    std::atomic<bool> read_done{false};
+    std::thread reader([&] {
+        @autoreleasepool {
+            got = c.read(ClipKind::Text);
+        }
+        read_done = true;
+    });
+    CHECK(spin_until([&] { return owner.inside == YES; }, 5000));
+
+    // the main thread's poll goes on
+    const auto t0 = clk::now();
+    CHECK(c.change_count() == count);
+    CHECK(clk::now() - t0 < std::chrono::milliseconds(200));
+
+    FakeProvider p;
+    std::atomic<bool> offered{false};
+    std::thread writer([&] {
+        @autoreleasepool {
+            c.offer({ClipKind::Text}, 0, &p);
+        }
+        offered = true;
+    });
+    spin_until([&] { return offered.load(); }, 300);
+    CHECK(!offered);  // not while the read is in the pasteboard
+    owner.released = YES;
+    CHECK(spin_until([&] { return read_done && offered; }, 5000));
+    reader.join();
+    writer.join();
+    CHECK(got && got->text == "late");
+    CHECK(c.change_count() != count);
+
+    // a read asked before our offer does not read our own promises
+    CHECK(!c.read(ClipKind::Text));
+    CHECK(p.fetches == 0);
+    c.clear();
+}
+
 int main()
 {
     @autoreleasepool {
@@ -206,6 +288,7 @@ int main()
         if (c) {
             test_reading(pb, *c);
             test_offer(pb, *c);
+            test_reader_excludes_main(pb, *c);
         }
         [pb releaseGlobally];
     }
