@@ -1563,9 +1563,12 @@ static void nla_run(bool bytewise, uint32_t selected, const std::string& server_
         CHECK(!h.feed(answer));
         CHECK(h.client.state() == RdpClient::State::Failed);
         CHECK(h.client.error().find("wrong user name or password") != std::string::npos);
+        // a login the form may ask again for
+        CHECK(h.client.credentials_refused());
         return;
     }
     CHECK(h.feed(answer));
+    CHECK(!h.client.credentials_refused());
     // the credentials, and with HYBRID the MCS connect initial right behind them
     Bytes sent = h.client.take_output();
     const auto len = CredSspClient::message_length(sent);
@@ -1585,6 +1588,8 @@ static void nla_run(bool bytewise, uint32_t selected, const std::string& server_
             CHECK(!ok);
             CHECK(h.client.state() == RdpClient::State::Failed);
             CHECK(h.client.error().find("access denied") != std::string::npos);
+            // the password was right: the user is not let in at all
+            CHECK(!h.client.credentials_refused());
             return;
         }
         CHECK(ok);

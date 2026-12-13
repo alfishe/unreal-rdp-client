@@ -242,8 +242,10 @@ bool RdpClient::receive_nla()
         std::string err;
         const auto step = credssp_->receive(avail.subspan(0, *len), &reply, &err);
         in_off_ += *len;
-        if (step == CredSspClient::Step::Failed)
+        if (step == CredSspClient::Step::Failed) {
+            credentials_refused_ = credssp_wrong_credentials(credssp_->server_error());
             return fail(err);
+        }
         out_.insert(out_.end(), reply.begin(), reply.end());
         if (step == CredSspClient::Step::Done) {
             credssp_.reset();

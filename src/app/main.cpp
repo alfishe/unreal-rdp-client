@@ -190,7 +190,7 @@ public:
     }
 
     // The session ended: was the user let in, or were the credentials
-    // refused (Set Error Info "denied")?
+    // refused (Set Error Info "denied", or NLA's wrong user name or password)?
     bool logged_in() const { return logged_in_; }
     bool denied() const { return denied_; }
     // refused because the server's certificate changed: what changed
@@ -329,7 +329,9 @@ public:
             std::string run_err;
             const bool ok = conn_->run(opt_.host, opt_.port, &run_err);
             const uint32_t info = conn_->client().server_error_info();
-            denied_ = info == 0x00000007;  // ERRINFO_SERVER_DENIED_CONNECTION
+            // ERRINFO_SERVER_DENIED_CONNECTION after the login (xrdp,
+            // unreal-rdp), or NLA's wrong user name or password (Windows)
+            denied_ = info == 0x00000007 || conn_->client().credentials_refused();
             const std::string why = error_info_text(info);
             session_->ended(!ok ? "connection failed: " + run_err : why.empty() ? "disconnected" : "disconnected: " + why,
                             !ok);

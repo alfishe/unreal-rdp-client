@@ -257,6 +257,19 @@ std::string credssp_error_text(uint32_t code)
     return b;
 }
 
+bool credssp_wrong_credentials(uint32_t code)
+{
+    switch (code) {
+    case 0xC000006D:  // STATUS_LOGON_FAILURE
+    case 0xC000006A:  // STATUS_WRONG_PASSWORD
+    case 0xC0000064:  // STATUS_NO_SUCH_USER
+    case 0x8009030C:  // SEC_E_LOGON_DENIED
+        return true;
+    default:
+        return false;
+    }
+}
+
 CredSspClient::CredSspClient(NtlmClient::Identity id, Bytes server_public_key, Bytes cert_hash,
                              const std::string& host, RandomFn random)
     : ntlm_(id, random), id_(std::move(id)), public_key_(std::move(server_public_key)), random_(std::move(random))
@@ -328,8 +341,10 @@ CredSspClient::Step CredSspClient::receive(ByteView message, Bytes* out, std::st
     const auto req = parse_ts_request(message);
     if (!req)
         return fail("malformed CredSSP message");
-    if (req->error_code && *req->error_code != 0)
+    if (req->error_code && *req->error_code != 0) {
+        server_error_ = *req->error_code;
         return fail("NLA: the server refused: " + credssp_error_text(*req->error_code));
+    }
     switch (state_) {
     case State::SentNegotiate: {
         if (!req->nego_token)

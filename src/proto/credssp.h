@@ -44,6 +44,9 @@ void system_random(uint8_t* p, size_t n);
 
 // A short text for an error code a server sends (or the code in hex).
 std::string credssp_error_text(uint32_t code);
+// Whether a code says the user name or password is wrong (another login may
+// get in), not that the account or the server keeps this user out.
+bool credssp_wrong_credentials(uint32_t code);
 
 class CredSspClient
 {
@@ -64,6 +67,8 @@ public:
     enum class Step { More, Done, Failed };
     // one whole TSRequest from the server; what to send goes to *out
     Step receive(ByteView message, Bytes* out, std::string* err);
+    // the error code the server refused with (0: none)
+    uint32_t server_error() const { return server_error_; }
 
     // for tests
     void set_ntlm_time(uint64_t t) { ntlm_.set_time(t); }
@@ -79,6 +84,7 @@ private:
     RandomFn random_;
     State state_ = State::Start;
     uint32_t peer_version_ = kVersion;
+    uint32_t server_error_ = 0;
     Bytes nonce_;
 };
 

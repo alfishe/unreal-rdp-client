@@ -170,6 +170,9 @@ public:
     State state() const { return state_; }
     const std::string& error() const { return error_; }
     uint32_t server_error_info() const { return error_info_; }
+    // NLA: the server refused the user name or password (another login may
+    // get in)
+    bool credentials_refused() const { return credentials_refused_; }
 
     // Asks the server to send shift_us later (proto/vsync_channel.h);
     // nothing without the channel (a standard server).
@@ -250,6 +253,7 @@ private:
     State state_ = State::Idle;
     std::string error_;
     uint32_t error_info_ = 0;
+    bool credentials_refused_ = false;
     Bytes in_;
     size_t in_off_ = 0;
     Bytes out_;

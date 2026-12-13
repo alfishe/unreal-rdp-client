@@ -142,6 +142,13 @@ void ts_request_der()
     CHECK(same(encode_ts_request(m), hex("300ba003020106a40402020080")));
     const auto pm = parse_ts_request(hex("300aa003020106a403020185"));
     CHECK(pm && pm->error_code && *pm->error_code == 0xFFFFFF85u);
+    // wrong user name or password (the login form asks again) or the account
+    // kept out (it does not)
+    CHECK(credssp_wrong_credentials(0xC000006D) && credssp_wrong_credentials(0xC000006A));
+    CHECK(credssp_wrong_credentials(0xC0000064) && credssp_wrong_credentials(0x8009030C));
+    CHECK(!credssp_wrong_credentials(0xC0000234) && !credssp_wrong_credentials(0xC0000072));
+    CHECK(!credssp_wrong_credentials(0xC0000022) && !credssp_wrong_credentials(0x80090346));
+    CHECK(!credssp_wrong_credentials(0));
     // garbage does not parse
     CHECK(parse_ts_request(hex("3005a003020106")).has_value());   // the version alone is a TSRequest
     CHECK(!parse_ts_request(hex("3005a0030201")).has_value());    // cut short
@@ -273,6 +280,7 @@ void credssp_exchange(bool right_password, uint32_t server_version, bool bad_pro
         e.error_code = 0xC000006D;
         CHECK(c.receive(encode_ts_request(e), &out, &err) == CredSspClient::Step::Failed);
         CHECK(err.find("wrong user name or password") != std::string::npos);
+        CHECK(c.server_error() == 0xC000006Du);
         return;
     }
     Bytes server_proof;
