@@ -76,6 +76,11 @@ bool ManagerLock::take(const std::string& path, int64_t* holder)
     return true;
 }
 
+bool reopen_starts_manager(const std::string& sender, const std::string& own)
+{
+    return sender != own && sender != "com.apple.dock";
+}
+
 bool start_manager()
 {
     const std::string program = self_path();

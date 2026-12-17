@@ -38,6 +38,12 @@ private:
 // to the front.
 bool start_manager();
 
+// Whether a session opened again by SENDER (its bundle id, empty: none, as
+// the open command) starts the manager. Not from the Dock: a session's own
+// icon there (each process has one) brings that session, and a click on it
+// is the same event; not from another of ours (OWN: our bundle id).
+bool reopen_starts_manager(const std::string& sender, const std::string& own);
+
 // posix_spawn in a session of its own (it outlives the manager and a closed
 // terminal), standard input from /dev/null, output and error to the log;
 // URDPC_PASSWORD is not passed on. stop() sends SIGTERM; reap() only waits

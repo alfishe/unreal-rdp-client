@@ -835,21 +835,20 @@ URDPC_MOUSE(scrollWheel)
     return NSTerminateCancel;
 }
 
-// The app opened again (its icon clicked, opened from Finder) while this
-// session is the process the system knows it by: the manager comes, not this
-// window (started, or the running one to the front). Another session of ours
-// coming up sends the same event (the system takes it for opening the app
-// again): from one of ours, it is not the user's.
+// The app opened again while this session is the process the system knows
+// it by (from Finder, Spotlight, the open command): the manager comes, not
+// this window (started, or the running one to the front). Not for the Dock:
+// this session's own icon there, clicked, is the same event and brings this
+// window; nor for another session of ours coming up.
 - (BOOL)applicationShouldHandleReopen:(NSApplication*)sender hasVisibleWindows:(BOOL)flag
 {
     NSAppleEventDescriptor* ev = [[NSAppleEventManager sharedAppleEventManager] currentAppleEvent];
     const pid_t from = [ev attributeDescriptorForKeyword:keySenderPIDAttr].int32Value;
     NSRunningApplication* app = from > 0 ? [NSRunningApplication runningApplicationWithProcessIdentifier:from] : nil;
-    const bool ours = app && [app.bundleIdentifier isEqualToString:NSBundle.mainBundle.bundleIdentifier];
-    NSLog(@"opened again by %d (%@)%@", from, app.bundleIdentifier ?: @"?", ours ? @": another session, ignored" : @"");
-    if (!ours)
+    const std::string by = app.bundleIdentifier ? app.bundleIdentifier.UTF8String : "";
+    if (urdpc::reopen_starts_manager(by, NSBundle.mainBundle.bundleIdentifier.UTF8String ?: ""))
         urdpc::start_manager();
-    return NO;
+    return YES;  // this window as before (the manager, if started, comes over it)
 }
 
 - (void)windowDidResize:(NSNotification*)n

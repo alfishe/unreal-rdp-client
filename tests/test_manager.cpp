@@ -915,6 +915,18 @@ void test_manager_lock()
     ManagerLock none;
     CHECK(none.take("/dev/null/manager.lock", &holder));
 }
+
+// A session opened again: the manager from Finder, Spotlight or the open
+// command; not from the Dock (the session's own icon) or another session.
+void test_reopen_starts_manager()
+{
+    const std::string own = "org.unreal-rdp.urdpc";
+    CHECK(reopen_starts_manager("com.apple.finder", own));
+    CHECK(reopen_starts_manager("com.apple.Spotlight", own));
+    CHECK(reopen_starts_manager("", own));
+    CHECK(!reopen_starts_manager("com.apple.dock", own));
+    CHECK(!reopen_starts_manager(own, own));
+}
 #else
 // The Windows launcher on this test program itself, as the child
 // (child_main: "child-io", "child-phase", "child-args", "child-window", "child-sleep").
@@ -1083,6 +1095,7 @@ int main(int argc, char** argv)
 #if !defined(_WIN32)
     test_posix_launcher();
     test_manager_lock();
+    test_reopen_starts_manager();
 #else
     test_windows_launcher();
 #endif
