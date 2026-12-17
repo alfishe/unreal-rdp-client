@@ -895,6 +895,26 @@ void test_posix_launcher()
     const std::string self = self_path();
     CHECK(!self.empty() && fs::exists(self) && self.find("test_manager") != std::string::npos);
 }
+
+// One manager: a second lock fails while the first is held, telling its
+// holder's pid; once let go, it is taken.
+void test_manager_lock()
+{
+    const std::string path = tmpdir("lock") + "/sub/manager.lock";
+    auto first = std::make_unique<ManagerLock>();
+    int64_t holder = -1;
+    CHECK(first->take(path, &holder));
+    CHECK_EQ(holder, 0);
+    ManagerLock second;
+    CHECK(!second.take(path, &holder));
+    CHECK_EQ(holder, static_cast<int64_t>(::getpid()));
+    first.reset();
+    CHECK(second.take(path, &holder));
+    CHECK_EQ(holder, 0);
+    // a file that cannot be made: not locked, the manager still runs
+    ManagerLock none;
+    CHECK(none.take("/dev/null/manager.lock", &holder));
+}
 #else
 // The Windows launcher on this test program itself, as the child
 // (child_main: "child-io", "child-phase", "child-args", "child-window", "child-sleep").
@@ -1062,6 +1082,7 @@ int main(int argc, char** argv)
     test_last_log_line();
 #if !defined(_WIN32)
     test_posix_launcher();
+    test_manager_lock();
 #else
     test_windows_launcher();
 #endif

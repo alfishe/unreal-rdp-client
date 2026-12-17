@@ -15,6 +15,29 @@ namespace urdpc {
 std::string self_path();
 
 #if !defined(_WIN32)
+// One manager per user: a lock (flock) on a file of the configuration
+// directory, with the holder's pid in it. take() fails only while another
+// process holds it, its pid then in *holder (0 if unknown); a file that
+// cannot be opened leaves the manager unlocked rather than not shown.
+class ManagerLock
+{
+public:
+    ManagerLock() = default;
+    ManagerLock(const ManagerLock&) = delete;
+    ManagerLock& operator=(const ManagerLock&) = delete;
+    ~ManagerLock();
+    bool take(const std::string& path, int64_t* holder);
+
+private:
+    int fd_ = -1;
+};
+
+// Starts this program without arguments, the manager, on its own (another
+// running shows itself instead). For a session's window when the app is
+// opened again (its icon clicked): else the session, not the manager, comes
+// to the front.
+bool start_manager();
+
 // posix_spawn in a session of its own (it outlives the manager and a closed
 // terminal), standard input from /dev/null, output and error to the log;
 // URDPC_PASSWORD is not passed on. stop() sends SIGTERM; reap() only waits

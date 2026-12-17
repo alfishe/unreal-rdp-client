@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "app/frontend.h"
+#include "app/launcher.h"
 #include "app/mac_input.h"
 #include "app/presenter.h"
 #include "app/window_place.h"
@@ -832,6 +833,23 @@ URDPC_MOUSE(scrollWheel)
     if (self.frontend)
         self.frontend->event(urdpc::UiEvent::Kind::Quit);
     return NSTerminateCancel;
+}
+
+// The app opened again (its icon clicked, opened from Finder) while this
+// session is the process the system knows it by: the manager comes, not this
+// window (started, or the running one to the front). Another session of ours
+// coming up sends the same event (the system takes it for opening the app
+// again): from one of ours, it is not the user's.
+- (BOOL)applicationShouldHandleReopen:(NSApplication*)sender hasVisibleWindows:(BOOL)flag
+{
+    NSAppleEventDescriptor* ev = [[NSAppleEventManager sharedAppleEventManager] currentAppleEvent];
+    const pid_t from = [ev attributeDescriptorForKeyword:keySenderPIDAttr].int32Value;
+    NSRunningApplication* app = from > 0 ? [NSRunningApplication runningApplicationWithProcessIdentifier:from] : nil;
+    const bool ours = app && [app.bundleIdentifier isEqualToString:NSBundle.mainBundle.bundleIdentifier];
+    NSLog(@"opened again by %d (%@)%@", from, app.bundleIdentifier ?: @"?", ours ? @": another session, ignored" : @"");
+    if (!ours)
+        urdpc::start_manager();
+    return NO;
 }
 
 - (void)windowDidResize:(NSNotification*)n

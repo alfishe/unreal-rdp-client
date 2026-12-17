@@ -1501,6 +1501,13 @@ int run_manager()
         FreeConsole();
     WinLauncher launcher(program);
 #else
+    // one manager: another running comes to the front instead
+    ManagerLock lock;
+    if (int64_t other = 0; !lock.take(dir + "/manager.lock", &other)) {
+        if (other)
+            activate_process(other);
+        return 0;
+    }
     PosixLauncher launcher(program);
 #endif
     launcher.on_focus = [](int64_t pid) { activate_process(pid); };
