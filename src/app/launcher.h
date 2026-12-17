@@ -85,6 +85,12 @@ public:
         if (pids_.count(handle) && on_focus)
             on_focus(handle);
     }
+    void focus_other(int64_t pid) override
+    {
+        if (on_focus)
+            on_focus(pid);
+    }
+    void stop_other(int64_t pid) override;
     // brings a process's windows to the front (set where the platform can)
     std::function<void(int64_t pid)> on_focus;
 
@@ -113,6 +119,12 @@ public:
         if (procs_.count(handle) && on_focus)
             on_focus(handle);
     }
+    void focus_other(int64_t pid) override
+    {
+        if (on_focus)
+            on_focus(pid);
+    }
+    void stop_other(int64_t pid) override;  // its windows closed; none: nothing
     std::function<void(int64_t pid)> on_focus;
 
 private:

@@ -215,6 +215,7 @@
   <button id="m-edit" role="menuitem">Settings…</button>
   <button id="m-duplicate" role="menuitem">Duplicate</button>
   <button id="m-delete" role="menuitem" class="danger">Delete</button>
+  <button id="m-keep" role="menuitem">Save as connection</button>
 </div>
 <div class="menu" id="menu-bg" role="menu">
   <button id="mb-add" role="menuitem">New connection…</button>
@@ -309,9 +310,10 @@ const Logic = {
     return { host: t, port: null };
   },
   // the line under a machine: its address, user, and state
+  // a temporary entry (a session without a profile, app/manager.h) says so
   subtitle(p) {
     const addr = p.port && p.port !== 3389 ? p.host + ":" + p.port : p.host;
-    return p.user ? p.user + " @ " + addr : addr;
+    return (p.user ? p.user + " @ " + addr : addr) + (p.temporary ? " \u00b7 not saved" : "");
   },
   // a running connection's phase as the session wrote it (connected only
   // once the desktop shows; app/session_phase.h)
@@ -513,7 +515,7 @@ if (typeof document !== "undefined") (function () {
       b.addEventListener("click", () => { closeMenus(); post({ cmd: "connect", id: p.id }); });
       b.addEventListener("contextmenu", e => { e.preventDefault(); e.stopPropagation(); openMenu(p, e.clientX, e.clientY, b); });
       b.addEventListener("keydown", e => {
-        if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); askDelete(p); }
+        if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); if (!p.temporary) askDelete(p); }
         else if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
           e.preventDefault();
           const r = b.getBoundingClientRect();
@@ -541,6 +543,10 @@ if (typeof document !== "undefined") (function () {
     $("m-edit").disabled = !state.writable;
     $("m-duplicate").disabled = !state.writable;
     $("m-delete").disabled = !state.writable;
+    $("m-keep").disabled = !state.writable;
+    // a temporary entry: shown, ended or saved; no settings of its own
+    for (const id of ["m-edit", "m-duplicate", "m-delete"]) $(id).hidden = !!p.temporary;
+    $("m-keep").hidden = !p.temporary;
     place($("menu"), x, y);
     const first = [...$("menu").querySelectorAll("button")].find(b => !b.disabled);
     if (first) first.focus();
@@ -559,6 +565,7 @@ if (typeof document !== "undefined") (function () {
   $("m-edit").addEventListener("click", menuAction(p => openEdit(p)));
   $("m-duplicate").addEventListener("click", menuAction(p => post({ cmd: "duplicate", id: p.id })));
   $("m-delete").addEventListener("click", menuAction(p => askDelete(p)));
+  $("m-keep").addEventListener("click", menuAction(p => post({ cmd: "keep", id: p.id })));
   $("mb-add").addEventListener("click", () => { closeMenus(); openEdit(null); });
   $("mb-icons").addEventListener("click", () => { closeMenus(); post({ cmd: "view", mode: "icons" }); });
   $("mb-list").addEventListener("click", () => { closeMenus(); post({ cmd: "view", mode: "list" }); });

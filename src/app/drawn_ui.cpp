@@ -124,7 +124,9 @@ std::string subtitle(const Json& p)
 {
     const int64_t port = p.num("port").value_or(3389);
     const std::string addr = port && port != 3389 ? p.str("host") + ":" + std::to_string(port) : p.str("host");
-    return p.str("user").empty() ? addr : p.str("user") + " @ " + addr;
+    // a temporary entry (a session without a profile, app/manager.h) says so
+    return (p.str("user").empty() ? addr : p.str("user") + " @ " + addr) +
+           (p.flag("temporary", false) ? " \xc2\xb7 not saved" : "");
 }
 
 // a running connection's phase as the session wrote it (connected only once
@@ -849,10 +851,14 @@ void DrawnUi::menu()
         const Json* p = profile(menu_for_);
         const bool running = p && p->flag("running", false);
         items = {{"menu:connect", running ? "Show" : "Connect", true, false, false},
-                 {"menu:disconnect", "Disconnect", running, false, false},
-                 {"menu:edit", "Settings\xe2\x80\xa6", writable, false, true},
-                 {"menu:duplicate", "Duplicate", writable, false, false},
-                 {"menu:delete", "Delete", writable, true, false}};
+                 {"menu:disconnect", "Disconnect", running, false, false}};
+        // a temporary entry: shown, ended or saved; no settings of its own
+        if (p && p->flag("temporary", false))
+            items.push_back({"menu:keep", "Save as connection", writable, false, true});
+        else
+            items.insert(items.end(), {{"menu:edit", "Settings\xe2\x80\xa6", writable, false, true},
+                                       {"menu:duplicate", "Duplicate", writable, false, false},
+                                       {"menu:delete", "Delete", writable, true, false}});
     } else {
         items = {{"menu:add", "New connection\xe2\x80\xa6", writable, false, false},
                  {"menu:icons", "View as icons", true, false, true},
@@ -1880,7 +1886,7 @@ void DrawnUi::on_main_key(Key k, bool shift)
         return;
     case Key::Delete:
     case Key::Back:
-        if (i >= 0 && focus_ == "items")
+        if (i >= 0 && focus_ == "items" && !(profile(focus_item_) && profile(focus_item_)->flag("temporary", false)))
             ask_delete(focus_item_);
         return;
     default: return;
@@ -2018,6 +2024,8 @@ void DrawnUi::menu_action(const std::string& item)
         cmd("disconnect");
     else if (item == "duplicate")
         cmd("duplicate");
+    else if (item == "keep")
+        cmd("keep");
     else if (item == "edit")
         open_edit(profile(id));
     else if (item == "delete")

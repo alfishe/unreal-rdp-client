@@ -192,6 +192,12 @@ void PosixLauncher::stop(int64_t handle)
         ::kill(static_cast<pid_t>(handle), SIGTERM);
 }
 
+void PosixLauncher::stop_other(int64_t pid)
+{
+    if (pid > 0)
+        ::kill(static_cast<pid_t>(pid), SIGTERM);
+}
+
 std::vector<SessionLauncher::Ended> PosixLauncher::reap()
 {
     std::vector<Ended> ended;

@@ -18,15 +18,25 @@
 //   delete {id}                    end, remove, and forget its password
 //                                  unless another profile has the server
 //   view {mode: "icons" | "list"}
+//   keep {id}                      a session without a profile (temporary):
+//                                  saved as a new profile of its server
 // Manager to page, by "type":
-//   state {view, profiles: [profile + running, has_password, error],
-//          writable, notice}
+//   state {view, profiles: [profile + running, has_password, error,
+//          temporary], writable, notice}
 //   saved {id}                     the settings were taken: close the form
 //   form_error {text}              they were not: show why in the form
 //
 // Every connection is its own urdpc process (profile_args), so one that
 // fails takes nothing else with it; its standard error goes to a log file
 // whose last line is shown when it ends with an error.
+//
+// Sessions this manager did not start (a manager's before it, the command
+// line's) are found in the session registry (app/session_registry.h): one
+// started for a profile (by its phase file) or else to a profile's server
+// (host, port, the user unless one is empty) is that profile's connection;
+// the others are listed after the profiles as temporary entries (id
+// "session:PID", temporary true) until they end. Brought to the front and
+// ended by process id.
 #pragma once
 
 #include <cstdint>
@@ -39,6 +49,7 @@
 #include "app/credentials.h"
 #include "app/json.h"
 #include "app/profiles.h"
+#include "app/session_registry.h"
 
 namespace urdpc {
 
@@ -55,6 +66,10 @@ public:
     virtual void stop(int64_t handle) = 0;
     // Brings its window to the front, where the platform can
     virtual void focus(int64_t /*handle*/) {}
+    // The same for a session this did not start (another manager's, the
+    // command line's), by its process id
+    virtual void focus_other(int64_t /*pid*/) {}
+    virtual void stop_other(int64_t /*pid*/) {}
     struct Ended
     {
         int64_t handle;
@@ -71,6 +86,7 @@ public:
         std::string profiles;  // profiles.json
         std::string logins;    // CredentialStore
         std::string logs;      // directory of the connections' logs
+        std::string sessions;  // the session registry; empty: none looked at
     };
 
     Manager(Paths paths, SessionLauncher& launcher);
@@ -89,6 +105,11 @@ private:
     void save(const Json& msg, std::vector<std::string>* out);
     void remove(const std::string& id);
     void duplicate(const std::string& id);
+    void keep(const std::string& id);
+    // the registry read: sessions of others taken in or let go; true if
+    // anything shown changed
+    bool scan();
+    bool matches(const Profile& p, const SessionInfo& s) const;
     bool persist();
     std::string state() const;
     std::string log_path(const std::string& id) const;
@@ -102,11 +123,24 @@ private:
     std::string notice_;    // shown above the machines (load problems)
     struct Running
     {
-        int64_t handle;
+        int64_t handle;  // the launcher's, or the process id of another's
         bool stopping = false;
         std::string phase;  // as the session last wrote it (app/session_phase.h)
+        bool other = false;  // not started by this manager
+        std::string phase_file;  // where an other's phase is
     };
     std::map<std::string, Running> running_;     // by profile id
+    struct Temporary
+    {
+        int64_t pid;
+        std::string host;
+        uint16_t port;
+        std::string user;
+        std::string phase_file;
+        bool stopping = false;
+        std::string phase;
+    };
+    std::map<std::string, Temporary> temporary_;  // by "session:PID"
     std::map<std::string, std::string> errors_;  // last error by profile id
 };
 

@@ -25,6 +25,7 @@
 #include "app/options.h"
 #include "app/private_file.h"
 #include "app/quit_signals.h"
+#include "app/session_registry.h"
 #include "app/profiles.h"
 #include "check.h"
 #include "proto/audio_codec.h"
@@ -464,6 +465,9 @@ public:
     void stop(int64_t h) override { stops.push_back(h); }
     std::vector<int64_t> focused;
     void focus(int64_t h) override { focused.push_back(h); }
+    std::vector<int64_t> focused_other, stopped_other;
+    void focus_other(int64_t pid) override { focused_other.push_back(pid); }
+    void stop_other(int64_t pid) override { stopped_other.push_back(pid); }
     std::vector<Ended> reap() override { return std::exchange(ending, {}); }
 };
 
@@ -494,10 +498,113 @@ std::string save_msg(const std::string& profile, const std::string& extra = "")
     return R"({"cmd":"save","profile":)" + profile + extra + "}";
 }
 
+// Running sessions are in the registry while their records are held; one
+// nobody holds is removed once old enough (with its own phase file)
+void test_session_registry()
+{
+    const fs::path d = fs::path(tmpdir("registry")) / "sessions";
+    auto a = std::make_unique<SessionRecord>();
+    SessionRecord b;
+    CHECK(a->open(d.string(), {1001, "a.example", 3390, "u", "/x/p1.log.phase"}));
+    CHECK(b.open(d.string(), {1002, "b.example", 3389, "", ""}));
+    auto live = live_sessions(d.string());
+    CHECK_EQ(live.size(), size_t{2});
+    CHECK(live.size() == 2 && (live[0] == SessionInfo{1001, "a.example", 3390, "u", "/x/p1.log.phase"}));
+    CHECK(live.size() == 2 && live[1].pid == 1002 && live[1].host == "b.example");
+    // ended: gone (its record removed by it)
+    a.reset();
+    live = live_sessions(d.string());
+    CHECK(live.size() == 1 && live[0].pid == 1002);
+    CHECK(!fs::exists(d / "1001.json"));
+    // crashed: a record nobody holds, kept while young, removed when old
+    std::ofstream(d / "1003.json") << R"({"pid":1003,"host":"c","port":3389,"user":"","phase_file":""})";
+    std::ofstream(d / "1003.phase") << "connected\n";
+    live = live_sessions(d.string());
+    CHECK(live.size() == 1 && fs::exists(d / "1003.json"));
+    live = live_sessions(d.string(), 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    live = live_sessions(d.string(), 1);
+    CHECK(live.size() == 1 && !fs::exists(d / "1003.json") && !fs::exists(d / "1003.phase"));
+    // a broken record held: not listed, not removed
+    CHECK(fs::exists(d / "1002.json"));
+}
+
+// A manager finds the sessions it did not start: to a profile (by its phase
+// file, else by its server) or temporary, shown, focused and ended by pid
+void test_manager_adopts()
+{
+    const std::string dir = tmpdir("adopt");
+    const Manager::Paths paths{dir + "/profiles.json", dir + "/logins", dir + "/logs", dir + "/sessions"};
+    {
+        FakeLauncher fl;
+        Manager m(paths, fl);
+        std::vector<std::string> out;
+        m.on_message(save_msg(R"({"id":"","host":"a.example","port":3390,"user":"u"})"), &out);
+        m.on_message(save_msg(R"({"id":"","host":"a.example","port":3390,"user":"u"})"), &out);  // p2, same server
+        m.on_message(save_msg(R"({"id":"","host":"b.example"})"), &out);                         // p3
+    }
+    // p2's (by its phase file, though p1 has the server too), b's from the
+    // command line (any user), c's without a profile
+    auto r1 = std::make_unique<SessionRecord>();
+    SessionRecord r2, r3;
+    CHECK(r1->open(paths.sessions, {501, "A.example", 3390, "u", phase_file_for_log(paths.logs + "/p2.log")}));
+    CHECK(r2.open(paths.sessions, {502, "b.example", 3389, "x", ""}));
+    CHECK(r3.open(paths.sessions, {503, "c.example", 3389, "y", ""}));
+    FakeLauncher fl;
+    Manager m(paths, fl);
+    CHECK(m.running("p2") && !m.running("p1") && m.running("p3") && m.running("session:503"));
+    std::vector<std::string> out;
+    m.on_message(R"({"cmd":"ready"})", &out);
+    Json st = last_state(out);
+    const Json* t = profile_in(st, "session:503");
+    CHECK(t && t->flag("temporary", false) && t->flag("running", false) && t->str("host") == "c.example" &&
+          t->str("user") == "y");
+    CHECK(profile_in(st, "p2") && !profile_in(st, "p2")->flag("temporary", false));
+    // their phases as they write them
+    fs::create_directories(paths.logs);
+    std::ofstream(phase_file_for_log(paths.logs + "/p2.log")) << "connected\n";
+    out.clear();
+    m.tick(&out);
+    st = last_state(out);
+    CHECK(profile_in(st, "p2") && profile_in(st, "p2")->str("phase") == "connected");
+
+    // shown and ended by process id, nothing started
+    m.on_message(R"({"cmd":"connect","id":"p2"})", &out);
+    m.on_message(R"({"cmd":"connect","id":"session:503"})", &out);
+    CHECK(fl.focused_other == (std::vector<int64_t>{501, 503}) && fl.starts.empty() && fl.focused.empty());
+    m.on_message(R"({"cmd":"disconnect","id":"p3"})", &out);
+    CHECK(fl.stopped_other == std::vector<int64_t>{502} && fl.stops.empty());
+
+    // a temporary one kept: a profile of its server, the session its connection
+    out.clear();
+    m.on_message(R"({"cmd":"keep","id":"session:503"})", &out);
+    st = last_state(out);
+    CHECK(!profile_in(st, "session:503"));
+    const Json* p4 = profile_in(st, "p4");
+    CHECK(p4 && p4->str("host") == "c.example" && p4->str("user") == "y" && p4->flag("running", false));
+    CHECK(load_profiles(paths.profiles, nullptr)->profiles.size() == 4);
+
+    // ended: not running any more, nothing reported as an error
+    r1.reset();
+    out.clear();
+    m.tick(&out);
+    st = last_state(out);
+    CHECK(profile_in(st, "p2") && !profile_in(st, "p2")->flag("running", true) &&
+          profile_in(st, "p2")->str("error").empty());
+    // our own started session (its record too) is not taken twice
+    m.on_message(R"({"cmd":"connect","id":"p1"})", &out);
+    CHECK(fl.starts.size() == 1);
+    SessionRecord own;
+    CHECK(own.open(paths.sessions, {100, "a.example", 3390, "u", phase_file_for_log(paths.logs + "/p1.log")}));
+    out.clear();
+    m.tick(&out);
+    CHECK(m.running("p1") && !m.running("session:100") && !m.running("p2"));
+}
+
 void test_manager()
 {
     const std::string dir = tmpdir("manager");
-    const Manager::Paths paths{dir + "/profiles.json", dir + "/logins", dir + "/logs"};
+    const Manager::Paths paths{dir + "/profiles.json", dir + "/logins", dir + "/logs", ""};
     FakeLauncher fl;
     Manager m(paths, fl);
     std::vector<std::string> out;
@@ -673,7 +780,7 @@ void test_copy_name()
 void test_manager_duplicate()
 {
     const std::string dir = tmpdir("duplicate");
-    const Manager::Paths paths{dir + "/profiles.json", dir + "/logins", dir + "/logs"};
+    const Manager::Paths paths{dir + "/profiles.json", dir + "/logins", dir + "/logs", ""};
     FakeLauncher fl;
     Manager m(paths, fl);
     CredentialStore store(paths.logins);
@@ -721,7 +828,7 @@ void test_manager_duplicate()
 void test_manager_broken_file()
 {
     const std::string dir = tmpdir("broken");
-    const Manager::Paths paths{dir + "/profiles.json", dir + "/logins", dir + "/logs"};
+    const Manager::Paths paths{dir + "/profiles.json", dir + "/logins", dir + "/logs", ""};
     write_text(paths.profiles, "{\"profiles\": [ oops");
     FakeLauncher fl;
     Manager m(paths, fl);
@@ -1121,6 +1228,8 @@ int main(int argc, char** argv)
     test_profiles();
     test_profile_args();
     test_manager();
+    test_session_registry();
+    test_manager_adopts();
     test_advanced_settings();
     test_copy_name();
     test_manager_duplicate();

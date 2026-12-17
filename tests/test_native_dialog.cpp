@@ -314,7 +314,7 @@ void test_manager()
     const std::string dir = utf8_path(std::filesystem::temp_directory_path() / ("urdpc-native-" + std::to_string(pid())));
     std::filesystem::remove_all(std::filesystem::path(dir));
     std::filesystem::create_directories(std::filesystem::path(dir));
-    const Manager::Paths paths{dir + "/profiles.json", dir + "/logins", dir + "/logs"};
+    const Manager::Paths paths{dir + "/profiles.json", dir + "/logins", dir + "/logs", ""};
     FakeLauncher fl;
     Manager m(paths, fl);
     // one there already, with an advanced setting

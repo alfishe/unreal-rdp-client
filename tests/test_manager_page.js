@@ -129,6 +129,7 @@ check("texts", () => {
   assert.strictEqual(L.title({ name: "N", host: "h" }), "N");
   assert.strictEqual(L.subtitle({ host: "h", port: 3389, user: "" }), "h");
   assert.strictEqual(L.subtitle({ host: "h", port: 3390, user: "u" }), "u @ h:3390");
+  assert.strictEqual(L.subtitle({ host: "h", port: 3389, user: "u", temporary: true }), "u @ h \u00b7 not saved");
   // running: the phase the session wrote; connected only once the desktop shows
   assert.strictEqual(L.stateText({ running: true, phase: "connected", error: "x" }), "Connected");
   assert.strictEqual(L.stateText({ running: true, phase: "connecting" }), "Connecting\u2026");

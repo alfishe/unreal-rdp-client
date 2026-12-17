@@ -184,6 +184,7 @@ add_library(urdpc_appcore STATIC
     src/app/profiles.cpp
     src/app/manager.cpp
     src/app/session_phase.cpp
+    src/app/session_registry.cpp
     src/app/login.cpp
     src/app/av_sync.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/generated/web_pages.cpp

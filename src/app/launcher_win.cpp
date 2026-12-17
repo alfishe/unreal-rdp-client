@@ -228,16 +228,17 @@ std::optional<int64_t> WinLauncher::start(const std::vector<std::string>& args, 
     return static_cast<int64_t>(pi.dwProcessId);
 }
 
-void WinLauncher::stop(int64_t handle)
+namespace {
+
+// WM_CLOSE to the process's top windows (as a click on their close button);
+// how many got it
+int close_windows(DWORD pid)
 {
-    const auto it = procs_.find(handle);
-    if (it == procs_.end())
-        return;
     struct Close
     {
         DWORD pid;
         int sent;
-    } c{static_cast<DWORD>(handle), 0};
+    } c{pid, 0};
     EnumWindows(
         [](HWND w, LPARAM lp) -> BOOL {
             auto* c = reinterpret_cast<Close*>(lp);
@@ -249,10 +250,26 @@ void WinLauncher::stop(int64_t handle)
             return TRUE;
         },
         reinterpret_cast<LPARAM>(&c));
-    if (c.sent == 0) {
+    return c.sent;
+}
+
+}  // namespace
+
+void WinLauncher::stop(int64_t handle)
+{
+    const auto it = procs_.find(handle);
+    if (it == procs_.end())
+        return;
+    if (close_windows(static_cast<DWORD>(handle)) == 0) {
         killed_.insert(handle);
         TerminateProcess(it->second, 1);
     }
+}
+
+void WinLauncher::stop_other(int64_t pid)
+{
+    if (pid > 0)
+        close_windows(static_cast<DWORD>(pid));
 }
 
 std::vector<SessionLauncher::Ended> WinLauncher::reap()

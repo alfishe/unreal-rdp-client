@@ -110,11 +110,86 @@ Manager::Manager(Paths paths, SessionLauncher& launcher)
     for (const auto& w : warnings)
         notice_ += (notice_.empty() ? "" : " ") + w + ".";
     notice_ = clean_utf8(notice_);
+    scan();
 }
 
 bool Manager::running(const std::string& id) const
 {
-    return running_.count(id) > 0;
+    return running_.count(id) > 0 || temporary_.count(id) > 0;
+}
+
+namespace {
+
+constexpr const char* kTemporaryPrefix = "session:";
+
+bool same_user(const std::string& a, const std::string& b)
+{
+    if (a.empty() || b.empty())
+        return true;
+    return CredentialStore::same_host(a, b);  // case does not matter either
+}
+
+}  // namespace
+
+bool Manager::matches(const Profile& p, const SessionInfo& s) const
+{
+    return p.port == s.port && CredentialStore::same_host(p.host, s.host) && same_user(p.user, s.user);
+}
+
+bool Manager::scan()
+{
+    if (paths_.sessions.empty())
+        return false;
+    bool changed = false;
+    const std::vector<SessionInfo> live = live_sessions(paths_.sessions);
+    auto alive = [&](int64_t pid) {
+        return std::any_of(live.begin(), live.end(), [&](const SessionInfo& s) { return s.pid == pid; });
+    };
+    // others that ended (ours are reaped)
+    for (auto it = running_.begin(); it != running_.end();) {
+        if (it->second.other && !alive(it->second.handle)) {
+            it = running_.erase(it);
+            changed = true;
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = temporary_.begin(); it != temporary_.end();) {
+        if (!alive(it->second.pid)) {
+            it = temporary_.erase(it);
+            changed = true;
+        } else {
+            ++it;
+        }
+    }
+    for (const SessionInfo& s : live) {
+        const auto known = [&] {
+            for (const auto& [id, r] : running_)
+                if (r.handle == s.pid)
+                    return true;
+            return temporary_.count(kTemporaryPrefix + std::to_string(s.pid)) > 0;
+        }();
+        if (known)
+            continue;
+        // started for a profile (its phase file is that profile's), else to its server
+        const Profile* to = nullptr;
+        for (const auto& p : list_.profiles)
+            if (!running_.count(p.id) && !s.phase_file.empty() &&
+                s.phase_file == phase_file_for_log(log_path(p.id)) && matches(p, s))
+                to = &p;
+        for (size_t i = 0; !to && i < list_.profiles.size(); i++)
+            if (!running_.count(list_.profiles[i].id) && matches(list_.profiles[i], s))
+                to = &list_.profiles[i];
+        if (to) {
+            errors_.erase(to->id);
+            running_[to->id] = Running{s.pid, false, {}, true, s.phase_file};
+        } else {
+            temporary_[kTemporaryPrefix + std::to_string(s.pid)] =
+                Temporary{s.pid, s.host, s.port, s.user, s.phase_file, false, {}};
+        }
+        changed = true;
+    }
+    return changed;
 }
 
 std::string Manager::log_path(const std::string& id) const
@@ -157,6 +232,20 @@ std::string Manager::state() const
         o.set("error", Json::string(e == errors_.end() ? "" : e->second));
         arr.items.push_back(std::move(o));
     }
+    for (const auto& [id, t] : temporary_) {
+        Profile p;
+        p.id = id;
+        p.host = t.host;
+        p.port = t.port;
+        p.user = t.user;
+        Json o = profile_to_json(p);
+        o.set("running", Json::boolean(true));
+        o.set("temporary", Json::boolean(true));
+        o.set("phase", Json::string(t.phase.empty() ? kPhaseConnecting : t.phase));
+        o.set("has_password", Json::boolean(false));
+        o.set("error", Json::string(""));
+        arr.items.push_back(std::move(o));
+    }
     j.set("profiles", std::move(arr));
     j.set("advanced_settings", advanced_settings_json());
     return message("state", std::move(j));
@@ -179,6 +268,8 @@ void Manager::on_message(const std::string& text, std::vector<std::string>* out)
         save(*msg, out);
     } else if (cmd == "duplicate") {
         duplicate(id);
+    } else if (cmd == "keep") {
+        keep(id);
     } else if (cmd == "delete") {
         remove(id);
     } else if (cmd == "view") {
@@ -195,11 +286,20 @@ void Manager::on_message(const std::string& text, std::vector<std::string>* out)
 
 void Manager::connect(const std::string& id, std::vector<std::string>* /*out*/)
 {
+    if (const auto t = temporary_.find(id); t != temporary_.end()) {
+        if (!t->second.stopping)
+            launcher_.focus_other(t->second.pid);
+        return;
+    }
     const Profile* p = list_.find(id);
     if (!p)
         return;
     if (const auto r = running_.find(id); r != running_.end()) {
-        if (!r->second.stopping)
+        if (r->second.stopping)
+            return;
+        if (r->second.other)
+            launcher_.focus_other(r->second.handle);
+        else
             launcher_.focus(r->second.handle);
         return;
     }
@@ -210,16 +310,48 @@ void Manager::connect(const std::string& id, std::vector<std::string>* /*out*/)
         errors_[id] = clean_utf8(error.empty() ? "The connection could not be started." : error);
         return;
     }
-    running_[id] = Running{*h, false, {}};
+    running_[id] = Running{*h, false, {}, false, {}};
 }
 
 void Manager::disconnect(const std::string& id)
 {
+    if (const auto t = temporary_.find(id); t != temporary_.end()) {
+        if (!t->second.stopping) {
+            t->second.stopping = true;
+            launcher_.stop_other(t->second.pid);
+        }
+        return;
+    }
     const auto it = running_.find(id);
     if (it == running_.end() || it->second.stopping)
         return;
     it->second.stopping = true;
-    launcher_.stop(it->second.handle);
+    if (it->second.other)
+        launcher_.stop_other(it->second.handle);
+    else
+        launcher_.stop(it->second.handle);
+}
+
+void Manager::keep(const std::string& id)
+{
+    const auto t = temporary_.find(id);
+    if (t == temporary_.end() || !writable_ || list_.profiles.size() >= kMaxProfiles)
+        return;
+    Profile p;
+    p.id = list_.new_id();
+    p.host = t->second.host;
+    p.port = t->second.port;
+    p.user = t->second.user;
+    const ProfileList before = list_;
+    list_.profiles.push_back(p);
+    if (!persist()) {
+        list_ = before;
+        return;
+    }
+    // the session is the new profile's connection now
+    Running r{t->second.pid, t->second.stopping, t->second.phase, true, t->second.phase_file};
+    temporary_.erase(t);
+    running_[p.id] = std::move(r);
 }
 
 void Manager::save(const Json& msg, std::vector<std::string>* out)
@@ -335,17 +467,24 @@ void Manager::duplicate(const std::string& id)
 
 void Manager::tick(std::vector<std::string>* out)
 {
-    bool changed = false;
+    bool changed = scan();
     for (auto& [id, r] : running_) {
-        const std::string phase = read_phase(phase_file_for_log(log_path(id)));
+        const std::string phase = read_phase(r.other ? r.phase_file : phase_file_for_log(log_path(id)));
         if (!phase.empty() && phase != r.phase) {
             r.phase = phase;
             changed = true;
         }
     }
+    for (auto& [id, t] : temporary_) {
+        const std::string phase = t.phase_file.empty() ? std::string() : read_phase(t.phase_file);
+        if (!phase.empty() && phase != t.phase) {
+            t.phase = phase;
+            changed = true;
+        }
+    }
     for (const auto& e : launcher_.reap()) {
         for (auto it = running_.begin(); it != running_.end(); ++it) {
-            if (it->second.handle != e.handle)
+            if (it->second.other || it->second.handle != e.handle)
                 continue;
             // ended by itself with a failure: say why; asked to end: fine
             if (!it->second.stopping && e.code != 0) {

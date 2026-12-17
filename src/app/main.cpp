@@ -48,6 +48,7 @@
 #include "app/config.h"
 #include "app/known_hosts.h"
 #include "app/session_phase.h"
+#include "app/session_registry.h"
 #include "app/launcher.h"
 #include "app/manager.h"
 #include "app/login.h"
@@ -1576,7 +1577,7 @@ int run_manager()
     PosixLauncher launcher(program);
 #endif
     launcher.on_focus = [](int64_t pid) { activate_process(pid); };
-    Manager m({dir + "/profiles.json", dir + "/logins", dir + "/logs"}, launcher);
+    Manager m({dir + "/profiles.json", dir + "/logins", dir + "/logs", dir + "/sessions"}, launcher);
     ManagerWindow w(m);
 #if defined(_WIN32) || defined(__APPLE__)
     return run_native_manager("Remote desktops", w) ? 0 : -1;
@@ -1639,6 +1640,37 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "urdpc: SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
+
+    // in the session registry while it runs: a manager started later shows
+    // it (app/session_registry.h); its phase to a file of its own when no
+    // manager gave one
+#if defined(_WIN32)
+    const int64_t pid = GetCurrentProcessId();
+#else
+    const int64_t pid = ::getpid();
+#endif
+    const std::string registry = config_dir() + "/sessions";
+    struct OwnPhase
+    {
+        std::string path;
+        ~OwnPhase()
+        {
+            if (!path.empty())
+                std::remove(path.c_str());
+        }
+    } own_phase;
+    if (!env_utf8(kPhaseFileEnv)) {
+        own_phase.path = registry + "/" + std::to_string(pid) + ".phase";
+#if defined(_WIN32)
+        _wputenv_s(widen(kPhaseFileEnv).c_str(), widen(own_phase.path).c_str());
+#else
+        ::setenv(kPhaseFileEnv, own_phase.path.c_str(), 1);
+#endif
+    }
+    SessionRecord record;
+    if (!record.open(registry, {pid, o.host, o.port, o.user, env_utf8(kPhaseFileEnv).value_or("")}))
+        std::fprintf(stderr, "urdpc: not in the session registry %s (a manager will not show this session)\n",
+                     registry.c_str());
 
     const CredentialStore store(config_dir() + "/logins");
     LoginContext lc;
