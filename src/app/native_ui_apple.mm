@@ -837,7 +837,20 @@ namespace urdpc {
 bool activate_process(int64_t pid)
 {
     NSRunningApplication* app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
-    return app && [app activateWithOptions:NSApplicationActivateAllWindows];
+    if (!app)
+        return false;
+    // macOS 14 on: activation is cooperative, another app comes to the front
+    // only once the active one (the manager) yields to it; else the request
+    // is dropped and the manager stays in front
+    if (@available(macOS 14.0, *)) {
+        [NSApp yieldActivationToApplication:app];
+        return [app activateFromApplication:NSRunningApplication.currentApplication
+                                    options:NSApplicationActivateAllWindows];
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return [app activateWithOptions:NSApplicationActivateAllWindows];
+#pragma clang diagnostic pop
 }
 
 bool native_dialogs_available()
