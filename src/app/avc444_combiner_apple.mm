@@ -5,16 +5,17 @@
 // copy), and writes four R'G'B' pixels into an IOSurface backed BGRA buffer
 // of its own.
 //
-// Per frame no texture is made and no buffer taken from a pool: both cost
-// calls into the kernel (a CVMetalTextureCache texture five times a frame
-// was 7% of a core). The decoders reuse their surfaces, so a surface's
-// textures are made once and kept while it comes again; the outputs are a
-// ring of buffers, one taken again once nobody holds it and the window
-// server no longer shows it.
+// Per frame no texture is made (a CVMetalTextureCache texture five times a
+// frame was 7% of a core): the decoders reuse their surfaces, so a surface's
+// textures are made once and kept while it comes again. The outputs come
+// from a pool per size, which alone knows when the window server no longer
+// shows a buffer: a buffer written while it still does shows another
+// picture there (with a desktop in two bands of one size, the other band's).
 #import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -140,8 +141,9 @@ class MetalCombiner final : public Avc444Combiner
 public:
     ~MetalCombiner() override
     {
-        if (pool_)
-            CVPixelBufferPoolRelease(pool_);
+        for (auto& [size, p] : pools_)
+            if (p.pool)
+                CVPixelBufferPoolRelease(p.pool);
         if (cache_)
             CFRelease(cache_);
         for (SurfaceTextures& e : surfaces_)
@@ -196,11 +198,9 @@ private:
         auto* mpb = static_cast<CVPixelBufferRef>(main.handle.get());
         auto* apb = static_cast<CVPixelBufferRef>(aux.handle.get());
         const uint32_t w = main.width, h = main.height;
-        std::shared_ptr<void> held = cached_ ? take_output(w, h, err) : nullptr;
-        if (!cached_) {
-            if (CVPixelBufferRef o = make_output(w, h, err))
-                held.reset(o, [](void* q) { CVPixelBufferRelease(static_cast<CVPixelBufferRef>(q)); });
-        }
+        std::shared_ptr<void> held;
+        if (CVPixelBufferRef o = make_output(w, h, err))
+            held.reset(o, [](void* q) { CVPixelBufferRelease(static_cast<CVPixelBufferRef>(q)); });
         if (!held)
             return {};
         auto* out = static_cast<CVPixelBufferRef>(held.get());
@@ -281,7 +281,7 @@ private:
     // kMaxSurfaces (each band's two decoders' pools and the outputs)
     static constexpr uint64_t kMaxAge = 4096;
     static constexpr size_t kMaxSurfaces = 256;
-    static constexpr size_t kMaxOutputs = 8;  // per size
+    static constexpr size_t kMaxPools = 8;  // output sizes kept
 
     id<MTLTexture> plane_texture(CVPixelBufferRef pb, size_t plane, MTLPixelFormat f, MTLTextureUsage usage)
     {
@@ -328,46 +328,6 @@ private:
         return t;
     }
 
-    // a buffer of the ring nobody holds and the window server does not show
-    // (it holds a surface's use count while it does), else a new one
-    std::shared_ptr<void> take_output(uint32_t w, uint32_t h, std::string* err)
-    {
-        // a ring per size: the bands of a desktop come in turns
-        std::vector<std::shared_ptr<void>>& outputs = outputs_[uint64_t{w} << 32 | h];
-        for (const std::shared_ptr<void>& o : outputs) {
-            if (o.use_count() != 1)
-                continue;
-            IOSurfaceRef s = CVPixelBufferGetIOSurface(static_cast<CVPixelBufferRef>(o.get()));
-            // the buffer's own count is 1 (IOSurfaceIsInUse is always true for it); the window
-            // server adds one while it shows the surface, our cached Metal textures add none
-            if (s && IOSurfaceGetUseCount(s) <= 1)
-                return o;
-        }
-        CVPixelBufferRef pb = new_output(w, h, err);
-        if (!pb)
-            return nullptr;
-        std::shared_ptr<void> o(pb, [](void* q) { CVPixelBufferRelease(static_cast<CVPixelBufferRef>(q)); });
-        if (outputs.size() < kMaxOutputs)
-            outputs.push_back(o);
-        return o;
-    }
-
-    // a ring's buffer, made once
-    CVPixelBufferRef new_output(uint32_t w, uint32_t h, std::string* err)
-    {
-        NSDictionary* attrs = @{
-            (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
-            (id)kCVPixelBufferMetalCompatibilityKey: @YES,
-        };
-        CVPixelBufferRef pb = nullptr;
-        if (CVPixelBufferCreate(nullptr, w, h, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)attrs, &pb) !=
-            kCVReturnSuccess) {
-            *err = "no BGRA buffer";
-            return nullptr;
-        }
-        return pb;
-    }
-
     Texture texture(CVPixelBufferRef pb, size_t plane, MTLPixelFormat f, MTLTextureUsage usage)
     {
         NSDictionary* attrs = @{(id)kCVMetalTextureUsage: @(usage)};
@@ -380,13 +340,22 @@ private:
         return Texture(t);
     }
 
-    // a buffer from the pool, which is made again for a new size
+    // A buffer from the pool of its size: one per size, as a desktop's
+    // bands come in turns. The pool gives a buffer again only once no other
+    // process uses its surface: the window server, while it still shows it.
+    // (Our own use count says nothing about that: it is per process.)
     CVPixelBufferRef make_output(uint32_t w, uint32_t h, std::string* err)
     {
-        if (!pool_ || pool_w_ != w || pool_h_ != h) {
-            if (pool_)
-                CVPixelBufferPoolRelease(pool_);
-            pool_ = nullptr;
+        Pool& p = pools_[uint64_t{w} << 32 | h];  // stays valid: a map
+        p.used = ++outputs_;
+        if (!p.pool) {
+            if (pools_.size() > kMaxPools) {  // the size unused longest goes
+                auto old = std::min_element(pools_.begin(), pools_.end(),
+                                            [](const auto& a, const auto& b) { return a.second.used < b.second.used; });
+                if (old->second.pool)
+                    CVPixelBufferPoolRelease(old->second.pool);
+                pools_.erase(old);
+            }
             NSDictionary* attrs = @{
                 (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
                 (id)kCVPixelBufferWidthKey: @(w),
@@ -394,14 +363,14 @@ private:
                 (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
                 (id)kCVPixelBufferMetalCompatibilityKey: @YES,
             };
-            if (CVPixelBufferPoolCreate(nullptr, nullptr, (__bridge CFDictionaryRef)attrs, &pool_) != kCVReturnSuccess) {
+            if (CVPixelBufferPoolCreate(nullptr, nullptr, (__bridge CFDictionaryRef)attrs, &p.pool) != kCVReturnSuccess) {
+                pools_.erase(uint64_t{w} << 32 | h);
                 *err = "CVPixelBufferPoolCreate failed";
                 return nullptr;
             }
-            pool_w_ = w, pool_h_ = h;
         }
         CVPixelBufferRef pb = nullptr;
-        if (CVPixelBufferPoolCreatePixelBuffer(nullptr, pool_, &pb) != kCVReturnSuccess) {
+        if (CVPixelBufferPoolCreatePixelBuffer(nullptr, p.pool, &pb) != kCVReturnSuccess) {
             *err = "no BGRA buffer";
             return nullptr;
         }
@@ -413,17 +382,21 @@ private:
     id<MTLComputePipelineState> pipeline_ = nil;
     id<MTLBuffer> mask_ = nil;
     CVMetalTextureCacheRef cache_ = nullptr;
-    CVPixelBufferPoolRef pool_ = nullptr;
-    uint32_t pool_w_ = 0, pool_h_ = 0;
-    // URDPC_AVC444_TEXTURE_CACHE=cv: a CVMetalTextureCache texture and a
-    // pool buffer per frame, as before (A/B)
+    struct Pool
+    {
+        CVPixelBufferPoolRef pool = nullptr;
+        uint64_t used = 0;  // the output it gave last
+    };
+    std::map<uint64_t, Pool> pools_;  // by width << 32 | height
+    uint64_t outputs_ = 0;
+    // URDPC_AVC444_TEXTURE_CACHE=cv: CVMetalTextureCache textures per frame,
+    // as before (A/B)
     const bool cached_ = [] {
         const char* e = std::getenv("URDPC_AVC444_TEXTURE_CACHE");
         return !e || std::string_view(e) != "cv";
     }();
     std::vector<SurfaceTextures> surfaces_;
     uint64_t frame_ = 0;
-    std::map<uint64_t, std::vector<std::shared_ptr<void>>> outputs_;  // by width << 32 | height
 };
 
 }  // namespace

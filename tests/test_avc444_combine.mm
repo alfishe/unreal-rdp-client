@@ -9,12 +9,20 @@
 //   chroma, repeated over each 2x2), and so do samples the auxiliary view
 //   does not have;
 // - the quality against the source (tests/avc444_pattern.h): AVC444 brings
-//   back the chroma detail AVC420 loses.
+//   back the chroma detail AVC420 loses;
+// - an output another process still uses (the window server, while it
+//   shows it) is not written again.
 #import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurface.h>
 
+#include <mach-o/dyld.h>
+#include <mach/mach.h>
+#include <spawn.h>
+#include <sys/wait.h>
+
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -263,10 +271,181 @@ void test_outputs(Avc444Combiner& comb)
     CHECK_EQ(comb.combine(sm, sa, Avc444Version::V2, kW, top, true, &err).surface, s1);
 }
 
+// Another process holding a surface's use count, as the window server does
+// while a layer shows it: it gets the surface by a Mach port (its registered
+// port is ours to reach it), takes its use count, and lets go
+// when told to.
+constexpr const char* kHoldArg = "--hold-surface";
+
+struct PortMsg
+{
+    mach_msg_header_t h;
+    mach_msg_body_t body;
+    mach_msg_port_descriptor_t port;
+};
+struct PortMsgIn
+{
+    PortMsg m;
+    mach_msg_trailer_t trailer;
+};
+struct EmptyMsgIn
+{
+    mach_msg_header_t h;
+    mach_msg_trailer_t trailer;
+};
+
+bool send_port(mach_port_t to, mach_port_t port, mach_msg_type_name_t disposition)
+{
+    PortMsg m{};
+    m.h.msgh_bits = MACH_MSGH_BITS_SET(MACH_MSG_TYPE_COPY_SEND, 0, 0, MACH_MSGH_BITS_COMPLEX);
+    m.h.msgh_size = sizeof m;
+    m.h.msgh_remote_port = to;
+    m.body.msgh_descriptor_count = 1;
+    m.port.name = port;
+    m.port.disposition = disposition;
+    m.port.type = MACH_MSG_PORT_DESCRIPTOR;
+    return mach_msg(&m.h, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof m, 0, MACH_PORT_NULL, 5000,
+                    MACH_PORT_NULL) == KERN_SUCCESS;
+}
+
+mach_port_t receive_port(mach_port_t on)
+{
+    PortMsgIn in{};
+    if (mach_msg(&in.m.h, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof in, on, 5000, MACH_PORT_NULL) != KERN_SUCCESS ||
+        !(in.m.h.msgh_bits & MACH_MSGH_BITS_COMPLEX) || in.m.body.msgh_descriptor_count != 1)
+        return MACH_PORT_NULL;
+    return in.m.port.name;
+}
+
+bool send_empty(mach_port_t to)
+{
+    mach_msg_header_t h{};
+    h.msgh_bits = MACH_MSGH_BITS_SET(MACH_MSG_TYPE_COPY_SEND, 0, 0, 0);
+    h.msgh_size = sizeof h;
+    h.msgh_remote_port = to;
+    return mach_msg(&h, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof h, 0, MACH_PORT_NULL, 5000, MACH_PORT_NULL) ==
+           KERN_SUCCESS;
+}
+
+bool receive_empty(mach_port_t on)
+{
+    EmptyMsgIn in{};
+    return mach_msg(&in.h, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof in, on, 5000, MACH_PORT_NULL) == KERN_SUCCESS;
+}
+
+mach_port_t new_receive_port()
+{
+    mach_port_t p = MACH_PORT_NULL;
+    if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &p) != KERN_SUCCESS ||
+        mach_port_insert_right(mach_task_self(), p, p, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS)
+        return MACH_PORT_NULL;
+    return p;
+}
+
+// the child: its port to the parent, the surface, its use count taken, done
+// when told
+int hold_surface()
+{
+    mach_port_array_t ports = nullptr;
+    mach_msg_type_number_t count = 0;
+    mach_port_t parent = MACH_PORT_NULL;
+    if (mach_ports_lookup(mach_task_self(), &ports, &count) == KERN_SUCCESS && count > 0)
+        parent = ports[0];
+    const mach_port_t mine = new_receive_port();
+    if (!parent || !mine || !send_port(parent, mine, MACH_MSG_TYPE_MAKE_SEND))
+        return 2;
+    const mach_port_t sp = receive_port(mine);
+    IOSurfaceRef s = sp ? IOSurfaceLookupFromMachPort(sp) : nullptr;
+    if (!s)
+        return 3;
+    IOSurfaceIncrementUseCount(s);
+    send_empty(parent);  // holding it
+    receive_empty(mine);  // let go
+    IOSurfaceDecrementUseCount(s);
+    CFRelease(s);
+    send_empty(parent);
+    return 0;
+}
+
+struct Holder
+{
+    pid_t pid = 0;
+    mach_port_t from = MACH_PORT_NULL, to = MACH_PORT_NULL;
+
+    bool hold(IOSurfaceRef s)
+    {
+        char path[4096];
+        uint32_t n = sizeof path;
+        from = new_receive_port();
+        if (_NSGetExecutablePath(path, &n) != 0 || !from)
+            return false;
+        // the child inherits the task's registered ports: ours for the spawn
+        mach_port_t reg[1] = {from};
+        mach_ports_register(mach_task_self(), reg, 1);
+        char* args[] = {path, const_cast<char*>(kHoldArg), nullptr};
+        const int r = posix_spawn(&pid, path, nullptr, nullptr, args, nullptr);
+        mach_ports_register(mach_task_self(), nullptr, 0);
+        if (r != 0)
+            return false;
+        to = receive_port(from);
+        const mach_port_t sp = IOSurfaceCreateMachPort(s);
+        return to && sp && send_port(to, sp, MACH_MSG_TYPE_MOVE_SEND) && receive_empty(from);
+    }
+
+    bool let_go()
+    {
+        int st = -1;
+        const bool ok = send_empty(to) && receive_empty(from);
+        waitpid(pid, &st, 0);
+        return ok && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    }
+};
+
+// An output the window server still shows is used by another process, which
+// our own use count does not show (it is per process): it is not written
+// again while that process holds it, and is after.
+void test_shown_elsewhere(Avc444Combiner& comb)
+{
+    std::string err;
+    auto dm = make_video_decoder(DecoderChoice::Software, VideoRange::Auto, &err);
+    auto da = make_video_decoder(DecoderChoice::Software, VideoRange::Auto, &err);
+    DecodedPicture m, a;
+    CHECK(dm && da && dm->decode(split_access_units(read_file("main.h264"))[0], &m) &&
+          da->decode(split_access_units(read_file("aux_v2.h264"))[0], &a) && m && a);
+    if (!m || !a)
+        return;
+    ChromaMask all;
+    all.resize(kW, kH);
+    all.set(0, 0, kW, kH, true);
+    DecodedPicture shown = comb.combine(m, a, Avc444Version::V2, kW, all, true, &err);
+    CHECK(shown.surface != 0);
+    if (!shown)
+        return;
+    IOSurfaceRef s = CVPixelBufferGetIOSurface(static_cast<CVPixelBufferRef>(shown.handle.get()));
+    Holder other;
+    const bool held = other.hold(s);
+    CHECK(held);
+    if (!held)
+        return;
+    const uint64_t id = shown.surface;
+    shown = {};  // the picture replaced (the layer shows another), its surface still on the screen
+    bool rewritten = false;
+    for (int i = 0; i < 6; i++)
+        rewritten |= comb.combine(m, a, Avc444Version::V2, kW, all, true, &err).surface == id;
+    CHECK(!rewritten);
+    CHECK(other.let_go());
+    bool back = false;
+    for (int i = 0; i < 6 && !back; i++)
+        back = comb.combine(m, a, Avc444Version::V2, kW, all, true, &err).surface == id;
+    CHECK(back);  // and reused once let go, none made anew for ever
+}
+
 }  // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc > 1 && std::strcmp(argv[1], kHoldArg) == 0)
+        return hold_surface();
     @autoreleasepool {
         std::string err;
         auto comb = make_avc444_combiner(&err);
@@ -292,6 +471,7 @@ int main()
                 CHECK(r.psnr444 > r.psnr420 + 15);
             }
         test_outputs(*comb);
+        test_shown_elsewhere(*comb);
     }
     return test::result();
 }
