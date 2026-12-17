@@ -322,7 +322,11 @@ private:
                                         height:planar ? IOSurfaceGetHeightOfPlane(s, plane) : IOSurfaceGetHeight(s)
                                      mipmapped:NO];
         d.usage = usage;
+        // Managed: Intel Macs (a discrete GPU); deprecated by SDKs that no longer target them
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
         d.storageMode = device_.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
+#pragma clang diagnostic pop
         t = [device_ newTextureWithDescriptor:d iosurface:s plane:planar ? plane : 0];
         e->planes[plane] = t;
         return t;
