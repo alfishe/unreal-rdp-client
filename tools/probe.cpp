@@ -207,7 +207,7 @@ struct Probe : ClientEvents
     // per surface: the AVC420 stream, or AVC444's main view (YUV420 of the
     // picture, surface-N.h264) and its auxiliary view (aux-N.h264: out of
     // the way of a surface-*.h264 glob)
-    std::map<uint16_t, std::unique_ptr<std::ofstream>> dumps, aux_dumps;
+    std::map<uint16_t, std::unique_ptr<std::ofstream>> dumps, aux_dumps, both_dumps;
     // with --dump-h264: one line per frame, "FRAME_ID SURFACE..." for the
     // surfaces whose surface-N.h264 got a picture in it, to put the pictures
     // of the separately dumped streams back together
@@ -547,6 +547,12 @@ struct Probe : ClientEvents
             f = std::make_unique<std::ofstream>(dump_dir + "/" + prefix + std::to_string(surface) + ".h264",
                                                 std::ios::binary);
         f->write(reinterpret_cast<const char*>(bitstream.data()), static_cast<std::streamsize>(bitstream.size()));
+        // both views in the order they came, as the client's one decoder takes them
+        auto& b = both_dumps[surface];
+        if (!b)
+            b = std::make_unique<std::ofstream>(dump_dir + "/both-" + std::to_string(surface) + ".h264",
+                                                std::ios::binary);
+        b->write(reinterpret_cast<const char*>(bitstream.data()), static_cast<std::streamsize>(bitstream.size()));
         if (main)
             frame_surfaces += " " + std::to_string(surface);
     }
@@ -706,7 +712,8 @@ void usage()
                  "  -s WxH         desktop size (1920x1080)\n"
                  "  -t SECONDS     run time, 0 = until the server disconnects (10)\n"
                  "  --dump-h264 DIR  write the H.264 stream of every surface to DIR (AVC444:\n"
-                 "                   the main view, and the auxiliary one to aux-N.h264), and\n"
+                 "                   the main view, the auxiliary one to aux-N.h264, both in the\n"
+                 "                   order they came to both-N.h264), and\n"
                  "                   DIR/frames.txt: per frame its id and surfaces\n"
                  "                   DIR/frame_times.txt: per frame its id and server time\n"
                  "  --audio FILE   play nothing, but take the sound ([MS-RDPEA]) and write it\n"
