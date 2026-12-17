@@ -9,6 +9,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <cstdio>
+#include <cstdlib>
 #include <windows.h>
 
 #include <filesystem>
@@ -74,6 +75,49 @@ std::vector<wchar_t> environment_without_password(const std::wstring& extra)
 }
 
 }  // namespace
+
+ManagerLock::~ManagerLock()
+{
+    if (file_)
+        CloseHandle(static_cast<HANDLE>(file_));
+}
+
+// The lock on a byte far past the pid, so the pid stays readable to others
+// (Windows' locks are mandatory: a locked range cannot be read)
+bool ManagerLock::take(const std::string& path, int64_t* holder)
+{
+    if (holder)
+        *holder = 0;
+    std::error_code ec;
+    const std::filesystem::path p(widen(path));
+    if (p.has_parent_path())
+        std::filesystem::create_directories(p.parent_path(), ec);
+    HANDLE f = CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return true;
+    OVERLAPPED at{};
+    at.Offset = 0;
+    at.OffsetHigh = 1;  // 4 GiB in: never part of the file's text
+    if (!LockFileEx(f, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &at)) {
+        const DWORD e = GetLastError();
+        char buf[32] = {};
+        DWORD n = 0;
+        if (holder && ReadFile(f, buf, sizeof buf - 1, &n, nullptr) && n > 0)
+            *holder = std::strtoll(buf, nullptr, 10);
+        CloseHandle(f);
+        return e != ERROR_LOCK_VIOLATION && e != ERROR_IO_PENDING;
+    }
+    const std::string pid = std::to_string(GetCurrentProcessId()) + "\n";
+    DWORD n = 0;
+    SetFilePointer(f, 0, nullptr, FILE_BEGIN);
+    WriteFile(f, pid.data(), static_cast<DWORD>(pid.size()), &n, nullptr);
+    SetEndOfFile(f);
+    if (file_)
+        CloseHandle(static_cast<HANDLE>(file_));
+    file_ = f;
+    return true;
+}
 
 std::string self_path()
 {

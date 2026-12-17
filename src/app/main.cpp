@@ -219,8 +219,21 @@ public:
         last_stats_ms_ = now_ms();
         const int w = opt_.width ? opt_.width : 1280;
         const int h = opt_.height ? opt_.height : 720;
+        // where it was the last time this connection was up, at that size
+        // (a size given wins), if its display is there and it fits; else the
+        // default (app/window_place.h). Not with URDPC_AB_DISPLAY (side by
+        // side checks: neither used nor kept).
+        const char* ab_display = std::getenv("URDPC_AB_DISPLAY");
+        if (!ab_display || !*ab_display)
+            places_ = std::make_unique<PlaceStore>(config_dir() + "/windows.json");
+        place_key_ = target_label(opt_);
+        const PlaceRect at =
+            place_window(frontend_->displays(), places_ ? places_->get(place_key_) : std::nullopt,
+                         frontend_->pointer_position(), w, h, !opt_.width && !opt_.height, frontend_->can_place());
         std::string err;
-        if (!frontend_->open("urdpc - " + target_label(opt_), w, h, opt_.fullscreen, &err)) {
+        if (!frontend_->open("urdpc - " + target_label(opt_), static_cast<int>(std::lround(at.w)),
+                             static_cast<int>(std::lround(at.h)), opt_.fullscreen,
+                             places_ ? std::optional<PlaceRect>(at) : std::nullopt, &err)) {
             std::fprintf(stderr, "urdpc: %s\n", err.c_str());
             return 1;
         }
@@ -342,7 +355,19 @@ public:
             quit_signal_ = true;
             frontend_->wake();
         });
+#if !defined(_WIN32) && !defined(__APPLE__)
+        // the manager's ask to come to the front (no process may raise another's)
+        quit_signals::set_raise_handler([this] {
+            raise_asked_ = true;
+            frontend_->wake();
+        });
+        if (!raise_.start(config_dir()))
+            std::fprintf(stderr, "urdpc: no file for the manager's raise asks in %s\n", config_dir().c_str());
+#endif
         frontend_->run(*this);
+#if !defined(_WIN32) && !defined(__APPLE__)
+        quit_signals::set_raise_handler(nullptr);
+#endif
         quit_signals::set_handler(nullptr);
 
         if (clip_)
@@ -362,6 +387,7 @@ public:
         present_thread_.reset();  // no present after the presenter, none of a window going away
         waker_.reset();  // no wakes posted to a window going away
         presenter_.reset();  // the pictures it holds go back before the decoders
+        keep_place(true);  // the window's last place, before it goes
         frontend_->close();
         return exit_code_;
     }
@@ -374,8 +400,17 @@ public:
     {
         if (quit_signal_)
             running_ = false;
+#if !defined(_WIN32) && !defined(__APPLE__)
+        if (raise_asked_.exchange(false)) {
+            const std::string token = raise_.take();
+            const char* how = frontend_->raise(token);
+            std::fprintf(stderr, "urdpc: to the front at the manager's ask (%s): %s\n",
+                         token.empty() ? "no activation token" : "an activation token", how);
+        }
+#endif
         if (running_)
             turn();
+        keep_place(false);
         if (running_ && presenter_ && presenter_->failed()) {
             // nothing would be shown again: said, not a frozen window; main()
             // starts urdpc again without the GPU where it can
@@ -1038,6 +1073,21 @@ private:
         }
     }
 
+    // Keeps the window's place for the next time, once the session is up:
+    // half a second after it last moved or was resized, and at the end.
+    // Not full screen or minimized (place() has none then).
+    void keep_place(bool now)
+    {
+        if (!places_ || !logged_in_ || (!now && (!place_moved_ms_ || now_ms() - place_moved_ms_ < 500)))
+            return;
+        place_moved_ms_ = 0;
+        const std::optional<SavedPlace> p = frontend_->place();
+        if (!p || p->rect.w < kMinPlaceSize || p->rect.h < kMinPlaceSize || p == place_kept_)
+            return;
+        if (places_->put(place_key_, *p))
+            place_kept_ = p;
+    }
+
 public:
     // Frontend::Driver
     void on_event(const UiEvent& ev) override
@@ -1047,10 +1097,14 @@ public:
         case UiEvent::Kind::DisplayChanged:
             refresh_hz_ = 0;
             break;
+        case UiEvent::Kind::Moved:
+            place_moved_ms_ = now_ms();
+            break;
         case UiEvent::Kind::Quit:
             running_ = false;
             break;
         case UiEvent::Kind::PixelSize:
+            place_moved_ms_ = now_ms();
             policy_.window_size(pixel_size(), now_ms());
             dirty_ = true;
             break;
@@ -1375,6 +1429,10 @@ private:
     std::thread io_;
     bool running_ = true;
     std::atomic<bool> quit_signal_{false};  // SIGTERM and the like, from their thread
+#if !defined(_WIN32) && !defined(__APPLE__)
+    RaiseListener raise_;
+    std::atomic<bool> raise_asked_{false};  // SIGUSR1, from the signals' thread
+#endif
     int exit_code_ = 0;
     bool gpu_hung_ = false;
     GpuFallback hung_window_;
@@ -1448,6 +1506,11 @@ private:
     // $URDPC_NO_JITTER_BUFFER: pictures as they come (A/B)
     const bool jitter_on_ = std::getenv("URDPC_NO_JITTER_BUFFER") == nullptr;
     uint64_t next_frame_at_ = 0;
+    // the window's place, kept once connected (app/window_place.h)
+    std::unique_ptr<PlaceStore> places_;
+    std::string place_key_;
+    std::optional<SavedPlace> place_kept_;
+    uint64_t place_moved_ms_ = 0;  // moved or resized then, not kept yet
     std::unique_ptr<AudioPlayer> audio_;
     // how far pictures were from their sound when shown (ms, + late)
     int64_t av_late_sum_ = 0;
@@ -1499,8 +1562,7 @@ int run_manager()
     DWORD procs[2];
     if (GetConsoleProcessList(procs, 2) == 1)
         FreeConsole();
-    WinLauncher launcher(program);
-#else
+#endif
     // one manager: another running comes to the front instead
     ManagerLock lock;
     if (int64_t other = 0; !lock.take(dir + "/manager.lock", &other)) {
@@ -1508,6 +1570,9 @@ int run_manager()
             activate_process(other);
         return 0;
     }
+#if defined(_WIN32)
+    WinLauncher launcher(program);
+#else
     PosixLauncher launcher(program);
 #endif
     launcher.on_focus = [](int64_t pid) { activate_process(pid); };

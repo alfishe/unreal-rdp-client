@@ -189,7 +189,8 @@ add_library(urdpc_appcore STATIC
     ${CMAKE_CURRENT_BINARY_DIR}/generated/web_pages.cpp
     src/app/sdl_hints.cpp
     src/app/quit_signals.cpp
-    src/app/clip_sync.cpp)
+    src/app/clip_sync.cpp
+    src/app/window_place.cpp)
 if(WIN32)
     target_sources(urdpc_appcore PRIVATE src/app/precise_waker_win.cpp src/app/launcher_win.cpp)
     target_link_libraries(urdpc_appcore PUBLIC winmm)
@@ -350,16 +351,18 @@ if(URDPC_BUILD_APP)
                 set(URDPC_WL_GEN ${CMAKE_CURRENT_BINARY_DIR}/wayland-protocols)
                 file(MAKE_DIRECTORY ${URDPC_WL_GEN})
                 set(URDPC_LAYERS_SOURCES src/app/wayland_layers.cpp)
-                # viewporter's code is SDL's (its interfaces linked from there): the header alone
+                # viewporter's and xdg-activation's code is SDL's (their interfaces linked from
+                # there): the headers alone
                 foreach(xml 3rdparty/wayland-protocols/linux-dmabuf-v1.xml 3rdparty/wayland-protocols/presentation-time.xml
-                            3rdparty/SDL/wayland-protocols/viewporter.xml)
+                            3rdparty/SDL/wayland-protocols/viewporter.xml
+                            3rdparty/SDL/wayland-protocols/xdg-activation-v1.xml)
                     get_filename_component(name ${xml} NAME_WE)
                     add_custom_command(OUTPUT ${URDPC_WL_GEN}/${name}-client-protocol.h
                                        COMMAND ${URDPC_WAYLAND_SCANNER} client-header ${CMAKE_CURRENT_SOURCE_DIR}/${xml}
                                                ${URDPC_WL_GEN}/${name}-client-protocol.h
                                        DEPENDS ${xml})
                     list(APPEND URDPC_LAYERS_SOURCES ${URDPC_WL_GEN}/${name}-client-protocol.h)
-                    if(NOT name STREQUAL "viewporter")
+                    if(NOT name STREQUAL "viewporter" AND NOT name STREQUAL "xdg-activation-v1")
                         add_custom_command(OUTPUT ${URDPC_WL_GEN}/${name}-protocol.c
                                            COMMAND ${URDPC_WAYLAND_SCANNER} private-code
                                                    ${CMAKE_CURRENT_SOURCE_DIR}/${xml} ${URDPC_WL_GEN}/${name}-protocol.c

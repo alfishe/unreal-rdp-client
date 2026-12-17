@@ -18,7 +18,9 @@
 #include <string>
 #include <vector>
 
+#include "app/config.h"
 #include "app/flat_json.h"
+#include "app/launcher.h"
 #include "app/web_dialog.h"
 
 namespace urdpc {
@@ -291,8 +293,45 @@ bool run_web_window(const WebDialog& d, WebApp& app, int min_width, int min_heig
     return true;
 }
 
-// X11 and Wayland let no process raise another's windows reliably
-bool activate_process(int64_t) { return false; }
+// X11 and Wayland let no process raise another's windows: the session
+// raises its own (RaiseListener), on Wayland with an activation token of
+// ours (the manager has the focus and the input that asked)
+bool activate_process(int64_t pid)
+{
+    std::string token;
+    using GetDefault = void* (*)();
+    using GetName = const char* (*)(void*);
+    using LaunchContext = void* (*)(void*);
+    using NotifyId = char* (*)(void*, void*, void*);
+    using Free = void (*)(void*);
+    using AppInfo = void* (*)(const char*, const char*, int, void*);
+    auto get_default = reinterpret_cast<GetDefault>(dlsym(RTLD_DEFAULT, "gdk_display_get_default"));
+    auto get_name = reinterpret_cast<GetName>(dlsym(RTLD_DEFAULT, "gdk_display_get_name"));
+    auto launch_context = reinterpret_cast<LaunchContext>(dlsym(RTLD_DEFAULT, "gdk_display_get_app_launch_context"));
+    auto notify_id = reinterpret_cast<NotifyId>(dlsym(RTLD_DEFAULT, "g_app_launch_context_get_startup_notify_id"));
+    auto unref = reinterpret_cast<Free>(dlsym(RTLD_DEFAULT, "g_object_unref"));
+    auto free = reinterpret_cast<Free>(dlsym(RTLD_DEFAULT, "g_free"));
+    auto app_info = reinterpret_cast<AppInfo>(dlsym(RTLD_DEFAULT, "g_app_info_create_from_commandline"));
+    void* display = get_default ? get_default() : nullptr;
+    const char* name = display && get_name ? get_name(display) : nullptr;
+    // Wayland's display names are not X11's ":N" (X11's id wants an app's info)
+    if (name && name[0] != ':' && launch_context && notify_id && unref && free && app_info) {
+        // GIO wants an app's info (any: the token is for whatever the
+        // session shows)
+        void* info = app_info("urdpc", "urdpc", 0, nullptr);
+        void* ctx = info ? launch_context(display) : nullptr;
+        if (ctx) {
+            if (char* id = notify_id(ctx, info, nullptr)) {
+                token = id;
+                free(id);
+            }
+            unref(ctx);
+        }
+        if (info)
+            unref(info);
+    }
+    return request_raise(config_dir(), pid, token);
+}
 
 std::optional<std::string> run_web_dialog(const WebDialog& d)
 {

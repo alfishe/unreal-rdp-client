@@ -28,6 +28,9 @@ int received();
 // Any thread: what a signal does while a session runs (null: the process
 // ends). Returns after a handler running now has returned.
 void set_handler(std::function<void()> handler);
+// POSIX: SIGUSR1, a window asked to the front (RaiseListener): HANDLER runs
+// on the signal's thread; with none set the signal is ignored
+void set_raise_handler(std::function<void()> handler);
 
 }  // namespace quit_signals
 

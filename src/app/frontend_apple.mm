@@ -70,7 +70,8 @@ public:
 
     std::string name() const override { return "native"; }
 
-    bool open(const std::string& title, int width, int height, bool fullscreen, std::string* err) override
+    bool open(const std::string& title, int width, int height, bool fullscreen, const std::optional<PlaceRect>& at,
+              std::string* err) override
     {
         @autoreleasepool {
             if (NSApp == nil)
@@ -101,8 +102,7 @@ public:
             NSRect content = NSMakeRect(0, 0, width, height);
             const NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                             NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
-            place_key_ = [NSString stringWithFormat:@"urdpc place %s", title.c_str()];
-            NSScreen* screen = place(content);
+            NSScreen* screen = place(content, at);
             window_ = [[NSWindow alloc] initWithContentRect:content
                                                   styleMask:style
                                                     backing:NSBackingStoreBuffered
@@ -113,6 +113,9 @@ public:
                 return false;
             }
             window_.releasedWhenClosed = NO;
+            // the content's place in global coordinates (with a screen given,
+            // the initializer takes them relative to that screen)
+            [window_ setFrame:[window_ frameRectForContentRect:content] display:NO];
             window_.title = [NSString stringWithUTF8String:title.c_str()];
             window_.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
             window_.acceptsMouseMovedEvents = YES;
@@ -142,7 +145,6 @@ public:
 
             [window_ makeKeyAndOrderFront:nil];
             [NSApp activateIgnoringOtherApps:YES];
-            moved();
             if (fullscreen)
                 set_fullscreen(true);
         }
@@ -161,8 +163,6 @@ public:
             screen_observer_ = nil;
             if (window_) {
                 window_.delegate = nil;
-                if (place_key_ && have_place_)
-                    [[NSUserDefaults standardUserDefaults] setObject:NSStringFromPoint(place_) forKey:place_key_];
                 [window_ orderOut:nil];
                 [window_ close];
             }
@@ -509,43 +509,76 @@ private:
         keys_.key(mac_scancode(e.keyCode, iso), e.type == NSEventTypeKeyDown);
     }
 
-    // The window's place (app/window_place.h): URDPC_AB_DISPLAY's display;
-    // where it was the last time for this connection; the display under the
-    // pointer (the manager's, the window it was started from); the main one
-    NSScreen* place(NSRect& content)
+    // macOS's global coordinates have y up from the main display's bottom;
+    // ours (app/window_place.h) y down from its top
+    static double flip_y(double y)
     {
-        NSScreen* ab = ab_screen();
-        NSArray<NSScreen*>* screens = ab ? @[ ab ] : [NSScreen screens];
-        std::vector<PlaceRect> displays;
-        for (NSScreen* s in screens) {
-            const NSRect v = s.visibleFrame;
-            displays.push_back({v.origin.x, v.origin.y, v.size.width, v.size.height});
+        NSArray<NSScreen*>* all = [NSScreen screens];
+        return all.count ? all.firstObject.frame.size.height - y : -y;
+    }
+
+    // The window's content: at `at` (main.cpp chose it, app/window_place.h);
+    // URDPC_AB_DISPLAY's display, else nothing chosen: centred on the main
+    // display. The screen it is on.
+    NSScreen* place(NSRect& content, const std::optional<PlaceRect>& at)
+    {
+        if (NSScreen* ab = ab_screen()) {
+            const NSRect v = ab.visibleFrame;
+            content.origin = NSMakePoint(std::round(v.origin.x + (v.size.width - content.size.width) / 2),
+                                         std::round(v.origin.y + (v.size.height - content.size.height) / 2));
+            return ab;
         }
-        std::optional<std::pair<double, double>> saved;
-        if (!ab)
-            if (NSString* p = [[NSUserDefaults standardUserDefaults] stringForKey:place_key_]) {
-                const NSPoint pt = NSPointFromString(p);
-                saved = std::pair<double, double>{pt.x, pt.y};
-            }
-        const NSPoint mouse = [NSEvent mouseLocation];
-        const PlaceRect r = place_window(displays, saved, {mouse.x, mouse.y}, content.size.width, content.size.height);
-        content.origin = NSMakePoint(std::round(r.x), std::round(r.y));
-        for (NSScreen* s in screens)
-            if (NSPointInRect(NSMakePoint(r.x + 20, r.y + r.h + 10), s.frame))
-                return s;
-        return screens.firstObject;
+        NSArray<NSScreen*>* screens = [NSScreen screens];
+        if (at) {
+            content = NSMakeRect(std::round(at->x), std::round(flip_y(at->y + at->h)), std::round(at->w),
+                                 std::round(at->h));
+            for (NSScreen* s in screens)
+                if (NSPointInRect(NSMakePoint(content.origin.x + 20, NSMaxY(content) + 10), s.frame))
+                    return s;
+        }
+        NSScreen* main = screens.firstObject;
+        if (main && !at) {
+            const NSRect v = main.visibleFrame;
+            content.origin = NSMakePoint(std::round(v.origin.x + (v.size.width - content.size.width) / 2),
+                                         std::round(v.origin.y + (v.size.height - content.size.height) / 2));
+        }
+        return main;
     }
 
 public:
-    // the content's top left corner while not full screen, kept at close
-    void moved()
+    std::vector<DisplayArea> displays() const override
     {
-        if (!window_ || fullscreen())
-            return;
-        const NSRect c = [window_ contentRectForFrameRect:window_.frame];
-        place_ = NSMakePoint(c.origin.x, c.origin.y + c.size.height);
-        have_place_ = true;
+        std::vector<DisplayArea> out;
+        @autoreleasepool {
+            NSScreen* ab = ab_screen();
+            for (NSScreen* s in ab ? @[ ab ] : [NSScreen screens]) {
+                const NSRect v = s.visibleFrame;
+                out.push_back({s.localizedName.UTF8String ?: "",
+                               {v.origin.x, flip_y(NSMaxY(v)), v.size.width, v.size.height}});
+            }
+        }
+        return out;
     }
+
+    std::pair<double, double> pointer_position() const override
+    {
+        const NSPoint p = [NSEvent mouseLocation];
+        return {p.x, flip_y(p.y)};
+    }
+
+    bool can_place() const override { return true; }
+
+    std::optional<SavedPlace> place() const override
+    {
+        if (!window_ || window_.miniaturized || (window_.styleMask & NSWindowStyleMaskFullScreen) || in_transition_)
+            return std::nullopt;
+        const NSRect c = [window_ contentRectForFrameRect:window_.frame];
+        return SavedPlace{window_.screen.localizedName.UTF8String ?: "",
+                          {c.origin.x, flip_y(NSMaxY(c)), c.size.width, c.size.height}};
+    }
+
+    // the window moved or was resized: the place to keep (main.cpp)
+    void moved() { event(UiEvent::Kind::Moved); }
 
 private:
     // URDPC_AB_DISPLAY=<part of a display's name>: the window opens there
@@ -702,9 +735,6 @@ private:
 
     Size last_px_;
     bool want_fullscreen_ = false;
-    NSString* place_key_ = nil;
-    NSPoint place_ = NSZeroPoint;
-    bool have_place_ = false;
     bool in_transition_ = false;
     MacKeys keys_{[this](const UiEvent& u) { send(u); }};
     uint32_t buttons_ = 0;

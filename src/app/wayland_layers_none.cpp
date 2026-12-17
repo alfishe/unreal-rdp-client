@@ -12,4 +12,9 @@ std::unique_ptr<WaylandLayers> WaylandLayers::make(const vk::Device&, SDL_Window
     return nullptr;
 }
 
+bool wayland_activate(SDL_Window*, const std::string&)
+{
+    return false;
+}
+
 }  // namespace urdpc

@@ -89,4 +89,9 @@ public:
     virtual std::string stats_text() const = 0;
 };
 
+// A Wayland window brought to the front with another client's activation
+// token (xdg-activation, the manager's). False where the window or the
+// compositor cannot.
+bool wayland_activate(SDL_Window* window, const std::string& token);
+
 }  // namespace urdpc

@@ -210,4 +210,62 @@ std::vector<SessionLauncher::Ended> PosixLauncher::reap()
     return ended;
 }
 
+namespace {
+
+std::string raise_path(const std::string& dir, int64_t pid)
+{
+    return dir + "/raise-" + std::to_string(pid);
+}
+
+}  // namespace
+
+RaiseListener::~RaiseListener()
+{
+    if (!path_.empty())
+        ::unlink(path_.c_str());
+}
+
+bool RaiseListener::start(const std::string& dir)
+{
+    const std::string path = raise_path(dir, ::getpid());
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return false;
+    ::close(fd);
+    path_ = path;
+    return true;
+}
+
+std::string RaiseListener::take()
+{
+    std::string token;
+    if (path_.empty())
+        return token;
+    const int fd = ::open(path_.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return token;
+    char buf[512];
+    ssize_t n = 0;
+    while ((n = ::read(fd, buf, sizeof buf)) > 0)
+        token.append(buf, static_cast<size_t>(n));
+    [[maybe_unused]] const int emptied = ::ftruncate(fd, 0);  // else read again at the next ask: no harm
+    ::close(fd);
+    while (!token.empty() && (token.back() == '\n' || token.back() == '\0'))
+        token.pop_back();
+    return token;
+}
+
+bool request_raise(const std::string& dir, int64_t pid, const std::string& token)
+{
+    if (pid <= 0)
+        return false;
+    // only into a file there (O_CREAT not given): a session listening
+    const int fd = ::open(raise_path(dir, pid).c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    const bool written = ::write(fd, token.data(), token.size()) == static_cast<ssize_t>(token.size());
+    ::close(fd);
+    return written && ::kill(static_cast<pid_t>(pid), SIGUSR1) == 0;
+}
+
 }  // namespace urdpc

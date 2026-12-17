@@ -11,10 +11,14 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "app/native_mode.h"
 #include "app/resize_policy.h"
+#include "app/window_place.h"
 
 namespace urdpc {
 
@@ -47,6 +51,7 @@ struct UiEvent
         FocusLost,
         FocusGained,
         DisplayChanged,  // another display, or its mode changed: the refresh rate again
+        Moved,           // the window moved (its size: PixelSize)
         Key,
         Motion,
         Button,
@@ -88,8 +93,10 @@ public:
     virtual std::string name() const = 0;
 
     // The window, `width` x `height` points, resizable, at the display's
-    // pixel density.
-    virtual bool open(const std::string& title, int width, int height, bool fullscreen, std::string* err) = 0;
+    // pixel density; its content at `at` (app/window_place.h) if given and
+    // the system lets windows be placed, else where the system puts it.
+    virtual bool open(const std::string& title, int width, int height, bool fullscreen,
+                      const std::optional<PlaceRect>& at, std::string* err) = 0;
     virtual void close() = 0;
     // The presenter for the window: the platform's own (`native`, `mode`),
     // else SDL's renderer where the frontend has one. Null with `err`.
@@ -99,6 +106,22 @@ public:
     virtual float pixel_density() const = 0;  // pixels per point
     virtual float display_scale() const = 0;  // the display's content scale (2 on Retina)
     virtual double refresh_hz() const = 0;    // of the window's display, 0 if unknown (not cached)
+
+    // The displays (app/window_place.h), the pointer on them, whether
+    // windows can be placed (not on Wayland), and the window's place now
+    // (nullopt while full screen or minimized). Before open() too.
+    virtual std::vector<DisplayArea> displays() const = 0;
+    virtual std::pair<double, double> pointer_position() const = 0;
+    virtual bool can_place() const = 0;
+    virtual std::optional<SavedPlace> place() const = 0;
+    // To the front at another process's ask (Linux: the manager's, with its
+    // activation token, empty if none); others raise it themselves. Says how
+    // (for the log).
+    virtual const char* raise(const std::string& token)
+    {
+        (void)token;
+        return "not here";
+    }
 
     virtual void set_title(const std::string& title) = 0;
     virtual void set_size(int width, int height) = 0;  // points

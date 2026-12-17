@@ -10,11 +10,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 
 #include "app/frontend.h"
 #include "app/presenter.h"
 #include "client/rdp_client.h"
 #if !defined(_WIN32) && !defined(__APPLE__)
+#include <dlfcn.h>
+
+#include "app/wayland_layers.h"  // wayland_activate
 #include "urdpc-48.rgba.h"  // assets/icons
 #endif
 
@@ -42,7 +46,8 @@ public:
 
     std::string name() const override { return "sdl"; }
 
-    bool open(const std::string& title, int width, int height, bool fullscreen, std::string* err) override
+    bool open(const std::string& title, int width, int height, bool fullscreen, const std::optional<PlaceRect>& at,
+              std::string* err) override
     {
         wake_event_ = SDL_RegisterEvents(1);
         SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
@@ -62,6 +67,10 @@ public:
         if (display) {
             SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(display));
             SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(display));
+        } else if (at && can_place()) {
+            // the content's top left corner (SDL's window position)
+            SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, static_cast<Sint64>(std::lround(at->x)));
+            SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, static_cast<Sint64>(std::lround(at->y)));
         }
         window_ = SDL_CreateWindowWithProperties(props);
         SDL_DestroyProperties(props);
@@ -125,6 +134,65 @@ public:
             return static_cast<double>(m->refresh_rate_numerator) / m->refresh_rate_denominator;
         return static_cast<double>(m->refresh_rate);
     }
+
+    std::vector<DisplayArea> displays() const override
+    {
+        std::vector<DisplayArea> out;
+        int n = 0;
+        SDL_DisplayID* ids = SDL_GetDisplays(&n);
+        for (int i = 0; ids && i < n; i++) {
+            SDL_Rect r{};
+            if (!SDL_GetDisplayUsableBounds(ids[i], &r))
+                continue;
+            const char* name = SDL_GetDisplayName(ids[i]);
+            out.push_back({name ? name : "", {static_cast<double>(r.x), static_cast<double>(r.y),
+                                              static_cast<double>(r.w), static_cast<double>(r.h)}});
+        }
+        SDL_free(ids);
+        return out;
+    }
+
+    std::pair<double, double> pointer_position() const override
+    {
+        float x = 0, y = 0;
+        SDL_GetGlobalMouseState(&x, &y);
+        return {x, y};
+    }
+
+    // Wayland: the compositor places windows, a client cannot ask where
+    bool can_place() const override
+    {
+        const char* v = SDL_GetCurrentVideoDriver();
+        return !v || std::string_view(v) != "wayland";
+    }
+
+    std::optional<SavedPlace> place() const override
+    {
+        if (!window_ || (SDL_GetWindowFlags(window_) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED)))
+            return std::nullopt;
+        int x = 0, y = 0, w = 0, h = 0;
+        if (!SDL_GetWindowPosition(window_, &x, &y) || !SDL_GetWindowSize(window_, &w, &h))
+            return std::nullopt;
+        const char* name = SDL_GetDisplayName(SDL_GetDisplayForWindow(window_));
+        return SavedPlace{name ? name : "", {static_cast<double>(x), static_cast<double>(y), static_cast<double>(w),
+                                             static_cast<double>(h)}};
+    }
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+    const char* raise(const std::string& token) override
+    {
+        if (!window_)
+            return "no window";
+        if (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED)
+            SDL_RestoreWindow(window_);
+        if (wayland_activate(window_, token))
+            return "xdg-activation with the manager's token";
+        if (x11_activate())
+            return "_NET_ACTIVE_WINDOW as a pager";
+        SDL_RaiseWindow(window_);
+        return "SDL's raise";
+    }
+#endif
 
     void set_title(const std::string& title) override { SDL_SetWindowTitle(window_, title.c_str()); }
     void set_size(int width, int height) override { SDL_SetWindowSize(window_, width, height); }
@@ -248,6 +316,7 @@ private:
         case SDL_EVENT_QUIT:
         case SDL_EVENT_WINDOW_CLOSE_REQUESTED: u.kind = UiEvent::Kind::Quit; break;
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: u.kind = UiEvent::Kind::PixelSize; break;
+        case SDL_EVENT_WINDOW_MOVED: u.kind = UiEvent::Kind::Moved; break;
         case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
         case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN: u.kind = UiEvent::Kind::Fullscreen; break;
         case SDL_EVENT_WINDOW_EXPOSED: u.kind = UiEvent::Kind::Exposed; break;
@@ -297,6 +366,60 @@ private:
     }
 
     bool native_presenter_;
+#if !defined(_WIN32) && !defined(__APPLE__)
+    // X11: _NET_ACTIVE_WINDOW as a pager (source 2) asks, which window
+    // managers honour (SDL's raise asks as the application: refused for a
+    // window without the latest input)
+    bool x11_activate()
+    {
+        const SDL_PropertiesID props = SDL_GetWindowProperties(window_);
+        void* dpy = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
+        const auto win = static_cast<unsigned long>(SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0));
+        if (!dpy || !win)
+            return false;
+        static void* lib = dlopen("libX11.so.6", RTLD_NOW | RTLD_NOLOAD);
+        if (!lib)
+            return false;
+        // Xlib's XClientMessageEvent (long-aligned on LP64)
+        struct ClientMessage {
+            int type;
+            unsigned long serial;
+            int send_event;
+            void* display;
+            unsigned long window;
+            unsigned long message_type;
+            int format;
+            long l[5];
+        };
+        union Event {
+            ClientMessage c;
+            long pad[24];
+        };
+        using InternAtom = unsigned long (*)(void*, const char*, int);
+        using DefaultRoot = unsigned long (*)(void*);
+        using SendEvent = int (*)(void*, unsigned long, int, long, Event*);
+        using Flush = int (*)(void*);
+        auto intern = reinterpret_cast<InternAtom>(dlsym(lib, "XInternAtom"));
+        auto root = reinterpret_cast<DefaultRoot>(dlsym(lib, "XDefaultRootWindow"));
+        auto send = reinterpret_cast<SendEvent>(dlsym(lib, "XSendEvent"));
+        auto flush = reinterpret_cast<Flush>(dlsym(lib, "XFlush"));
+        if (!intern || !root || !send || !flush)
+            return false;
+        Event e{};
+        e.c.type = 33;  // ClientMessage
+        e.c.window = win;
+        e.c.message_type = intern(dpy, "_NET_ACTIVE_WINDOW", 0);
+        e.c.format = 32;
+        e.c.l[0] = 2;  // a pager
+        e.c.l[1] = 0;  // CurrentTime
+        constexpr long mask = (1L << 19) | (1L << 20);  // SubstructureNotify | SubstructureRedirect
+        send(dpy, root(dpy), 0, mask, &e);
+        SDL_RaiseWindow(window_);
+        flush(dpy);
+        return true;
+    }
+#endif
+
     SDL_Window* window_ = nullptr;
     SDL_Cursor* cursor_ = nullptr;
     uint32_t wake_event_ = 0;

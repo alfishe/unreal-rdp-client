@@ -3,6 +3,7 @@
 // the command line of a connection, the page's messages with a fake
 // launcher, and the POSIX launcher with /bin/sh.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -23,6 +24,7 @@
 #include "app/session_phase.h"
 #include "app/options.h"
 #include "app/private_file.h"
+#include "app/quit_signals.h"
 #include "app/profiles.h"
 #include "check.h"
 #include "proto/audio_codec.h"
@@ -896,28 +898,39 @@ void test_posix_launcher()
     CHECK(!self.empty() && fs::exists(self) && self.find("test_manager") != std::string::npos);
 }
 
-// One manager: a second lock fails while the first is held, telling its
-// holder's pid; once let go, it is taken.
-void test_manager_lock()
-{
-    const std::string path = tmpdir("lock") + "/sub/manager.lock";
-    auto first = std::make_unique<ManagerLock>();
-    int64_t holder = -1;
-    CHECK(first->take(path, &holder));
-    CHECK_EQ(holder, 0);
-    ManagerLock second;
-    CHECK(!second.take(path, &holder));
-    CHECK_EQ(holder, static_cast<int64_t>(::getpid()));
-    first.reset();
-    CHECK(second.take(path, &holder));
-    CHECK_EQ(holder, 0);
-    // a file that cannot be made: not locked, the manager still runs
-    ManagerLock none;
-    CHECK(none.take("/dev/null/manager.lock", &holder));
-}
-
 // A session opened again: the manager from Finder, Spotlight or the open
 // command; not from the Dock (the session's own icon) or another session.
+// The manager asks a session to the front (Linux): only one listening, the
+// token through the file, the signal to its handler (not the default end)
+void test_raise_request()
+{
+    const fs::path d = tmpdir("raise");
+    fs::create_directories(d);
+    // none listening: no file, no signal
+    CHECK(!request_raise(d.string(), ::getpid(), "t0"));
+    CHECK(quit_signals::start());
+    std::atomic<int> asked{0};
+    quit_signals::set_raise_handler([&asked] { asked++; });
+    {
+        RaiseListener l;
+        CHECK(l.start(d.string()));
+        CHECK(fs::exists(d / ("raise-" + std::to_string(::getpid()))));
+        CHECK(request_raise(d.string(), ::getpid(), "token-1"));
+        for (int i = 0; i < 200 && asked.load() == 0; i++)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        CHECK_EQ(asked.load(), 1);
+        CHECK(l.take() == "token-1");
+        CHECK(l.take().empty());  // taken
+        // X11: no token, still asked
+        CHECK(request_raise(d.string(), ::getpid(), ""));
+        CHECK(l.take().empty());
+    }
+    // the listener gone: its file too
+    CHECK(!fs::exists(d / ("raise-" + std::to_string(::getpid()))));
+    CHECK(!request_raise(d.string(), ::getpid(), "t2"));
+    quit_signals::set_raise_handler(nullptr);
+}
+
 void test_reopen_starts_manager()
 {
     const std::string own = "org.unreal-rdp.urdpc";
@@ -1070,6 +1083,28 @@ void test_windows_launcher()
 
 }  // namespace
 
+// One manager: a second lock fails while the first is held, telling its
+// holder's pid; once let go, it is taken.
+void test_manager_lock()
+{
+    const std::string path = tmpdir("lock") + "/sub/manager.lock";
+    auto first = std::make_unique<ManagerLock>();
+    int64_t holder = -1;
+    CHECK(first->take(path, &holder));
+    CHECK_EQ(holder, 0);
+    ManagerLock second;
+    CHECK(!second.take(path, &holder));
+    CHECK_EQ(holder, static_cast<int64_t>(::getpid()));
+    first.reset();
+    CHECK(second.take(path, &holder));
+    CHECK_EQ(holder, 0);
+#if !defined(_WIN32)
+    // a file that cannot be made: not locked, the manager still runs
+    ManagerLock none;
+    CHECK(none.take("/dev/null/manager.lock", &holder));
+#endif
+}
+
 int main(int argc, char** argv)
 {
 #if defined(_WIN32)
@@ -1094,10 +1129,13 @@ int main(int argc, char** argv)
     test_last_log_line();
 #if !defined(_WIN32)
     test_posix_launcher();
-    test_manager_lock();
     test_reopen_starts_manager();
 #else
     test_windows_launcher();
+#endif
+    test_manager_lock();
+#if !defined(_WIN32)
+    test_raise_request();  // last: the signals' thread blocks SIGTERM for children started after it
 #endif
     std::error_code ec;
     fs::remove_all(fs::temp_directory_path() / ("urdpc-test-manager-" + std::to_string(::getpid())), ec);

@@ -51,6 +51,7 @@ extern int (*WAYLAND_wl_display_get_fd)(struct wl_display*);
 #include "linux-dmabuf-v1-client-protocol.h"
 #include "presentation-time-client-protocol.h"
 #include "viewporter-client-protocol.h"
+#include "xdg-activation-v1-client-protocol.h"
 
 #include "app/vulkan_draw.h"
 
@@ -848,6 +849,59 @@ std::unique_ptr<WaylandLayers> WaylandLayers::make(const vk::Device& dev, SDL_Wi
     if (!l->init(window, err))
         return nullptr;
     return l;
+}
+
+bool wayland_activate(SDL_Window* window, const std::string& token)
+{
+    const SDL_PropertiesID props = SDL_GetWindowProperties(window);
+    auto* dpy = static_cast<wl_display*>(SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr));
+    auto* surface = static_cast<wl_surface*>(SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr));
+    if (!dpy || !surface || token.empty() || !WAYLAND_wl_proxy_marshal_flags)
+        return false;
+    // a queue of its own: SDL's events stay SDL's
+    wl_event_queue* queue = WAYLAND_wl_display_create_queue(dpy);
+    auto* wrapper = static_cast<wl_display*>(WAYLAND_wl_proxy_create_wrapper(dpy));
+    if (!queue || !wrapper) {
+        if (wrapper)
+            WAYLAND_wl_proxy_wrapper_destroy(wrapper);
+        if (queue)
+            WAYLAND_wl_event_queue_destroy(queue);
+        return false;
+    }
+    WAYLAND_wl_proxy_set_queue(reinterpret_cast<wl_proxy*>(wrapper), queue);
+    struct Found {
+        xdg_activation_v1* activation = nullptr;
+    } found;
+    wl_registry* registry = wl_display_get_registry(wrapper);
+    static const wl_registry_listener rl = {
+        [](void* data, wl_registry* r, uint32_t name, const char* iface, uint32_t) {
+            if (std::strcmp(iface, xdg_activation_v1_interface.name) == 0)
+                static_cast<Found*>(data)->activation =
+                    static_cast<xdg_activation_v1*>(wl_registry_bind(r, name, &xdg_activation_v1_interface, 1));
+        },
+        [](void*, wl_registry*, uint32_t) {},
+    };
+    wl_registry_add_listener(registry, &rl, &found);
+    bool done = false;
+    wl_callback* cb = wl_display_sync(wrapper);
+    static const wl_callback_listener cl = {
+        [](void* flag, wl_callback*, uint32_t) { *static_cast<bool*>(flag) = true; },
+    };
+    wl_callback_add_listener(cb, &cl, &done);
+    int r = 0;
+    while (!done && r >= 0)
+        r = WAYLAND_wl_display_dispatch_queue(dpy, queue);
+    wl_callback_destroy(cb);
+    const bool ok = found.activation != nullptr;
+    if (ok) {
+        xdg_activation_v1_activate(found.activation, token.c_str(), surface);
+        xdg_activation_v1_destroy(found.activation);
+    }
+    wl_registry_destroy(registry);
+    WAYLAND_wl_display_flush(dpy);
+    WAYLAND_wl_proxy_wrapper_destroy(wrapper);
+    WAYLAND_wl_event_queue_destroy(queue);
+    return ok;
 }
 
 }  // namespace urdpc

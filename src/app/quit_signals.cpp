@@ -33,6 +33,7 @@ namespace {
 std::atomic<int> g_received{0};
 std::mutex g_mu;
 std::function<void()> g_handler;
+std::function<void()> g_raise;
 #if defined(_WIN32)
 std::condition_variable g_cleared;  // set_handler(nullptr): the session is over
 #endif
@@ -53,6 +54,12 @@ void set_handler(std::function<void()> handler)
 #if defined(_WIN32)
     g_cleared.notify_all();
 #endif
+}
+
+void set_raise_handler(std::function<void()> handler)
+{
+    std::lock_guard lock(g_mu);
+    g_raise = std::move(handler);
 }
 
 #if defined(_WIN32)
@@ -100,7 +107,7 @@ bool start()
     std::call_once(once, [&ok] {
         sigset_t set;
         sigemptyset(&set);
-        for (const int s : {SIGINT, SIGTERM, SIGHUP})
+        for (const int s : {SIGINT, SIGTERM, SIGHUP, SIGUSR1})
             sigaddset(&set, s);
         // blocked here and in every thread started from now on: only the
         // waiting thread takes them
@@ -113,6 +120,12 @@ bool start()
                 int sig = 0;
                 if (sigwait(&set, &sig) != 0)
                     continue;
+                if (sig == SIGUSR1) {
+                    std::lock_guard lock(g_mu);
+                    if (g_raise)
+                        g_raise();
+                    continue;
+                }
                 int none = 0;
                 if (!g_received.compare_exchange_strong(none, sig))
                     _exit(128 + sig);  // the second: the clean quit hangs

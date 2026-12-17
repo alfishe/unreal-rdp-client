@@ -14,8 +14,7 @@ namespace urdpc {
 // The path of the running program; empty when unknown
 std::string self_path();
 
-#if !defined(_WIN32)
-// One manager per user: a lock (flock) on a file of the configuration
+// One manager per user: a lock (flock; LockFileEx on Windows) on a file of the configuration
 // directory, with the holder's pid in it. take() fails only while another
 // process holds it, its pid then in *holder (0 if unknown); a file that
 // cannot be opened leaves the manager unlocked rather than not shown.
@@ -29,9 +28,14 @@ public:
     bool take(const std::string& path, int64_t* holder);
 
 private:
+#if defined(_WIN32)
+    void* file_ = nullptr;  // HANDLE
+#else
     int fd_ = -1;
+#endif
 };
 
+#if !defined(_WIN32)
 // Starts this program without arguments, the manager, on its own (another
 // running shows itself instead). For a session's window when the app is
 // opened again (its icon clicked): else the session, not the manager, comes
@@ -43,6 +47,26 @@ bool start_manager();
 // icon there (each process has one) brings that session, and a click on it
 // is the same event; not from another of ours (OWN: our bundle id).
 bool reopen_starts_manager(const std::string& sender, const std::string& own);
+
+// A session's window brought to the front at the manager's ask, where no
+// process may raise another's (Linux): the session keeps a file raise-<pid>
+// in DIR (the configuration directory) while it listens; the manager writes
+// its activation token there (Wayland's xdg-activation; empty on X11) and
+// sends SIGUSR1. Only to a session with the file: one of an older build
+// would end at the signal.
+class RaiseListener
+{
+public:
+    RaiseListener() = default;
+    RaiseListener(const RaiseListener&) = delete;
+    RaiseListener& operator=(const RaiseListener&) = delete;
+    ~RaiseListener();
+    bool start(const std::string& dir);  // the file made (SIGUSR1 handled first)
+    std::string take();  // the token asked with, the file emptied
+private:
+    std::string path_;
+};
+bool request_raise(const std::string& dir, int64_t pid, const std::string& token);
 
 // posix_spawn in a session of its own (it outlives the manager and a closed
 // terminal), standard input from /dev/null, output and error to the log;
