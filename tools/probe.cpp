@@ -913,6 +913,15 @@ int main(int argc, char** argv)
         usage();
         return 2;
     }
+    if (!probe.dump_dir.empty()) {  // made if missing: else every dump file fails unseen
+        std::error_code ec;
+        const std::filesystem::path d(std::u8string(probe.dump_dir.begin(), probe.dump_dir.end()));
+        std::filesystem::create_directories(d, ec);
+        if (!std::filesystem::is_directory(d, ec)) {
+            std::fprintf(stderr, "--dump-h264: cannot make the directory %s\n", probe.dump_dir.c_str());
+            return 2;
+        }
+    }
     uint16_t port = 3389;
     std::string host = target;
     const auto colon = target.rfind(':');
