@@ -67,12 +67,25 @@ it runs as.
   the configuration directory. When it ends with an error, the last line of
   the log shows under its icon. Disconnect sends it SIGTERM.
 - Connections outlive the manager's window. A manager that is opened again
-  does not know about them.
+  shows them, also ones started from the command line: at their saved
+  connection, or as temporary entries.
 - Connections are stored in `profiles.json` in the configuration
   directory. Passwords are not stored there: a password given in the
   settings becomes a remembered login for that host and port. Deleting a
   connection forgets its password unless another connection uses the same
   server.
+
+## When the connection breaks
+
+When the network goes away (no answer for 20 seconds, no route), the window
+stays with the last picture, its title says "connection lost, connecting
+again...", and urdpc logs in again by itself as soon as the server answers,
+for up to 10 minutes. The programs in the session go on meanwhile, if the
+server keeps the session (unreal-rdp does). Text copied on the server must
+be copied again. Closing the window ends it at any time.
+
+A session that the server ended is not connected to again: another client
+took it over, the user logged off, or the server closed the connection.
 
 ## The window and the desktop size
 

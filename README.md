@@ -100,7 +100,8 @@ Installing the server side on Ubuntu 24.04 LTS, with or without mutter-rt:
 - Protocol: X.224 / TPKT, TLS 1.2/1.3 (mbedTLS), MCS / GCC, licensing,
   capability exchange, fast-path input and output, static and dynamic
   virtual channels (drdynvc v2), Set Error Info (the reason for a
-  disconnect is shown).
+  disconnect is shown). A session lost to the network is connected to
+  again, in the same window.
 - Graphics pipeline ([MS-RDPEGFX]) 8.0 to 10.7: ZGFX, surfaces, AVC420,
   AVC444, AVC444v2, frame and QoE acknowledgements. Surfaces a server
   draws with more than video (Windows) are kept as canvases in memory:

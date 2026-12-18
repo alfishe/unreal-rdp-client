@@ -261,7 +261,7 @@ public:
         } else if (opt_.audio) {
             std::fprintf(stderr, "urdpc: no sound: %s\n", SDL_GetError());
         }
-        ClientConfig cfg;
+        ClientConfig& cfg = cfg_;
         cfg.user = opt_.user;
         cfg.password = opt_.password;
         cfg.domain = opt_.domain;
@@ -312,44 +312,13 @@ public:
 
         if (!std::getenv("URDPC_AB_NO_PRECISE_WAKE"))  // A/B: hand-overs on the event wait's timeout only
             waker_ = std::make_unique<PreciseWaker>([this] { wake_ui(Wake::Timer); });
-        session_ = std::make_unique<Session>([this] { wake_ui(Wake::Session); }, audio_.get(), opt_.ack_on_present, now_ms);
-        session_->set_video_range(opt_.video_range);
-        session_->set_decoder(opt_.decoder);
-        session_->set_decode_threads(opt_.decode_threads);
-        set_software_zero_copy(opt_.sw_zero_copy);
-        session_->set_h264_dump(opt_.dump_h264);
-        if (clipboard_) {
-            ClipSync::Config cc;
-            cc.cache_dir = opt_.clip_cache.empty() ? clip_default_cache_dir() : opt_.clip_cache;
-            cc.log = [](const std::string& m) { std::fprintf(stderr, "urdpc: %s\n", m.c_str()); };
-            if (!cc.cache_dir.empty())
-                clip_cache_cleanup(cc.cache_dir);  // of earlier runs
-            clip_ = std::make_unique<ClipSync>(
-                cc,
-                [this](std::function<void(ClipLink&)> fn) {
-                    conn_->post([fn = std::move(fn)](RdpClient& c) {
-                        RdpClipLink link(c);
-                        fn(link);
-                    });
-                },
-                [this] { wake_ui(Wake::Other); });
-            session_->set_clipboard(clip_.get());
-        }
-        conn_ = std::make_unique<NativeConnection>(cfg, session_.get());
-        // decoded frames, acknowledged from the session's finishing thread
-        session_->set_frame_ack([this](uint32_t id) { conn_->post([id](RdpClient& c) { c.ack_decoded(id); }); });
-        conn_->set_cert_verifier(make_cert_verifier());
-        io_ = std::thread([this] {
-            std::string run_err;
-            const bool ok = conn_->run(opt_.host, opt_.port, &run_err);
-            const uint32_t info = conn_->client().server_error_info();
-            // ERRINFO_SERVER_DENIED_CONNECTION after the login (xrdp,
-            // unreal-rdp), or NLA's wrong user name or password (Windows)
-            denied_ = info == 0x00000007 || conn_->client().credentials_refused();
-            const std::string why = error_info_text(info);
-            session_->ended(!ok ? "connection failed: " + run_err : why.empty() ? "disconnected" : "disconnected: " + why,
-                            !ok);
-        });
+        if (clipboard_ && !opt_.clip_cache.empty())
+            clip_cache_dir_ = opt_.clip_cache;
+        else if (clipboard_)
+            clip_cache_dir_ = clip_default_cache_dir();
+        if (!clip_cache_dir_.empty())
+            clip_cache_cleanup(clip_cache_dir_);  // of earlier runs
+        start_connection();
 
         // SIGTERM, SIGINT, SIGHUP: as the window's close
         quit_signals::set_handler([this] {
@@ -371,19 +340,7 @@ public:
 #endif
         quit_signals::set_handler(nullptr);
 
-        if (clip_)
-            clip_->close();  // a paste waiting for the server fails now
-        conn_->stop();
-        io_.join();
-        session_->close();  // no more acknowledgements to the connection
-        if (clip_) {
-            clip_->detach(*clipboard_);  // the server's clipboard cannot be fetched any more
-            // a read still in the system clipboard (an owner that does not answer): the
-            // reader thread is detached and goes on using it after the ClipSync; it is left
-            // alive, the process ends anyway (no poll comes now, so no other read starts)
-            if (!clip_->wait_reads(0))
-                (void)clipboard_.release();
-        }
+        end_connection();
         layers_.clear();
         present_thread_.reset();  // no present after the presenter, none of a window going away
         waker_.reset();  // no wakes posted to a window going away
@@ -434,6 +391,8 @@ public:
             wake_at = std::min(wake_at, *d);
         if (!script_.empty())
             wake_at = std::min(wake_at, script_start_ + script_.front().at_ms);
+        if (reconnect_at_)
+            wake_at = std::min(wake_at, reconnect_at_);
         if (next_frame_at_)
             wake_at = std::min(wake_at, next_frame_at_);
         if (dirty_ && next_present_at_)
@@ -450,10 +409,127 @@ public:
 private:
     Size pixel_size() const { return frontend_->pixel_size(); }
 
+    // A connection with what belongs to it: the session (the surfaces and
+    // their decoders), the clipboard's side of it, the I/O thread.
+    void start_connection()
+    {
+        session_ = std::make_unique<Session>([this] { wake_ui(Wake::Session); }, audio_.get(), opt_.ack_on_present, now_ms);
+        session_->set_video_range(opt_.video_range);
+        session_->set_decoder(opt_.decoder);
+        session_->set_decode_threads(opt_.decode_threads);
+        set_software_zero_copy(opt_.sw_zero_copy);
+        session_->set_h264_dump(opt_.dump_h264);
+        if (clipboard_) {
+            ClipSync::Config cc;
+            cc.cache_dir = clip_cache_dir_;
+            cc.log = [](const std::string& m) { std::fprintf(stderr, "urdpc: %s\n", m.c_str()); };
+            clip_ = std::make_unique<ClipSync>(
+                cc,
+                [this](std::function<void(ClipLink&)> fn) {
+                    conn_->post([fn = std::move(fn)](RdpClient& c) {
+                        RdpClipLink link(c);
+                        fn(link);
+                    });
+                },
+                [this] { wake_ui(Wake::Other); });
+            session_->set_clipboard(clip_.get());
+        }
+        conn_ = std::make_unique<NativeConnection>(cfg_, session_.get());
+        // decoded frames, acknowledged from the session's finishing thread
+        session_->set_frame_ack([this](uint32_t id) { conn_->post([id](RdpClient& c) { c.ack_decoded(id); }); });
+        conn_->set_cert_verifier(make_cert_verifier());
+        io_ = std::thread([this] {
+            std::string run_err;
+            const bool ok = conn_->run(opt_.host, opt_.port, &run_err);
+            const uint32_t info = conn_->client().server_error_info();
+            // ERRINFO_SERVER_DENIED_CONNECTION after the login (xrdp,
+            // unreal-rdp), or NLA's wrong user name or password (Windows)
+            denied_ = info == 0x00000007 || conn_->client().credentials_refused();
+            const std::string why = error_info_text(info);
+            session_->ended(!ok ? "connection failed: " + run_err : why.empty() ? "disconnected" : "disconnected: " + why,
+                            !ok);
+        });
+    }
+
+    void end_connection()
+    {
+        if (clip_)
+            clip_->close();  // a paste waiting for the server fails now
+        conn_->stop();
+        io_.join();
+        session_->close();  // no more acknowledgements to the connection
+        if (clip_) {
+            clip_->detach(*clipboard_);  // the server's clipboard cannot be fetched any more
+            // a read still in the system clipboard (an owner that does not answer): the
+            // reader thread is detached and goes on using it after the ClipSync; it is left
+            // alive, the process ends anyway (no poll comes now, so no other read starts)
+            if (!clip_->wait_reads(0))
+                (void)clipboard_.release();
+        }
+    }
+
+    // The network lost a session that was up: the window stays, with the last
+    // picture, and the session is connected to again (client/reconnect.h).
+    // False: it is over.
+    bool reconnect_later()
+    {
+        static const bool off = std::getenv("URDPC_AB_NO_RECONNECT") != nullptr;  // A/B: the window closes
+        const bool was_up = up_;
+        if (off || denied_ || conn_->client().server_error_info() || !cert_change_->now.empty())
+            return false;
+        const auto wait = reconnect_.ended(conn_->end(), was_up, now_ms());
+        if (!wait)
+            return false;
+        if (was_up) {
+            std::fprintf(stderr, "urdpc: the network lost the connection, connecting again\n");
+            report_phase(kPhaseConnecting);
+            if (audio_)
+                audio_->stream_closed();
+        }
+        up_ = false;
+        reconnect_at_ = std::max<uint64_t>(now_ms() + *wait, 1);
+        title_at_ = now_ms();
+        return true;
+    }
+
+    void reconnect()
+    {
+        reconnect_at_ = 0;
+        end_connection();
+        // a new one: the old may still point to the old ClipSync (or was let
+        // go with a reader waiting in it, end_connection())
+        if (clip_) {
+            clipboard_.reset();
+            clipboard_ = make_system_clipboard();
+        }
+        conn_.reset();
+        session_.reset();
+        clip_.reset();
+        // what was about the old connection
+        waiting_.clear();
+        acks_.clear();
+        shown_frames_.clear();
+        pressed_.clear();
+        buttons_ = 0;
+        vsync_follow_ = false;
+        phase_ = PhaseLock{};
+        jitter_.reset();
+        policy_.set_available(false, now_ms());
+        last_stats_ = {};
+        const Size px = ResizePolicy::normalize(pixel_size());
+        if (px.width && px.height) {  // not minimized
+            cfg_.width = static_cast<uint16_t>(px.width);
+            cfg_.height = static_cast<uint16_t>(px.height);
+        }
+        start_connection();
+    }
+
     void turn()
     {
         {
             apply(session_->take());
+            if (running_ && reconnect_at_ && now_ms() >= reconnect_at_)
+                reconnect();
             if (clip_)
                 clip_->poll(*clipboard_);
             if (const auto w = schedule())
@@ -486,6 +562,9 @@ private:
                               desktop_.width, desktop_.height, codecs.c_str(),
                               static_cast<unsigned long long>(st.frames - last_stats_.frames), rate.c_str(),
                               scaled() ? " - scaled" : "");
+                if (reconnect_.active())
+                    std::snprintf(t, sizeof t, "urdpc - %s - connection lost, connecting again...",
+                                  target_label(opt_).c_str());
                 const int64_t title_t0 = steady_ns();
                 static const bool no_title = std::getenv("URDPC_AB_NO_TITLE") != nullptr;  // A/B: no title updates
                 static const bool title_alone = std::getenv("URDPC_AB_TITLE_ALONE") != nullptr;  // A/B: not with a picture
@@ -649,9 +728,16 @@ private:
         }
         for (const auto& p : u.pointers)
             pointer(p);
-        if ((!u.frames.empty() || u.desktop) && !logged_in_) {
+        if ((!u.frames.empty() || u.desktop) && !up_) {
+            up_ = true;
             logged_in_ = true;
             report_phase(kPhaseConnected);
+            if (reconnect_.active()) {
+                std::fprintf(stderr, "urdpc: connected again\n");
+                reconnect_.up();
+                title_at_ = now_ms();
+                sync_locks();
+            }
         }
         for (auto& f : u.frames) {
             if (probe_)
@@ -677,6 +763,8 @@ private:
         if (u.ended) {
             if (clip_)
                 clip_->close();
+            if (running_ && reconnect_later())
+                return;
             running_ = false;
             exit_code_ = u.failed ? 1 : 0;
         }
@@ -740,10 +828,10 @@ private:
             if (f.id)
                 acks_.push_back(*f.id);
             shown_frames_.push_back({f.frame_id, f.start_ms, f.end_ms});
-            waiting_.pop_front();
+            waiting_.pop_front();  // f is gone
             cadence_shown_.add(steady_ns());
-            if (f.ts)
-                cadence_content_.add(static_cast<uint64_t>(*f.ts) * 1'000'000);  // ms of the server's day
+            if (layers_ts_)
+                cadence_content_.add(static_cast<uint64_t>(*layers_ts_) * 1'000'000);  // ms of the server's day
             dirty_ = true;
         }
         return d.wait_ms;
@@ -1439,6 +1527,11 @@ private:
     GpuFallback hung_window_;
     std::vector<uint64_t> losses_;  // when the GPU's device was lost (ms)
     bool logged_in_ = false;
+    bool up_ = false;  // this connection's desktop shows
+    ClientConfig cfg_;
+    std::string clip_cache_dir_;
+    ReconnectPolicy reconnect_;
+    uint64_t reconnect_at_ = 0;  // when to connect again (now_ms), 0: not waiting
     std::atomic<bool> denied_{false};
     // written by the certificate check (connection thread), read after run()
     std::shared_ptr<CertChange> cert_change_ = std::make_shared<CertChange>();

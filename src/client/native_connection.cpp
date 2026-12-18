@@ -11,6 +11,7 @@ NativeConnection::NativeConnection(ClientConfig cfg, ClientEvents* events)
 void NativeConnection::stop()
 {
     stop_ = true;
+    sock_.cancel();
     wake_.signal();
 }
 
@@ -18,6 +19,8 @@ void NativeConnection::post(std::function<void(RdpClient&)> fn)
 {
     {
         std::lock_guard lk(mx_);
+        if (over_)
+            return;
         tasks_.push_back(std::move(fn));
     }
     wake_.signal();
@@ -31,26 +34,50 @@ bool NativeConnection::flush()
     return tls_on_ ? tls_.write_all(out.data(), out.size()) : sock_.send_all(out.data(), out.size());
 }
 
+std::string NativeConnection::lost(const char* what)
+{
+    end_ = sock_.network_lost() ? ConnectionEnd::NetworkLost : ConnectionEnd::PeerClosed;
+    return sock_.last_error().empty() ? what : std::string(what) + ": " + sock_.last_error();
+}
+
 bool NativeConnection::run(const std::string& host, uint16_t port, std::string* err)
 {
-    if (!sock_.connect(host, port, err))
+    // stopped in the middle of anything: the end asked for, no failure
+    const bool ok = run_until_end(host, port, err) || stop_;
+    if (ok)
+        end_ = ConnectionEnd::Finished;
+    std::lock_guard lk(mx_);
+    over_ = true;
+    tasks_.clear();
+    return ok;
+}
+
+bool NativeConnection::run_until_end(const std::string& host, uint16_t port, std::string* err)
+{
+    if (!sock_.connect(host, port, err)) {
+        end_ = ConnectionEnd::NoConnection;
         return false;
+    }
     client_.start();
     if (!flush()) {
-        *err = "send failed";
+        *err = lost("sending failed");
         return false;
     }
     std::vector<uint8_t> buf(256 * 1024);
     while (!stop_) {
         if (client_.wants_tls()) {
-            if (!tls_.handshake(&sock_, host, err))
+            if (!tls_.handshake(&sock_, host, err)) {
+                const std::string why = lost("connection lost");
+                if (!sock_.last_error().empty())
+                    *err += " (" + why + ")";
                 return false;
+            }
             if (verify_cert_ && !verify_cert_(tls_.cert_sha256(), err))
                 return false;
             tls_on_ = true;
             client_.tls_established(tls_.public_key(), tls_.cert_sha256());
             if (!flush()) {
-                *err = "send failed";
+                *err = lost("sending failed");
                 return false;
             }
             continue;
@@ -79,7 +106,9 @@ bool NativeConnection::run(const std::string& host, uint16_t port, std::string* 
             if (n <= 0) {
                 if (client_.state() == RdpClient::State::Closed)
                     return true;
-                *err = n == 0 ? "connection closed by server" : "receive failed";
+                *err = lost("receiving failed");
+                if (n == 0)
+                    *err = "connection closed by server";
                 if (!client_.error().empty())
                     *err += ": " + client_.error();
                 return false;
@@ -93,7 +122,7 @@ bool NativeConnection::run(const std::string& host, uint16_t port, std::string* 
             }
         }
         if (!flush()) {
-            *err = "send failed";
+            *err = lost("sending failed");
             return false;
         }
     }
