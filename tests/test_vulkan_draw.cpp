@@ -491,6 +491,21 @@ void test_vulkan_pictures()
     CHECK(again.get() == first);
 }
 
+// A pool given back a burst of pictures (many held at once) keeps a few,
+// not all of them for ever
+void test_pool_keeps_few()
+{
+    auto pool = std::make_shared<vk::PicturePool>(*dev, vk::Picture::Format::Bgra, false);
+    {
+        std::vector<std::shared_ptr<vk::Picture>> burst;
+        for (int i = 0; i < 12; i++)
+            burst.push_back(pool->take(64, 32));
+        CHECK(burst.back() != nullptr);
+    }
+    std::printf("pictures kept after a burst of 12: %zu\n", pool->free_count());
+    CHECK(pool->free_count() <= 4);
+}
+
 int main()
 {
     std::string err;
@@ -512,6 +527,7 @@ int main()
     test_scaled_layer();
     test_reload();
     test_vulkan_pictures();
+    test_pool_keeps_few();
     test_work_queue();
     test_one_shot_deadline();
     test_draw_deadline();

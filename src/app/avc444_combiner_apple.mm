@@ -177,6 +177,7 @@ public:
     }
 
     std::string name() const override { return std::string("Metal, ") + device_.name.UTF8String; }
+    size_t surfaces_kept() const override { return surfaces_.size(); }
 
     DecodedPicture combine(const DecodedPicture& main, const DecodedPicture& aux, Avc444Version v,
                            uint32_t layout_width, const ChromaMask& mask, bool reverse_filter,
@@ -207,6 +208,8 @@ private:
         Texture cty, ctc, cay, cac, cto;  // the CVMetalTextureCache's (URDPC_AVC444_TEXTURE_CACHE=cv)
         id<MTLTexture> ty, tc, ay, ac, to;
         if (cached_) {
+            frame_++;
+            forget_unseen();
             ty = plane_texture(mpb, 0, MTLPixelFormatR8Unorm, MTLTextureUsageShaderRead);
             tc = plane_texture(mpb, 1, MTLPixelFormatRG8Unorm, MTLTextureUsageShaderRead);
             ay = plane_texture(apb, 0, MTLPixelFormatR8Unorm, MTLTextureUsageShaderRead);
@@ -276,26 +279,30 @@ private:
         id<MTLTexture> planes[2] = {nil, nil};
         uint64_t used = 0;  // the frame it came last
     };
-    // kept while seen within the last kMaxAge textures asked for (seconds at
-    // five a frame); a surface the decoders dropped then goes; at most
-    // kMaxSurfaces (each band's two decoders' pools and the outputs)
-    static constexpr uint64_t kMaxAge = 4096;
+    // kept while seen within the last kMaxAge frames: a surface a pool let go
+    // (the decoders', or ours after a burst: a pool frees what it has not
+    // given out for a second) is freed with it, as our reference and the
+    // textures keep it alive; at most kMaxSurfaces (each band's two decoders'
+    // pools and the outputs). A band seen again later makes its textures anew.
+    static constexpr uint64_t kMaxAge = 32;
     static constexpr size_t kMaxSurfaces = 256;
     static constexpr size_t kMaxPools = 8;  // output sizes kept
+
+    void forget_unseen()
+    {
+        std::erase_if(surfaces_, [&](const SurfaceTextures& x) {
+            const bool old = frame_ - x.used > kMaxAge;
+            if (old)
+                CFRelease(x.surface);
+            return old;
+        });
+    }
 
     id<MTLTexture> plane_texture(CVPixelBufferRef pb, size_t plane, MTLPixelFormat f, MTLTextureUsage usage)
     {
         IOSurfaceRef s = CVPixelBufferGetIOSurface(pb);
         if (!s || plane > 1)
             return nil;
-        frame_++;
-        if (frame_ % kMaxAge == 0)  // now and then: the ones not seen for long go
-            std::erase_if(surfaces_, [&](const SurfaceTextures& x) {
-                const bool old = frame_ - x.used > kMaxAge;
-                if (old)
-                    CFRelease(x.surface);
-                return old;
-            });
         SurfaceTextures* e = nullptr;
         for (SurfaceTextures& x : surfaces_)
             if (x.surface == s)

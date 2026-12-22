@@ -17,6 +17,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -68,6 +69,8 @@ class Avc444Combiner
 public:
     virtual ~Avc444Combiner() = default;
     virtual std::string name() const = 0;
+    // the system surfaces it keeps alive (textures made on them), for tests
+    virtual size_t surfaces_kept() const { return 0; }
     // `main` and `aux` decoded pictures of the same size (the GPU one: NV12,
     // Kind::CVPixelBuffer; the CPU one: Kind::I420);
     // `layout_width`: W of the layouts (the views' width aligned to 16);

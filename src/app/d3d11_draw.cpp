@@ -101,6 +101,9 @@ struct Views
 };
 
 constexpr uint64_t kIdleDraws = 120;  // textures unused this long go
+// views of a picture's texture hold it: one its pool freed (after a burst)
+// or a decoder dropped goes with them, sooner
+constexpr uint64_t kIdleViews = 32;
 
 class Draw final : public D3d11Draw
 {
@@ -332,7 +335,7 @@ private:
         for (auto it = uploads_.begin(); it != uploads_.end();)
             it = draws_ - it->second.used > kIdleDraws ? uploads_.erase(it) : std::next(it);
         for (auto it = views_.begin(); it != views_.end();)
-            it = draws_ - it->second.used > kIdleDraws ? views_.erase(it) : std::next(it);
+            it = draws_ - it->second.used > kIdleViews ? views_.erase(it) : std::next(it);
     }
 
     ComPtr<ID3D11Device> dev_;

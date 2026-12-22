@@ -199,7 +199,7 @@ else()
     target_sources(urdpc_appcore PRIVATE src/app/launcher_posix.cpp)
 endif()
 target_link_libraries(urdpc_appcore PUBLIC urdpc_proto urdpc_utf8)
-# the present core (docs/presenter.md): portable, no graphics API, no transport
+# the present core: portable, no graphics API, no transport
 add_library(urdpc_present STATIC src/present/low_latency_pacer.cpp)
 target_include_directories(urdpc_present PUBLIC src)
 target_compile_options(urdpc_present PRIVATE ${URDPC_WARNINGS})

@@ -19,6 +19,7 @@
 #include <mach/mach.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 #include <cmath>
 #include <cstdio>
@@ -440,6 +441,41 @@ void test_shown_elsewhere(Avc444Combiner& comb)
     CHECK(back);  // and reused once let go, none made anew for ever
 }
 
+// After a burst (many outputs held at once: pictures queued, the window
+// server slow to let go) the pool frees the buffers it no longer gives out
+// within a second; the combiner's textures must not keep their surfaces
+// alive (a session at 2560x1440 kept 17-23 of 14.8 MB, 6 expected).
+void test_burst_freed(Avc444Combiner& comb)
+{
+    std::string err;
+    auto dm = make_video_decoder(DecoderChoice::Software, VideoRange::Auto, &err);
+    auto da = make_video_decoder(DecoderChoice::Software, VideoRange::Auto, &err);
+    DecodedPicture m, a;
+    CHECK(dm && da && dm->decode(split_access_units(read_file("main.h264"))[0], &m) &&
+          da->decode(split_access_units(read_file("aux_v2.h264"))[0], &a) && m && a);
+    if (!m || !a)
+        return;
+    ChromaMask all;
+    all.resize(kW, kH);
+    all.set(0, 0, kW, kH, true);
+    {
+        std::vector<DecodedPicture> burst;
+        for (int i = 0; i < 12; i++)
+            burst.push_back(comb.combine(m, a, Avc444Version::V2, kW, all, true, &err));
+        CHECK(burst.back().surface != 0);
+    }
+    usleep(1'500'000);  // past the pool's buffer age (1 s)
+    std::vector<DecodedPicture> held;  // as a presenter: the last two
+    for (int i = 0; i < 64; i++) {
+        held.push_back(comb.combine(m, a, Avc444Version::V2, kW, all, true, &err));
+        if (held.size() > 2)
+            held.erase(held.begin());
+    }
+    // the two views' surfaces and the few outputs in turn
+    std::printf("surfaces kept after a burst of 12: %zu\n", comb.surfaces_kept());
+    CHECK(comb.surfaces_kept() <= 6);
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -472,6 +508,7 @@ int main(int argc, char** argv)
             }
         test_outputs(*comb);
         test_shown_elsewhere(*comb);
+        test_burst_freed(*comb);
     }
     return test::result();
 }

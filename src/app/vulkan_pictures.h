@@ -64,6 +64,13 @@ public:
     // a picture of w x h, null on failure
     std::shared_ptr<Picture> take(uint32_t w, uint32_t h);
 
+    // pictures kept for the next takes (tests)
+    size_t free_count()
+    {
+        std::lock_guard lk(mx_);
+        return free_.size();
+    }
+
 private:
     void give_back(Picture* p);
     Picture* make(uint32_t w, uint32_t h);
@@ -74,6 +81,7 @@ private:
     std::mutex mx_;
     uint32_t w_ = 0, h_ = 0;
     std::vector<Picture*> free_;
+    static constexpr size_t kKeepFree = 4;
     std::unique_ptr<OneShot> one_shot_;  // the new pictures' first barrier
 };
 

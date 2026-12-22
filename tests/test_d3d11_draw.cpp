@@ -326,6 +326,33 @@ void test_reload()
     CHECK(worst(render({layer(i420_picture(b, false, true, 5), 0, 0, 16, 16)}, 16, 16, vp), b, false, true) <= 1.5f);
 }
 
+// textures and views held now, from "textures CREATED/HELD"
+size_t held_now()
+{
+    const std::string s = drawer->stats_text();
+    const size_t slash = s.find('/');
+    return slash == std::string::npos ? 9999 : std::stoul(s.substr(slash + 1));
+}
+
+// The views of a picture's texture hold it: after a burst of pictures (a
+// decoder's or the combiner's, freed by their pool once back), they go
+// within kIdleViews draws, not keep the textures alive for seconds.
+void test_views_let_go()
+{
+    const Yuv a = test_yuv(16, 16, 1);
+    const Viewport vp = Viewport::fit(16, 16, 16, 16, false);
+    const DecodedPicture one = nv12_picture(a, false, true, 16, 16);
+    for (int i = 0; i < 130; i++)  // what the tests before left goes (120 draws)
+        render({layer(one, 0, 0, 16, 16)}, 16, 16, vp);
+    const size_t before = held_now();
+    for (int i = 0; i < 12; i++)
+        render({layer(nv12_picture(a, false, true, 16, 16), 0, 0, 16, 16)}, 16, 16, vp);
+    for (int i = 0; i < 64; i++)
+        render({layer(one, 0, 0, 16, 16)}, 16, 16, vp);
+    std::printf("held after a burst of 12 textures: %zu (%zu before)\n", held_now(), before);
+    CHECK(held_now() <= before);  // only the views of the one drawn
+}
+
 }  // namespace
 
 int main()
@@ -347,5 +374,6 @@ int main()
     test_placement();
     test_scaled_layer();
     test_reload();
+    test_views_let_go();
     return test::result();
 }

@@ -132,7 +132,9 @@ struct Views
     uint64_t used = 0;
 };
 
-constexpr uint64_t kIdle = 256;  // views unused for this many passes go
+// views unused for this many passes go: they hold their texture, so one the
+// pool freed (or a decoder dropped) lives on until then
+constexpr uint64_t kIdle = 32;
 constexpr size_t kSizes = 8;     // output pools kept (a desktop's bands come in turns)
 
 class D3d11Combiner final : public Avc444Combiner
@@ -188,6 +190,7 @@ public:
     }
 
     std::string name() const override { return "D3D11, " + dev_->adapter + " (views in memory: " + cpu_->name() + ")"; }
+    size_t surfaces_kept() const override { return views_.size(); }
 
     DecodedPicture combine(const DecodedPicture& main, const DecodedPicture& aux, Avc444Version v,
                            uint32_t layout_width, const ChromaMask& mask, bool reverse_filter,
@@ -207,8 +210,7 @@ public:
             return {};
         }
         passes_++;
-        if (passes_ % 64 == 0)
-            std::erase_if(views_, [&](const auto& e) { return passes_ - e.second.used > kIdle; });
+        std::erase_if(views_, [&](const auto& e) { return passes_ - e.second.used > kIdle; });
         const auto* pm = static_cast<const d3d11::Picture*>(main.handle.get());
         const auto* pa = static_cast<const d3d11::Picture*>(aux.handle.get());
         std::shared_ptr<d3d11::Picture> out = pool(w, h).take(w, h);

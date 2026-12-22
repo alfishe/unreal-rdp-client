@@ -192,7 +192,9 @@ std::shared_ptr<Picture> PicturePool::take(uint32_t w, uint32_t h)
 void PicturePool::give_back(Picture* p)
 {
     std::lock_guard lk(mx_);
-    if (p->width != w_ || p->height != h_ || free_.size() >= 16) {
+    // a few kept for the next takes; more (back after a burst of pictures
+    // held at once) are freed, not kept for ever
+    if (p->width != w_ || p->height != h_ || free_.size() >= kKeepFree) {
         destroy(p);
         return;
     }

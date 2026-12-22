@@ -82,6 +82,13 @@ public:
     // where the format allows), null on failure
     std::shared_ptr<Picture> take(uint32_t w, uint32_t h);
 
+    // pictures kept for the next takes (tests)
+    size_t free_count()
+    {
+        std::lock_guard lk(mx_);
+        return free_.size();
+    }
+
 private:
     void give_back(Picture* p, uint32_t w, uint32_t h);
     ComPtr<ID3D11Device> dev_;
@@ -89,6 +96,7 @@ private:
     std::mutex mx_;
     uint32_t w_ = 0, h_ = 0;
     std::vector<std::unique_ptr<Picture>> free_;
+    static constexpr size_t kKeepFree = 4;
 };
 
 // A D3D11 picture's pixels in memory: I420 (NV12 pictures; Kind::I420) or

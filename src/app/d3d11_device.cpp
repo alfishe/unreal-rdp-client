@@ -167,7 +167,9 @@ std::shared_ptr<Picture> TexturePool::take(uint32_t w, uint32_t h)
 void TexturePool::give_back(Picture* p, uint32_t w, uint32_t h)
 {
     std::lock_guard lk(mx_);
-    if (w == w_ && h == h_ && free_.size() < 8)
+    // a few kept for the next takes; more (back after a burst of pictures
+    // held at once) are freed, not kept for ever
+    if (w == w_ && h == h_ && free_.size() < kKeepFree)
         free_.emplace_back(p);
     else
         delete p;

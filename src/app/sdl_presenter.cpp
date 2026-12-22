@@ -123,9 +123,11 @@ private:
 
     SDL_Renderer* renderer_;
     std::vector<Shown> shown_;
-    // decoder pools are a few surfaces per band; idle ones go after ~2 s at 60 fps
+    // decoder pools are a few surfaces per band; idle ones go after 32
+    // presents (a texture keeps its surface alive: one a pool freed after a
+    // burst goes with it, soon)
     std::unique_ptr<TextureCache> textures_ =
-        std::make_unique<TextureCache>(32, 120, [](void* t) { SDL_DestroyTexture(static_cast<SDL_Texture*>(t)); });
+        std::make_unique<TextureCache>(32, 32, [](void* t) { SDL_DestroyTexture(static_cast<SDL_Texture*>(t)); });
     bool texture_error_ = false;
 };
 

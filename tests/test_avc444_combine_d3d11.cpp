@@ -337,6 +337,55 @@ void test_outputs(Avc444Combiner& comb)
     CHECK(!comb.combine(om, a, Avc444Version::V2, kW, all, true, &err) && !err.empty());
 }
 
+// After a burst (many outputs held at once) the pool keeps a few and frees
+// the rest; the combiner's views must not keep those textures alive.
+void test_burst_freed(Avc444Combiner& comb)
+{
+    std::string err;
+    auto dm = make_video_decoder(DecoderChoice::Software, VideoRange::Auto, &err);
+    auto da = make_video_decoder(DecoderChoice::Software, VideoRange::Auto, &err);
+    DecodedPicture m, a;
+    CHECK(dm && da && dm->decode(split_access_units(avc444_file("main.h264"))[0], &m) &&
+          da->decode(split_access_units(avc444_file("aux_v2.h264"))[0], &a) && m && a);
+    if (!m || !a)
+        return;
+    m = to_gpu(m, 0), a = to_gpu(a, 0);
+    ChromaMask all;
+    all.resize(kW, kH);
+    all.set(0, 0, kW, kH, true);
+    {
+        std::vector<DecodedPicture> burst;
+        for (int i = 0; i < 12; i++)
+            burst.push_back(comb.combine(m, a, Avc444Version::V2, kW, all, true, &err));
+        CHECK(texture_of(burst.back()) != nullptr);
+    }
+    std::vector<DecodedPicture> held;  // as a presenter: the last two
+    for (int i = 0; i < 64; i++) {
+        held.push_back(comb.combine(m, a, Avc444Version::V2, kW, all, true, &err));
+        if (held.size() > 2)
+            held.erase(held.begin());
+    }
+    // the two views' textures and the few outputs in turn
+    std::printf("textures kept after a burst of 12: %zu\n", comb.surfaces_kept());
+    CHECK(comb.surfaces_kept() <= 6);
+}
+
+// A pool given back a burst keeps a few, not all
+void test_pool_keeps_few()
+{
+    std::string err;
+    const d3d11::Device* d = d3d11::shared_device(&err);
+    if (!d)
+        return;
+    auto pool = std::make_shared<d3d11::TexturePool>(d->dev, DXGI_FORMAT_B8G8R8A8_UNORM);
+    {
+        std::vector<std::shared_ptr<d3d11::Picture>> burst;
+        for (int i = 0; i < 12; i++)
+            burst.push_back(pool->take(64, 32));
+    }
+    CHECK(pool->free_count() <= 4);
+}
+
 // the shared device lost (reset by Windows, here taken for lost): the
 // combiner goes on with the new shared device, pictures on it combine as
 // before (the same picture); one of the lost device's is refused, not drawn
@@ -415,6 +464,8 @@ int main()
         }
     test_against_cpu(*comb);
     test_outputs(*comb);
+    test_burst_freed(*comb);
+    test_pool_keeps_few();
     test_device_lost(*comb);  // last: the first shared device is gone after it
     return test::result();
 }
