@@ -29,7 +29,9 @@ static_assert(sizeof(Push) == 112, "within the 128 bytes every device gives");
 
 enum Kind { kNv12 = 0, kI420 = 1, kRgb = 2 };
 
-constexpr uint64_t kIdleDraws = 120;  // images unused this long go
+// images unused this long go (a canvas's buffers each have one: those the
+// ring let go after a burst go with them)
+constexpr uint64_t kIdleDraws = 32;
 constexpr uint32_t kSetsPerFrame = 64;
 
 // an image with its own memory and a view

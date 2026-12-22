@@ -380,7 +380,7 @@ void test_ack_when_decoded()
         s.on_end_frame(100 + i);
     s.flush();
     u = s.take();
-    CHECK(u.frames.size() == 32 && u.frame_ids.empty());
+    CHECK(u.frames.size() == 4 && u.frame_ids.empty());
     for (const auto& f : u.frames)
         CHECK(!f.id);
     CHECK(acked.size() == 41 && acked.back() == 139);
@@ -425,14 +425,14 @@ void test_end_frame_does_not_wait_for_decoding()
 void test_bounded_queue()
 {
     Session s([] {}, nullptr, true);  // --ack-on-present
-    // the UI takes nothing for a while: at most 32 wait, the rest are
-    // handed back for acknowledgement
+    // the UI takes nothing for a while: at most 4 wait (each holds its
+    // pictures), the rest are handed back for acknowledgement
     for (uint32_t i = 1; i <= 40; i++)
         s.on_end_frame(i);
     s.flush();
     Update u = s.take();
-    CHECK(u.frames.size() == 32 && u.frames.front().id == 9u && u.frames.back().id == 40u);
-    CHECK(u.frame_ids.size() == 8 && u.frame_ids.front() == 1 && u.frame_ids.back() == 8);
+    CHECK(u.frames.size() == 4 && u.frames.front().id == 37u && u.frames.back().id == 40u);
+    CHECK(u.frame_ids.size() == 36 && u.frame_ids.front() == 1 && u.frame_ids.back() == 36);
 }
 
 void test_no_decoder_and_rest()

@@ -723,6 +723,13 @@ void test_quality_offer()
 
 void test_cadence()
 {
+    {
+        // nobody takes them (no --stats): they do not pile up
+        Cadence idle;
+        for (uint64_t t = 1; t <= 10000; t++)
+            idle.add(t * 16'666'667);
+        CHECK(idle.pending() == Cadence::kMaxIntervals);
+    }
     constexpr uint64_t kMs = 1'000'000ULL, kFrame = 16'666'667ULL;
     urdpc::Cadence c;
     uint64_t t = 1000 * kMs;

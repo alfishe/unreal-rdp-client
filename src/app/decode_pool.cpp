@@ -13,6 +13,12 @@
 
 namespace urdpc {
 
+namespace {
+// units' buffers kept per lane for the next ones, and the largest kept
+constexpr size_t kMaxSpare = 4;
+constexpr size_t kMaxSpareBytes = size_t{1} << 20;
+}  // namespace
+
 void DecodeLane::run(const Bytes& unit, int view)
 {
     const auto t0 = std::chrono::steady_clock::now();
@@ -155,7 +161,9 @@ void DecodePool::work()
                 lane->run(unit, view);
             fn = nullptr;  // what it holds goes before the lock is taken
             lock.lock();
-            if (view != DecodeLane::kMark)
+            // a few kept for the next units; after a burst (many queued)
+            // the rest go, and a big one's memory with it
+            if (view != DecodeLane::kMark && lane->spare_.size() < kMaxSpare && unit.capacity() <= kMaxSpareBytes)
                 lane->spare_.push_back(std::move(unit));
             pending_--;
         }

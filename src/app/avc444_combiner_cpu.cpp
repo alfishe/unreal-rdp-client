@@ -160,6 +160,7 @@ class CpuCombiner final : public Avc444Combiner
 public:
     explicit CpuCombiner(unsigned threads) : workers_(threads ? threads - 1 : 0) {}
 
+    size_t surfaces_kept() const override { return pool_.size(); }
     std::string name() const override { return "CPU, " + std::to_string(workers_.size()) + " thread(s)"; }
 
     DecodedPicture combine(const DecodedPicture& main, const DecodedPicture& aux, Avc444Version v,
@@ -309,12 +310,19 @@ private:
     std::shared_ptr<Buffer> take(uint32_t w, uint32_t h)
     {
         const size_t bytes = static_cast<size_t>(w) * 4 * h;
+        // free ones of another size go; of this size a few stay (more came
+        // back after a burst of pictures held at once)
+        size_t free_here = 0;
+        pool_.erase(std::remove_if(pool_.begin(), pool_.end(),
+                                   [&](const std::shared_ptr<Buffer>& b) {
+                                       if (b.use_count() != 1)
+                                           return false;
+                                       return b->data.size() != bytes || ++free_here > kKeepFree;
+                                   }),
+                    pool_.end());
         for (auto& b : pool_)
             if (b.use_count() == 1 && b->data.size() == bytes)
                 return b;
-        pool_.erase(std::remove_if(pool_.begin(), pool_.end(),
-                                   [&](const std::shared_ptr<Buffer>& b) { return b.use_count() == 1; }),
-                    pool_.end());
         auto b = std::make_shared<Buffer>();
         b->data.resize(bytes);
         b->pic.data = b->data.data();
@@ -326,6 +334,7 @@ private:
     Workers workers_;
     Tables tables_;
     std::vector<std::shared_ptr<Buffer>> pool_;
+    static constexpr size_t kKeepFree = 4;
     uint64_t serial_ = 0;
 };
 

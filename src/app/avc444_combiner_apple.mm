@@ -357,8 +357,21 @@ private:
     // (Our own use count says nothing about that: it is per process.)
     CVPixelBufferRef make_output(uint32_t w, uint32_t h, std::string* err)
     {
-        Pool& p = pools_[uint64_t{w} << 32 | h];  // stays valid: a map
-        p.used = ++outputs_;
+        const uint64_t key = uint64_t{w} << 32 | h;
+        // the pools of sizes not asked for lately go (a CoreVideo pool frees
+        // its buffers only when asked for one: an old size's would stay)
+        ++outputs_;
+        for (auto it = pools_.begin(); it != pools_.end();) {
+            if (it->first != key && outputs_ - it->second.used > kMaxAge) {
+                if (it->second.pool)
+                    CVPixelBufferPoolRelease(it->second.pool);
+                it = pools_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        Pool& p = pools_[key];  // stays valid: a map
+        p.used = outputs_;
         if (!p.pool) {
             if (pools_.size() > kMaxPools) {  // the size unused longest goes
                 auto old = std::min_element(pools_.begin(), pools_.end(),

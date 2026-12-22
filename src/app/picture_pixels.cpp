@@ -151,6 +151,15 @@ public:
         // free: not held, and let go at least settle_ns_ ago (as far as
         // the publishes saw)
         const int64_t now = steady_ns();
+        // after a burst (many held at once) the ring shrinks back: slots let
+        // go for a second go, a few stay
+        for (size_t i = 0; i < slots_.size() && slots_.size() > kKeepSlots;) {
+            const Slot& s = slots_[i];
+            if (!busy(s.pic) && s.free_since && now - s.free_since >= kIdleNs)
+                slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(i));
+            else
+                i++;
+        }
         Slot* slot = nullptr;
         for (Slot& s : slots_) {
             if (busy(s.pic))
@@ -198,6 +207,7 @@ public:
     }
 
     uint64_t copies_whole() const override { return copies_whole_; }
+    size_t buffers() const override { return slots_.size(); }
 
 protected:
     virtual DecodedPicture make(uint32_t w, uint32_t h, std::string* err) = 0;
@@ -212,6 +222,8 @@ protected:
 
 private:
     static constexpr size_t kMaxSlots = 8;
+    static constexpr size_t kKeepSlots = 3;
+    static constexpr int64_t kIdleNs = 1'000'000'000;
 
     static int64_t steady_ns()
     {

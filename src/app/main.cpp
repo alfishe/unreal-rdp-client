@@ -828,6 +828,11 @@ private:
             if (f.id)
                 acks_.push_back(*f.id);
             shown_frames_.push_back({f.frame_id, f.start_ms, f.end_ms});
+            // told the server after the next present: a window hidden for long
+            // presents nothing, the newest ones are enough then
+            if (shown_frames_.size() > kMaxShownFrames)
+                shown_frames_.erase(shown_frames_.begin(),
+                                    shown_frames_.end() - static_cast<std::ptrdiff_t>(kMaxShownFrames));
             waiting_.pop_front();  // f is gone
             cadence_shown_.add(steady_ns());
             if (layers_ts_)
@@ -1560,6 +1565,7 @@ private:
         uint64_t end_ms;
     };
     std::vector<ShownFrame> shown_frames_;  // since the last present
+    static constexpr size_t kMaxShownFrames = 64;
     // per stats period: Start to End Frame, End Frame to on screen
     uint64_t se_sum_ms_ = 0;
     uint64_t edr_sum_ms_ = 0;

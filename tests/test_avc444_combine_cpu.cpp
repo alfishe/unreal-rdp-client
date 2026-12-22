@@ -224,6 +224,15 @@ void test_pool()
     const DecodedPicture o3 = comb->combine(m1, m1, Avc444Version::V2, w, mask, true, &err);
     CHECK(o3.rgb() && o3.rgb()->data == reused);
     CHECK_EQ(int{o1.rgb()->data[1]}, 50);
+    // after a burst of outputs held at once, a few stay free, not all
+    {
+        std::vector<DecodedPicture> burst;
+        for (int i = 0; i < 12; i++)
+            burst.push_back(comb->combine(m1, m1, Avc444Version::V2, w, mask, true, &err));
+    }
+    const DecodedPicture o4 = comb->combine(m1, m1, Avc444Version::V2, w, mask, true, &err);
+    std::printf("buffers after a burst of 12: %zu\n", comb->surfaces_kept());
+    CHECK(o4.rgb() && comb->surfaces_kept() <= 6);  // o1, o3 held, 4 free (o4 one of them)
     // views not in memory: refused
     DecodedPicture none;
     CHECK(!comb->combine(none, none, Avc444Version::V1, w, mask, true, &err));

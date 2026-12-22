@@ -1217,7 +1217,10 @@ std::optional<ClipData> ClipSync::fetch(ClipKind kind)
     }
     if (s.data && s.data->kind != kind)
         s.data.reset();
-    if (s.data && gen == remote_gen_)
+    // kept for the next paste of the same; a big one (a picture) is asked
+    // for again instead of kept for the session
+    constexpr size_t kMaxCached = size_t{4} << 20;
+    if (s.data && gen == remote_gen_ && s.data->text.size() + s.data->bytes.size() <= kMaxCached)
         cache_[kind] = *s.data;
     return s.data;
 }

@@ -443,6 +443,8 @@ ChannelAssembler::Result ChannelAssembler::push(ByteView chunk, ByteView* messag
         active_ = true;
         expected_ = length;
         buf_.clear();
+        if (buf_.capacity() > (size_t{1} << 20))
+            Bytes().swap(buf_);  // a big message's memory goes (a clipboard picture: tens of MB)
         if (flags & kChannelFlagLast) {  // single chunk: no copy
             active_ = false;
             if (data.size() != length)

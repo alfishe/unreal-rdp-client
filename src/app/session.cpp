@@ -119,6 +119,8 @@ void Session::on_reset_graphics(const GfxResetGraphics& v)
 
 void Session::on_create_surface(const GfxCreateSurface& v)
 {
+    if (surfaces_.count(v.surface))
+        on_delete_surface(v.surface);  // made again without a delete: its lane may still be decoding
     Surface s;
     s.width = v.width;
     s.height = v.height;
@@ -712,7 +714,9 @@ void Session::finish(FrameJob& job)
         u.frames.push_back(std::move(f));
         // the UI is not taking them (minimized, busy): keep a bounded
         // number, the older ones are replaced anyway
-        constexpr size_t kMaxWaiting = 32;
+        // (each frame holds its pictures: 32 waiting made the pools grow to
+        // that many; four cover a UI turn that came late)
+        constexpr size_t kMaxWaiting = 4;
         while (u.frames.size() > kMaxWaiting) {
             if (u.frames.front().id)
                 u.frame_ids.push_back(*u.frames.front().id);

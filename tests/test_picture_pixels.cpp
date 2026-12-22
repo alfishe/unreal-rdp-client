@@ -222,11 +222,33 @@ void test_whole_when_much()
 
 }  // namespace
 
+// After a burst (many buffers held at once) the ring shrinks back to a few
+// once they have been let go for a second
+void test_shrinks_after_burst()
+{
+    Canvas c(64, 32);
+    auto pub = make_canvas_publisher(0);
+    std::string err;
+    {
+        std::vector<DecodedPicture> held;
+        for (int i = 0; i < 8; i++)
+            held.push_back(pub->publish(c.image(), nullptr, &err));
+        CHECK(pub->buffers() == 8);
+    }
+    DecodedPicture p = pub->publish(c.image(), nullptr, &err);  // all let go now
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    p = pub->publish(c.image(), nullptr, &err);
+    CHECK(p && same(p, c.image()));
+    std::printf("buffers after a burst of 8: %zu\n", pub->buffers());
+    CHECK(pub->buffers() <= 3);
+}
+
 int main()
 {
     test_settle();
     test_whole_when_much();
     test_held_kept();
+    test_shrinks_after_burst();
     for (uint32_t seed = 1; seed <= 6; ++seed) {
         test_random(seed, false);
         test_random(seed, true);

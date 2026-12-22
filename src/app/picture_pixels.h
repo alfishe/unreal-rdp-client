@@ -33,6 +33,8 @@ public:
     virtual DecodedPicture publish(const Image& im, const std::vector<GfxRect>* damage, std::string* err) = 0;
     // buffers written whole so far (new ones, or too much changed)
     virtual uint64_t copies_whole() const { return 0; }
+    // buffers it has (for tests)
+    virtual size_t buffers() const { return 0; }
 };
 // `settle_ms`: how long a buffer let go waits before it is written again
 // (the window server may show it until its next refresh)

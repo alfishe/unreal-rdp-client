@@ -29,9 +29,12 @@ public:
 
     // A frame at t_ns (a clock that only goes on; a time not after the last
     // one starts anew, as after a pause of the stream).
+    // At most kMaxIntervals wait for take() (a minute at 60 fps): without
+    // anyone taking them (no --stats) they do not pile up for the session.
+    static constexpr size_t kMaxIntervals = 4096;
     void add(uint64_t t_ns)
     {
-        if (last_ns_ && t_ns > last_ns_)
+        if (last_ns_ && t_ns > last_ns_ && intervals_.size() < kMaxIntervals)
             intervals_.push_back(t_ns - last_ns_);
         last_ns_ = t_ns;
     }
@@ -41,6 +44,8 @@ public:
 
     // The intervals since the last take(); intervals of idle (longer than
     // idle_ns, the picture standing) are left out.
+    size_t pending() const { return intervals_.size(); }
+
     Summary take(uint64_t idle_ns)
     {
         Summary s;
