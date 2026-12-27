@@ -1,19 +1,98 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AudioPlayer on SDL's "dummy" output: no device, but it takes the sound at
-// the real rate, so the cushion, the clock, dropping and the switches can
-// be checked in real time (about two seconds).
+// AudioPlayer on an output the test moves itself, in made up time: the
+// cushion, the clock, dropping and the switches, the same on every run.
+// CMakeLists.txt gives the player's SDL calls for the device and the time
+// the stepped_* names; those are here, the audio stream is SDL's own.
+// (Until 2026-12-26 on SDL's "dummy" output in real time: a busy machine
+// held up the test or the output, and checks failed now and then.
+// test_audio_player_sdl.cpp still plays on it.)
 #include <SDL3/SDL.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <cmath>
-#include <thread>
+#include <vector>
 
 #include "app/audio_player.h"
 #include "check.h"
 
 using namespace urdpc;
+
+namespace {
+
+// An open output: takes a period of sound from its stream every time one
+// has passed, paused or not, as a device does.
+struct Output
+{
+    SDL_AudioStream* stream;
+    SDL_AudioSpec spec;
+    bool paused = true;
+    double due = 0;  // frames
+};
+constexpr int kPeriod = 256;  // frames, what urdpc asks for
+std::vector<Output*> outputs;
+uint64_t time_ms = 1'000'000;
+double speed = 1;  // the outputs' clock against ours
+
+void SDLCALL output_gone(void*, void* o)
+{
+    std::erase(outputs, static_cast<Output*>(o));
+    delete static_cast<Output*>(o);
+}
+
+void sleep_ms(int ms)
+{
+    for (; ms > 0; ms--) {
+        time_ms++;
+        for (Output* o : outputs) {
+            o->due += o->spec.freq * speed / 1000;
+            for (; o->due >= kPeriod; o->due -= kPeriod) {
+                uint8_t buf[kPeriod * 8];
+                if (!o->paused)
+                    SDL_GetAudioStreamData(o->stream, buf, kPeriod * SDL_AUDIO_FRAMESIZE(o->spec));
+            }
+        }
+    }
+}
+
+bool set_paused(SDL_AudioStream* s, bool on)
+{
+    for (Output* o : outputs)
+        if (o->stream == s)
+            o->paused = on;
+    return true;
+}
+
+}  // namespace
+
+extern "C" {
+Uint64 SDLCALL stepped_ticks(void)
+{
+    return time_ms;
+}
+SDL_AudioStream* SDLCALL stepped_open(SDL_AudioDeviceID, const SDL_AudioSpec* spec, SDL_AudioStreamCallback, void*)
+{
+    SDL_AudioStream* s = SDL_CreateAudioStream(spec, spec);
+    auto* o = new Output{s, *spec};
+    outputs.push_back(o);
+    SDL_SetPointerPropertyWithCleanup(SDL_GetAudioStreamProperties(s), "test.output", o, &output_gone, nullptr);
+    return s;
+}
+bool SDLCALL stepped_format(SDL_AudioDeviceID, SDL_AudioSpec* spec, int* frames)
+{
+    *spec = outputs.back()->spec;
+    *frames = kPeriod;
+    return true;
+}
+bool SDLCALL stepped_pause(SDL_AudioStream* s)
+{
+    return set_paused(s, true);
+}
+bool SDLCALL stepped_resume(SDL_AudioStream* s)
+{
+    return set_paused(s, false);
+}
+}
 
 namespace {
 
@@ -54,15 +133,9 @@ struct Feed
     }
 };
 
-void sleep_ms(int ms)
-{
-    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-}
-
 void test_cushion_and_clock()
 {
-    // the dummy output plays a few % slow: the queue grows over the second,
-    // which is not what this checks (test_catch_up_to_cushion is)
+    // never over the threshold: that is test_catch_up_to_cushion's
     AudioSettings wide;
     wide.max_ms = 300;
     AudioPlayer p(wide);
@@ -83,17 +156,13 @@ void test_cushion_and_clock()
     const int64_t played_at_t0 = played();
     uint32_t delay = 0;
     while (now_ms() - t0 < 1000) {
-        // a little ahead of what the output takes, as a server is of a real
-        // one. Not in step with the wall clock: the dummy output plays a few
-        // % slow on macOS, and on Linux starts some 300 ms late (the queue
-        // passed 300 ms and blocks were dropped)
+        // a little ahead of what the output takes, as a server is of a real one
         while (p.stats().queued_ms < 60)
             delay = p.play(f.next());
         sleep_ms(5);
         const uint64_t n = now_ms();
         const int64_t pl = played();
-        // once the output has played 100 ms: the clock has settled after its
-        // start (late on Linux, above)
+        // once the output has played 100 ms: the clock has settled
         if (const auto c = p.clock(n); c && !first && pl - played_at_t0 > 100) {
             first = c;
             first_at = n;
@@ -106,10 +175,7 @@ void test_cushion_and_clock()
     const auto c = p.clock(n);
     CHECK(first && c);
     if (first && c) {
-        // the clock runs with what the output plays. Not with the wall
-        // clock: the dummy output sleeps whole ms and plays a few % slow on
-        // macOS, under load up to 12 % (the test failed on that), and some
-        // 5 % fast on Linux (failed on that too)
+        // the clock runs with what the output plays, at its speed
         const int32_t ran = day_diff(*first, *c);
         const int64_t wall = static_cast<int64_t>(n - first_at);
         const int64_t play = pl - first_played;
@@ -143,6 +209,8 @@ void test_underrun_and_drop()
     p.play(f.next());
     CHECK(p.stats().underruns == 1);
     CHECK(!p.clock(now_ms()));
+    sleep_ms(50);
+    CHECK_EQ(p.stats().queued_ms, 10u);  // kept for the cushion, not played
     for (int i = 0; i < 5; i++)
         p.play(f.next());
     CHECK(p.clock(now_ms()));
@@ -153,11 +221,9 @@ void test_catch_up_to_cushion()
     // a burst leaves the queue long; it must come back to the cushion, not
     // stay at max_ms (that kept ~150 ms of sound, and pictures in step
     // with it, behind for good). Compared with a player fed the same sound
-    // without the burst. Fed as fast as the dummy output takes the sound,
-    // not by the wall clock: its rate is a few % off, and under load (load
-    // average 100+) far slower, so the queue grew past max_ms and even the
-    // player without the burst dropped (the test failed on that). The
-    // blocks are still said to arrive every 10 ms, as a server sends them.
+    // without the burst. Fed as fast as the output takes the sound, at any
+    // speed of it; the blocks are said to arrive every 10 ms, as a server
+    // sends them.
     AudioSettings s;
     s.max_ms = 100;
     s.prebuffer_ms = 40;
@@ -197,8 +263,8 @@ void test_catch_up_to_cushion()
 // The bug this guards (2026-11-28, the sound stuttered with 4K video): the
 // sound came in bursts of 50 ms (the network thread held up), the fixed 60 ms
 // threshold cut every one. The threshold follows the arrival spread (with it
-// fixed, the A/B switch, it stays); even sound keeps it. Whether blocks are
-// dropped is not checked here: the dummy output plays a few % slow, the
+// fixed, the A/B switch, it stays); even sound keeps it. Blocks dropped are
+// checked only with the output as fast as the server: a few % slow, the
 // queue grows by that and even sound gets dropped after a second or two
 // (ArrivalJitter's own test checks the spread; the effect was measured on
 // real sound).
@@ -249,6 +315,11 @@ void test_threshold_follows_spread()
     // to grow it), then none. Before, bursts find the queue empty (a 40 ms
     // cushion, 50 ms bursts: on Linux each one)
     CHECK(a.underruns <= underruns_at_1s + 1);
+    if (speed == 1) {
+        CHECK_EQ(a.dropped_blocks, dropped_at_1s);
+        CHECK_EQ(e.dropped_blocks, uint64_t{0});
+        CHECK_EQ(e.underruns, uint64_t{0});
+    }
 
     // one block 70 ms late in even sound: the threshold follows the largest
     // spread, not its 99th percentile (Windows' AAC: such a rare burst was
@@ -362,9 +433,8 @@ void test_long_blocks()
                 static_cast<unsigned long long>(st.dropped_blocks), static_cast<unsigned long long>(st.underruns),
                 st.queued_ms, playing_after_two);
     CHECK(playing_after_two);
-    // (one at most: under load the output starts late and the queue really
-    // is too long once; the bug dropped 7 of 8)
-    CHECK(st.dropped_blocks <= 1);
+    // the bug dropped 7 of 8 (a slow output: the queue really is too long once)
+    CHECK(st.dropped_blocks <= (speed < 1 ? 1u : 0u));
     // the low point kept: half the cushion above the block and how late
     // blocks come (a Windows block came 59 ms late and the queue ran dry,
     // 2026-12-02)
@@ -563,17 +633,22 @@ int main()
         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
         return 1;
     }
-    test_cushion_and_clock();
-    test_underrun_and_drop();
-    test_catch_up_to_cushion();
-    test_threshold_follows_spread();
-    test_format_change_and_unstamped();
-    test_switches();
-    test_drift_correction_long_blocks();
-    test_long_blocks();
-    test_restart_after_pause();
-    test_crossfade_after_drop();
-    test_sdl_gaps();
+    // as fast as the server, and a real device's clock off by far more than any is
+    for (const double v : {1.0, 0.97, 1.03}) {
+        speed = v;
+        std::printf("the output at %.2f of the server's speed\n", speed);
+        test_cushion_and_clock();
+        test_underrun_and_drop();
+        test_catch_up_to_cushion();
+        test_threshold_follows_spread();
+        test_format_change_and_unstamped();
+        test_switches();
+        test_drift_correction_long_blocks();
+        test_long_blocks();
+        test_restart_after_pause();
+        test_crossfade_after_drop();
+        test_sdl_gaps();
+    }
     SDL_Quit();
     return test::result();
 }

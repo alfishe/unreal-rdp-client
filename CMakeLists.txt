@@ -585,11 +585,21 @@ if(URDPC_BUILD_TESTS)
     target_include_directories(test_clip_sync PRIVATE tests)
     add_test(NAME clip_sync COMMAND test_clip_sync)
     if(URDPC_BUILD_APP)
-        # real time on SDL's dummy output, no device needed
+        # the test's own output and time in place of SDL's
         add_executable(test_audio_player tests/test_audio_player.cpp ${URDPC_AUDIO_SOURCES})
         target_link_libraries(test_audio_player PRIVATE urdpc_appcore SDL3::SDL3-static)
         target_include_directories(test_audio_player PRIVATE tests)
+        target_compile_definitions(test_audio_player PRIVATE
+            SDL_OpenAudioDeviceStream=stepped_open SDL_GetAudioDeviceFormat=stepped_format
+            SDL_PauseAudioStreamDevice=stepped_pause SDL_ResumeAudioStreamDevice=stepped_resume
+            SDL_GetTicks=stepped_ticks)
         add_test(NAME audio_player COMMAND test_audio_player)
+        # SDL's dummy output, no device needed
+        add_executable(test_audio_player_sdl tests/test_audio_player_sdl.cpp ${URDPC_AUDIO_SOURCES})
+        target_link_libraries(test_audio_player_sdl PRIVATE urdpc_appcore SDL3::SDL3-static)
+        target_include_directories(test_audio_player_sdl PRIVATE tests)
+        add_test(NAME audio_player_sdl COMMAND test_audio_player_sdl)
+        set_tests_properties(audio_player_sdl PROPERTIES TIMEOUT 120)
         if(APPLE)
             add_executable(test_audio_output_apple tests/test_audio_output_apple.cpp ${URDPC_AUDIO_SOURCES})
             target_link_libraries(test_audio_output_apple PRIVATE urdpc_appcore SDL3::SDL3-static)

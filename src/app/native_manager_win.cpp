@@ -140,6 +140,11 @@ public:
     void test_set_text(const std::string& key, const std::string& text) { set_edit_text(key, text); }
     std::string test_focus() const
     {
+        // none at all: another program's window came to the front. Given back
+        // as Windows does when this one is activated again (WM_SETFOCUS); a
+        // focus elsewhere in the window stays where it is
+        if (!GetFocus())
+            SetFocus(hwnd_);
         for (const auto& [k, e] : edits_)
             if (GetFocus() == e)
                 return k;

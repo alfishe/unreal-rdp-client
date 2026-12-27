@@ -102,6 +102,20 @@ bool wait_until(const std::function<bool()>& f)
     return false;
 }
 
+// What another program's window coming to the front leaves: the dialog's
+// thread has no focus (elsewhere: nothing). On a machine running other tests
+// it happens at any moment (the login's focus was not found, 2026-12).
+void lose_focus([[maybe_unused]] Win d)
+{
+#if defined(_WIN32)
+    const DWORD t = GetWindowThreadProcessId(static_cast<HWND>(d), nullptr);
+    CHECK(AttachThreadInput(GetCurrentThreadId(), t, TRUE));
+    SetFocus(nullptr);
+    CHECK(GetFocus() == nullptr);
+    AttachThreadInput(GetCurrentThreadId(), t, FALSE);
+#endif
+}
+
 const char* const kUtf8 = "p\xc3\xa9\xe4\xb8\xad\xd0\xb6";
 
 // ---- manager
@@ -641,7 +655,7 @@ void test_login()
     init.flags["remember"] = false;
     std::string server, error, theme;
     std::string user;
-    bool remember_shown = true, focus_password = false, clicked_user = false;
+    bool remember_shown = true, focus_password = false, focus_back = false, clicked_user = false;
     std::thread t([&] {
         const Win d = next_dialog();
         if (!d)
@@ -654,6 +668,8 @@ void test_login()
         user = edit_text(d, "user");
         remember_shown = check_of(d, "remember");
         focus_password = str_of(d, "focus") == "edit:password" && native_test_focus(d) == "password";
+        lose_focus(d);
+        focus_back = native_test_focus(d) == "password";
         shot(d, "login-dark");
         // a click into the user name: the keys and the dialog's focus go there
         press(d, "edit:user");
@@ -669,7 +685,10 @@ void test_login()
     t.join();
     CHECK(theme == "dark");
     CHECK(server == "srv.example:3390" && error == "The server refused it." && user == "bob");
-    CHECK(!remember_shown && focus_password && clicked_user);
+    CHECK(!remember_shown);
+    CHECK(focus_password);
+    CHECK(focus_back);
+    CHECK(clicked_user);
     CHECK(a && a->strings["action"] == "connect" && a->strings["user"] == "bob" && a->strings["password"] == kUtf8 &&
           a->flags["remember"]);
 
