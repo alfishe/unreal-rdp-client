@@ -284,6 +284,28 @@ std::string make_dir(const std::string& name)
     return d;
 }
 
+// Far longer than any machine holds a test up: what must end by itself ends
+// well before it, a wait for something that never comes fails there. The time
+// limits checked below are either this or a short one that is meant to pass.
+constexpr uint32_t kNeverMs = 60000;
+
+int64_t ms_since(std::chrono::steady_clock::time_point t0)
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// waits for f; false if that takes kNeverMs
+bool wait_until(const std::function<bool()>& f)
+{
+    const auto t0 = std::chrono::steady_clock::now();
+    while (!f()) {
+        if (ms_since(t0) > kNeverMs)
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
 struct Rig
 {
     Io io;
@@ -312,7 +334,7 @@ struct Rig
     void poll()
     {
         sync->poll(local);
-        CHECK(sync->wait_reads(5000));
+        CHECK(sync->wait_reads(kNeverMs));
         io.drain();
     }
 };
@@ -429,7 +451,7 @@ void test_both_change()
     CHECK(r.local.offered == std::vector<ClipKind>{ClipKind::Html});
 }
 
-void test_timeouts_and_close()
+void test_timeouts()
 {
     ClipSync::Config c;
     c.data_timeout_ms = 200;
@@ -439,25 +461,36 @@ void test_timeouts_and_close()
     r.io.answers[ClipKind::Text] = std::nullopt;  // offered, never answered
     r.sync->on_remote_formats({ClipKind::Text});
     r.poll();
-    auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = std::chrono::steady_clock::now();
     CHECK(!r.local.provider->fetch(ClipKind::Text));
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-    CHECK(ms >= 190 && ms < 2000);
+    const int64_t ms = ms_since(t0);
+    CHECK(ms >= 190 && ms < ClipSync::Config{}.data_timeout_ms / 2);  // the time given, not the default
     // a late answer finds nobody
     r.sync->on_data(1, text_data(ClipKind::Text, "late"));
     // the answer is of another kind: refused
     r.io.answers[ClipKind::Text] = text_data(ClipKind::Html, "x");
     CHECK(!r.local.provider->fetch(ClipKind::Text));
-    // the connection ends while a paste waits: it fails at once
-    r.io.answers[ClipKind::Text] = std::nullopt;
+}
+
+// the connection ends while a paste waits: it fails then, not at its timeout
+void test_close_while_waiting()
+{
+    ClipSync::Config c;
+    c.data_timeout_ms = kNeverMs;
+    Rig r(c);
+    r.sync->on_ready();
+    r.poll();
+    r.io.answers[ClipKind::Text] = std::nullopt;  // offered, never answered
+    r.sync->on_remote_formats({ClipKind::Text});
+    r.poll();
     std::thread closer([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(wait_until([&] { return r.io.requests > 0; }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));  // most likely waiting by now
         r.sync->close();
     });
-    t0 = std::chrono::steady_clock::now();
+    const auto t0 = std::chrono::steady_clock::now();
     CHECK(!r.local.provider->fetch(ClipKind::Text));
-    ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-    CHECK(ms < 190);
+    CHECK(ms_since(t0) < kNeverMs / 2);
     closer.join();
     // closed: nothing more
     CHECK(!r.sync->fetch(ClipKind::Text));
@@ -582,7 +615,7 @@ void test_files_from_server_refused()
     ClipSync::Config c;
     c.cache_dir = cache;
     c.chunk_bytes = 2;
-    c.chunk_timeout_ms = 300;
+    c.chunk_timeout_ms = kNeverMs;
     Rig r(c);
     r.sync->on_ready();
     r.poll();
@@ -637,26 +670,37 @@ void test_files_from_server_refused()
     CHECK(!r.local.provider->fetch_files());
     CHECK_EQ(entries(cache), 0);
     // no answer: given up after the chunk timeout
-    r.io.answer_files = false;
-    offer({entry("a", false, 3)});
-    const auto t0 = std::chrono::steady_clock::now();
-    CHECK(!r.local.provider->fetch_files());
-    const auto ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-    CHECK(ms >= 290 && ms < 3000);
-    CHECK_EQ(entries(cache), 0);
+    {
+        ClipSync::Config s = c;
+        s.chunk_timeout_ms = 300;
+        Rig q(s);
+        q.sync->on_ready();
+        q.poll();
+        q.io.answer_files = false;
+        q.io.answers[ClipKind::Files] = file_list({entry("a", false, 3)});
+        q.sync->on_remote_formats({ClipKind::Files});
+        q.io.drain();
+        q.poll();
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(!q.local.provider->fetch_files());
+        const int64_t ms = ms_since(t0);
+        CHECK(ms >= 290 && ms < ClipSync::Config{}.chunk_timeout_ms / 2);  // the time given, not the default
+        CHECK_EQ(entries(cache), 0);
+    }
     // contents for a stream nobody asked for: ignored
     r.sync->on_file_contents(12345, Bytes{1});
     // a new clipboard on the server while a download runs: that one fails
     r.io.answer_files = false;
     offer({entry("a", false, 3)});
+    const int asked = r.io.file_requests;
     std::thread changer([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(wait_until([&] { return r.io.file_requests > asked; }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));  // most likely waiting by now
         r.sync->on_remote_formats({ClipKind::Text});
     });
     const auto t1 = std::chrono::steady_clock::now();
     CHECK(!r.local.provider->fetch_files());
-    CHECK(std::chrono::steady_clock::now() - t1 < std::chrono::milliseconds(250));  // at once, not timed out
+    CHECK(ms_since(t1) < kNeverMs / 2);  // then, not timed out
     changer.join();
     CHECK_EQ(entries(cache), 0);
     // no cache directory: files are not offered
@@ -788,7 +832,9 @@ void test_concurrency()
         stop = true;
     });
     int fetched = 0;
-    while (!stop) {
+    // held up while the server's thread ran: one more round gets its text
+    const auto t0 = std::chrono::steady_clock::now();
+    while (!stop || (fetched == 0 && ms_since(t0) < kNeverMs)) {
         r.sync->poll(r.local);
         if (r.local.provider && r.local.provider->fetch(ClipKind::Text))
             fetched++;
@@ -834,15 +880,13 @@ void test_owner_not_answering()
             r.sync->poll(r.local);
             returned = true;
         });
-        for (int i = 0; i < 200 && !returned; i++)
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        CHECK(returned.load());
+        CHECK(wait_until([&] { return returned.load(); }));
         CHECK(!r.sync->wait_reads(50));  // still waiting for the owner
         r.io.drain();
         CHECK(!r.io.provided.count(5));
         open();
         ui.join();
-        CHECK(r.sync->wait_reads(5000));
+        CHECK(r.sync->wait_reads(kNeverMs));
         r.io.drain();
         CHECK(r.io.provided.count(5) && r.io.provided[5] && r.io.provided[5]->text == "slow");
         r.local.before_read = nullptr;
@@ -861,18 +905,14 @@ void test_owner_not_answering()
         };
         r->sync->on_data_request(6, ClipKind::Text);
         r->sync->poll(r->local);
-        for (int i = 0; i < 200 && r->local.reads < 1; i++)
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        CHECK(r->local.reads == 1);
+        CHECK(wait_until([&] { return r->local.reads == 1; }));
         // the read waits: drop the ClipSync now, then let the read finish
         r->sync->close();
         r->io.drain();
         r->sync.reset();
         open();
         // the read out of the FakeLocal before it goes (TSan saw it still reading at the end)
-        for (int i = 0; i < 500 && r->local.reads_returned < 1; i++)
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        CHECK(r->local.reads_returned == 1);
+        CHECK(wait_until([&] { return r->local.reads_returned == 1; }));
         std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the reader past read_job's check
         CHECK(after == 1);
         CHECK(!r->io.provided.count(6));  // nothing posted for the gone one
@@ -892,7 +932,8 @@ int main()
     test_local_to_server();
     test_server_to_local();
     test_both_change();
-    test_timeouts_and_close();
+    test_timeouts();
+    test_close_while_waiting();
     test_files_from_server();
     test_files_from_server_refused();
     test_files_to_server();

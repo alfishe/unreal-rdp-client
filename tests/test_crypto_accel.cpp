@@ -2,8 +2,10 @@
 // TLS's bulk cipher (AES-GCM) runs on the CPU's AES instructions where it
 // has them: AES-NI and PCLMULQDQ on x86-64 (MSVC: through intrinsics), the
 // ARMv8 crypto extension on arm64; the table code where there are none.
-// Checked against the CPU's own report, and timed: a build that lost them
-// (a compiler, a configuration) is several times slower.
+// Checked against the CPU's own report. A build that lost them (a compiler,
+// a configuration) is several times slower: with the argument "rate" the
+// speed is checked too, a test of its own (crypto_rate, label timing). That
+// the bulk path below is taken: test_crypto_bulk.cpp, without a clock.
 //
 // On x86-64 whole groups of eight blocks take our bulk path
 // (3rdparty/mbedtls/library/gcm_x86_bulk.c); every way into it is checked
@@ -62,7 +64,9 @@ bool mbedtls_accelerated()
 #endif
 }
 
-// AES-256-GCM over `mb` MB, MB/s; the tag checked by decrypting
+// AES-256-GCM over `mb` MB, the fastest of them in MB/s (one alone takes
+// about a millisecond: some run undisturbed on a busy machine too); the tag
+// checked by decrypting
 double gcm_rate(size_t mb)
 {
     const unsigned char key[32] = {1, 2, 3};
@@ -72,16 +76,18 @@ double gcm_rate(size_t mb)
     mbedtls_gcm_context g;
     mbedtls_gcm_init(&g);
     CHECK(mbedtls_gcm_setkey(&g, MBEDTLS_CIPHER_ID_AES, key, 256) == 0);
-    const auto t0 = std::chrono::steady_clock::now();
-    for (size_t i = 0; i < mb; i++)
+    double best = 1e9;
+    for (size_t i = 0; i < mb; i++) {
+        const auto t0 = std::chrono::steady_clock::now();
         CHECK(mbedtls_gcm_crypt_and_tag(&g, MBEDTLS_GCM_ENCRYPT, in.size(), iv, sizeof iv, nullptr, 0, in.data(),
                                         out.data(), sizeof tag, tag) == 0);
-    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
     CHECK(mbedtls_gcm_auth_decrypt(&g, out.size(), iv, sizeof iv, nullptr, 0, tag, sizeof tag, out.data(),
                                    back.data()) == 0);
     CHECK(back == in);
     mbedtls_gcm_free(&g);
-    return static_cast<double>(mb) / s;
+    return 1 / best;
 }
 
 using Bytes = std::vector<unsigned char>;
@@ -246,20 +252,23 @@ void test_against_reference()
 
 }  // namespace
 
-int main()
+int main(int argc, char** argv)
 {
-    test_against_reference();
-    CHECK(mbedtls_gcm_self_test(0) == 0);
+    const bool timed = argc > 1 && std::strcmp(argv[1], "rate") == 0;
+    if (!timed) {
+        test_against_reference();
+        CHECK(mbedtls_gcm_self_test(0) == 0);
+    }
     const bool cpu = cpu_has_aes();
     const bool used = mbedtls_accelerated();
-    const double rate = gcm_rate(64);
+    const double rate = gcm_rate(timed ? 256 : 16);
     std::printf("crypto: CPU AES %s, mbedTLS accelerated %s, AES-256-GCM %.0f MB/s\n", cpu ? "yes" : "no",
                 used ? "yes" : "no", rate);
     if (cpu) {
         CHECK(used);
         // with the instructions over 1 GB/s; mbedTLS's own AES-NI code
         // block by block 160-250 MB/s, its table code about 100 MB/s
-        CHECK(rate > 500);
+        CHECK(!timed || rate > 500);
     }
     return test::result();
 }
