@@ -169,6 +169,9 @@ public:
     // decoding threads (0: on the I/O thread; DecodePool::kAuto), before
     // the first picture
     void set_decode_threads(int n) { decode_threads_ = n; }
+    // how pictures are enlarged: surfaces the server maps to a target of
+    // another size, and the others (the desktop scaled to the window)
+    void set_filters(ScaleFilter scaled, ScaleFilter window) { scaled_filter_ = scaled, window_filter_ = window; }
     // --dump-h264: the first surface's H.264 stream goes to `path` (Annex B,
     // as received), then the next one's once it is deleted (a resize), for
     // decoder benchmarks on real streams
@@ -286,6 +289,8 @@ private:
     std::unique_ptr<FILE, int (*)(FILE*)> dump_ids_{nullptr, &std::fclose};
     uint32_t dump_frame_id_ = 0;
     int decode_threads_ = DecodePool::kAuto;
+    ScaleFilter scaled_filter_ = ScaleFilter::Nearest;
+    ScaleFilter window_filter_ = ScaleFilter::Linear;
     std::unique_ptr<Avc444Combiner> combiner_;  // made with the first chroma
     bool combiner_failed_ = false;
     // after surfaces_: goes first, its threads stop before the lanes go

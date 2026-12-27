@@ -27,21 +27,44 @@ vertex Varying layer_vertex(uint id [[vertex_id]], constant Vertex* v [[buffer(0
     return o;
 }
 
+// Where a coordinate in pixels is read (present/scale_filter.h,
+// filter_position()): k 1 linear, from 1e6 the nearest pixel, between them
+// nearest with its edges an output pixel wide
+static float filtered(float p, float k)
+{
+    if (k <= 1)
+        return p;
+    if (k >= 1e6)
+        return floor(p + 1e-3f) + 0.5;
+    float edge = floor(p + 0.5);
+    return edge + clamp((p - edge) * k, -0.5, 0.5);
+}
+static float2 filtered_uv(float2 uv, float4 tex)
+{
+    if (tex.z <= 1 && tex.w <= 1)
+        return uv;
+    return float2(filtered(uv.x * tex.x, tex.z), filtered(uv.y * tex.y, tex.w)) / tex.xy;
+}
+
+// tex: the texture's size in pixels, the filter's steepness in x and y
 // chroma_shift: from a luma sample's place to where the chroma between the
 // chroma samples is for it (texture coordinates)
 fragment float4 nv12_fragment(Varying in [[stage_in]], texture2d<float> y [[texture(0)]], texture2d<float> cbcr [[texture(1)]],
-                     constant Convert& c [[buffer(0)]], constant float2& chroma_shift [[buffer(1)]])
+                     constant Convert& c [[buffer(0)]], constant float2& chroma_shift [[buffer(1)]],
+                     constant float4& tex [[buffer(2)]])
 {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
-    const float3 yuv = float3(y.sample(s, in.uv).r, cbcr.sample(s, in.uv + chroma_shift).rg);
+    const float2 at = filtered_uv(in.uv, tex);
+    const float3 yuv = float3(y.sample(s, at).r, cbcr.sample(s, at + chroma_shift).rg);
     return float4(saturate(c.matrix * (yuv + c.offset)), 1);
 }
 
 // an R'G'B' picture (AVC444 combined)
-fragment float4 rgb_fragment(Varying in [[stage_in]], texture2d<float> rgb [[texture(0)]])
+fragment float4 rgb_fragment(Varying in [[stage_in]], texture2d<float> rgb [[texture(0)]],
+                     constant float4& tex [[buffer(2)]])
 {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
-    return float4(rgb.sample(s, in.uv).rgb, 1);
+    return float4(rgb.sample(s, filtered_uv(in.uv, tex)).rgb, 1);
 }
 )";
 
@@ -164,6 +187,11 @@ public:
             const float v1 = static_cast<float>(l.src_height) / static_cast<float>(CVPixelBufferGetHeight(pb));
             const float quad[4][4] = {{x0, y0, 0, 0}, {x1, y0, u1, 0}, {x0, y1, 0, v1}, {x1, y1, u1, v1}};
             [enc setVertexBytes:quad length:sizeof quad atIndex:0];
+            const float tex[4] = {
+                static_cast<float>(CVPixelBufferGetWidth(pb)), static_cast<float>(CVPixelBufferGetHeight(pb)),
+                filter_steepness(l.filter, static_cast<float>(l.width) * vp.scale_x() / static_cast<float>(l.src_width)),
+                filter_steepness(l.filter, static_cast<float>(l.height) * vp.scale_y() / static_cast<float>(l.src_height))};
+            [enc setFragmentBytes:tex length:sizeof tex atIndex:2];
             if (rgb) {
                 [enc setRenderPipelineState:rgb_pipeline_];
                 [enc setFragmentTexture:CVMetalTextureGetTexture(h.y) atIndex:0];

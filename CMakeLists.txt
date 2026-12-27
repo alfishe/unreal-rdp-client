@@ -475,9 +475,9 @@ if(URDPC_BUILD_TESTS)
     add_test(NAME socket COMMAND test_socket)
     set_tests_properties(socket PROPERTIES TIMEOUT 60)
     if(NOT WIN32)
-        # for tests/integration/reconnect.sh
+        # for tests/integration/reconnect.sh and scaled_output.sh
         add_executable(fake_rdp_server tests/fake_rdp_server.cpp)
-        target_link_libraries(fake_rdp_server PRIVATE urdpc_net)
+        target_link_libraries(fake_rdp_server PRIVATE urdpc_net urdpc_codec)
         target_include_directories(fake_rdp_server PRIVATE tests src)
     endif()
     # TLS's AES-GCM on the CPU's AES instructions

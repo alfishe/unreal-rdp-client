@@ -208,11 +208,11 @@ public:
 
     bool shows_rgb() const override { return true; }
 
-    void set_desktop(uint32_t width, uint32_t height, bool stretch) override
+    void set_desktop(uint32_t width, uint32_t height, Fit fit) override
     {
         desktop_w_ = width;
         desktop_h_ = height;
-        stretch_ = stretch;
+        fit_ = fit;
     }
 
     bool present(const std::vector<Layer>& layers, uint64_t number, int64_t at_ns,
@@ -227,7 +227,7 @@ public:
         // a new size: the black under the layers again (the chain made anew)
         bool parent = stale_ || static_cast<uint32_t>(pw) != win_w_ || static_cast<uint32_t>(ph) != win_h_;
         viewport_ = Viewport::fit(desktop_w_, desktop_h_, static_cast<uint32_t>(pw), static_cast<uint32_t>(ph),
-                                  stretch_);
+                                  fit_);
         marks_ = {};
         marks_.drawable_ns = mark_ns();
         bool place = false, timed = false;
@@ -292,7 +292,7 @@ public:
         }
         stale_ = r == VK_SUBOPTIMAL_KHR;
         marks_.drawable_ns = mark_ns();
-        viewport_ = Viewport::fit(desktop_w_, desktop_h_, ext_.width, ext_.height, stretch_);
+        viewport_ = Viewport::fit(desktop_w_, desktop_h_, ext_.width, ext_.height, fit_);
         const Target& t = targets_[index];
         draw_->record(cmd, t.image, t.view, ext_.width, ext_.height, layers, viewport_,
                       VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
@@ -973,7 +973,7 @@ private:
     uint64_t timing_full_ = 0;
     std::string told_;
     uint32_t desktop_w_ = 0, desktop_h_ = 0;
-    bool stretch_ = false;
+    Fit fit_ = Fit::Letterbox;
     Viewport viewport_;
     bool told_skipped_ = false;
     SDL_DisplayID display_ = 0;

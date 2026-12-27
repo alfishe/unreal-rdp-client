@@ -131,12 +131,16 @@ public:
             const Layer& l = layers[i];
             const DecodedPicture& p = l.picture;
             Visual& v = visuals_[i];
-            const uint32_t sw = l.src_width ? l.src_width : p.width, sh = l.src_height ? l.src_height : p.height;
-            if (!p || !sw || !sh) {
+            const uint32_t pw = l.src_width ? l.src_width : p.width, ph = l.src_height ? l.src_height : p.height;
+            if (!p || !pw || !ph) {
                 tree_changed |= hide(v);
                 continue;
             }
-            const bool nv12 = nv12_ok_ && is_nv12(p);
+            // the window manager scales linearly: a picture enlarged another
+            // way is drawn at the size it is shown at, on whole pixels
+            const PixelRect at = drawn_rect(l, pw, ph, vp, w, h);
+            const uint32_t sw = at.w ? at.w : pw, sh = at.w ? at.h : ph;
+            const bool nv12 = nv12_ok_ && is_nv12(p) && !at.w;
             const DXGI_FORMAT f = nv12 ? DXGI_FORMAT_NV12 : DXGI_FORMAT_B8G8R8A8_UNORM;
             if (!v.swap || v.format != f || v.w != sw || v.h != sh) {
                 if (!make_swap(&v, f, sw, sh)) {
@@ -168,13 +172,14 @@ public:
                     v.space = space;
                 }
             }
-            if (!fill(v, l, sw, sh)) {
+            if (!fill(v, l, sw, sh, at.w != 0)) {
                 tree_changed |= hide(v);  // not what was there before
                 continue;
             }
             v.swap->Present(0, 0);
             (nv12 ? nv12_n_ : bgra_n_)++;
-            const Placement pl = vp.place(static_cast<float>(l.x), static_cast<float>(l.y), static_cast<float>(l.width),
+            const Placement pl = at.w ? Placement{static_cast<float>(at.x), static_cast<float>(at.y), 1, 1}
+                                      : vp.place(static_cast<float>(l.x), static_cast<float>(l.y), static_cast<float>(l.width),
                                           static_cast<float>(l.height), static_cast<float>(sw),
                                           static_cast<float>(sh));
             const D2D_MATRIX_3X2_F m = matrix(pl.scale_x, pl.scale_y, pl.x, pl.y);
@@ -227,6 +232,16 @@ public:
     }
 
 private:
+    static PixelRect drawn_rect(const Layer& l, uint32_t pw, uint32_t ph, const Viewport& vp, uint32_t w, uint32_t h)
+    {
+        const float sx = static_cast<float>(l.width) * vp.scale_x() / static_cast<float>(pw);
+        const float sy = static_cast<float>(l.height) * vp.scale_y() / static_cast<float>(ph);
+        if (filter_steepness(l.filter, sx) <= 1 && filter_steepness(l.filter, sy) <= 1)
+            return {};
+        return vp.pixels(static_cast<float>(l.x), static_cast<float>(l.y), static_cast<float>(l.width),
+                         static_cast<float>(l.height), 2 * w, 2 * h);
+    }
+
     // a visual without a picture: shows nothing
     bool hide(Visual& v)
     {
@@ -273,10 +288,10 @@ private:
     }
 
     // the layer's picture into its swap chain's back buffer
-    bool fill(Visual& v, const Layer& l, uint32_t sw, uint32_t sh)
+    bool fill(Visual& v, const Layer& l, uint32_t sw, uint32_t sh, bool scaled)
     {
         const DecodedPicture& p = l.picture;
-        if (v.format == DXGI_FORMAT_NV12 || is_bgra_texture(p)) {
+        if (!scaled && (v.format == DXGI_FORMAT_NV12 || is_bgra_texture(p))) {
             // copied: NV12 in even sizes (the decoder's textures are)
             const auto* pic = static_cast<const d3d11::Picture*>(p.handle.get());
             if (!d3d11::made_on(pic->texture.Get(), dev_.dev.Get())) {

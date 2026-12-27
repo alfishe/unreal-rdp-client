@@ -31,6 +31,7 @@
 #include "app/vulkan_draw.h"
 #include "app/wayland_layers.h"
 #include "check.h"
+#include "present/viewport.h"
 
 using namespace urdpc;
 
@@ -200,6 +201,94 @@ void check_snapshot(Presenter& p, const char* what, const char* file)
     std::remove(file);
 }
 
+// a surface mapped to a target of another size (MAP_SURFACE_TO_SCALED_OUTPUT):
+// over just that target, its halves at the target's halves
+void check_scaled(Presenter& p, const char* what, const char* file)
+{
+    p.set_desktop(320, 240, false);
+    std::remove(file);
+    Layer l = picture_layer(64, 48);
+    l.x = 40, l.y = 100, l.width = 240, l.height = 60;  // wider and lower than it is
+    CHECK(p.present({l}, 0, 0, file));
+    SDL_Surface* s = SDL_LoadBMP(file);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+    SDL_Surface* c = SDL_ConvertSurface(s, SDL_PIXELFORMAT_ARGB8888);
+    SDL_DestroySurface(s);
+    const Viewport vp = Viewport::fit(320, 240, static_cast<uint32_t>(c->w), static_cast<uint32_t>(c->h), false);
+    auto is = [&](float dx, float dy, int blue, int green, int red) {  // the desktop point's pixel
+        const auto x = static_cast<size_t>(vp.to_drawable_x(dx)), y = static_cast<size_t>(vp.to_drawable_y(dy));
+        const uint8_t* px = static_cast<const uint8_t*>(c->pixels) + y * static_cast<size_t>(c->pitch) + x * 4;
+        const bool ok = px[0] == blue && px[1] == green && px[2] == red;
+        if (!ok)
+            std::printf("%s: scaled: (%.0f, %.0f) is %d %d %d\n", what, dx, dy, px[0], px[1], px[2]);
+        return ok;
+    };
+    for (const float y : {102.f, 130.f, 157.f}) {
+        CHECK(is(42, y, 128, 128, 128) && is(150, y, 128, 128, 128));
+        CHECK(is(170, y, 200, 40, 10) && is(277, y, 200, 40, 10));
+        CHECK(is(37, y, 0, 0, 0) && is(283, y, 0, 0, 0));
+    }
+    for (const float x : {60.f, 160.f, 260.f})
+        CHECK(is(x, 97, 0, 0, 0) && is(x, 163, 0, 0, 0));
+    std::printf("%s: scaled surface checked at %dx%d\n", what, c->w, c->h);
+    SDL_DestroySurface(c);
+    std::remove(file);
+}
+
+// the two halves side by side enlarged much: with the nearest pixel (and
+// sharp) at most one pixel is neither, linear mixes them over many
+void check_filters(Presenter& p, const char* what, const char* file)
+{
+    for (const ScaleFilter f : {ScaleFilter::Nearest, ScaleFilter::Sharp, ScaleFilter::Linear}) {
+        p.set_desktop(320, 240, false);
+        std::remove(file);
+        Layer l = picture_layer(8, 6);
+        l.width = 320, l.height = 240, l.filter = f;
+        CHECK(p.present({l}, 0, 0, file));
+        SDL_Surface* s = SDL_LoadBMP(file);
+        CHECK(s != nullptr);
+        if (!s)
+            return;
+        SDL_Surface* c = SDL_ConvertSurface(s, SDL_PIXELFORMAT_ARGB8888);
+        SDL_DestroySurface(s);
+        const uint8_t* row = static_cast<const uint8_t*>(c->pixels) + static_cast<size_t>(c->h / 2) * static_cast<size_t>(c->pitch);
+        int mixed = 0;
+        for (int x = 0; x < c->w; x++)
+            mixed += row[x * 4] > 130 && row[x * 4] < 198;
+        std::printf("%s: filter %d: %d mixed pixels at the edge\n", what, static_cast<int>(f), mixed);
+        CHECK(f == ScaleFilter::Linear ? mixed > 20 : f == ScaleFilter::Sharp ? mixed <= 1 : mixed == 0);
+        SDL_DestroySurface(c);
+        std::remove(file);
+    }
+}
+
+// 1:4 of a whole scale: 100x70 in the window at the largest whole multiple,
+// in the middle, black around it
+void check_whole(Presenter& p, const char* what, const char* file)
+{
+    p.set_desktop(100, 70, Fit::Whole);
+    std::remove(file);
+    CHECK(p.present({picture_layer(100, 70)}, 0, 0, file));
+    SDL_Surface* s = SDL_LoadBMP(file);
+    CHECK(s != nullptr);
+    if (!s)
+        return;
+    SDL_Surface* c = SDL_ConvertSurface(s, SDL_PIXELFORMAT_ARGB8888);
+    SDL_DestroySurface(s);
+    const int k = std::min(c->w / 100, c->h / 70);
+    int lit_w = 0, lit_h = 0;
+    for (int x = 0; x < c->w; x++)
+        lit_w += (static_cast<const uint8_t*>(c->pixels) + static_cast<size_t>(c->h / 2) * static_cast<size_t>(c->pitch))[x * 4] != 0;
+    for (int y = 0; y < c->h; y++)
+        lit_h += (static_cast<const uint8_t*>(c->pixels) + static_cast<size_t>(y) * static_cast<size_t>(c->pitch))[c->w / 2 * 4] != 0;
+    std::printf("%s: whole scale: %dx%d lit of %dx%d, %d times\n", what, lit_w, lit_h, c->w, c->h, k);
+    CHECK(lit_w == 100 * k && lit_h == 70 * k);
+    SDL_DestroySurface(c);
+    std::remove(file);
+}
+
 // the picture_layer() halves in a B G R A buffer of w x h
 bool halves(const std::vector<uint8_t>& px, uint32_t w, uint32_t h)
 {
@@ -304,6 +393,49 @@ void check_layers(Presenter& p)
     CHECK(layers->update(two, vp, static_cast<uint32_t>(pw), static_cast<uint32_t>(ph), density, ++n, &parent, &timed));
     CHECK(parent);
     CHECK(layers->shown().size() == 1);
+    // the nearest pixel: the compositor would scale it linearly, so its buffer
+    // has the size it is shown at, and only the picture's colours
+    std::vector<Layer> crisp = {picture_layer(8, 6)};
+    crisp[0].x = 10, crisp[0].y = 10, crisp[0].width = 100, crisp[0].height = 75;
+    crisp[0].filter = ScaleFilter::Nearest;
+    CHECK(layers->update(crisp, vp, static_cast<uint32_t>(pw), static_cast<uint32_t>(ph), density, 0, &parent, &timed));
+    sh = layers->shown();
+    CHECK(sh.size() == 1);
+    if (sh.size() == 1) {
+        CHECK(sh[0].w == static_cast<uint32_t>(std::lround(static_cast<float>(sh[0].dst_w) * density)) &&
+              sh[0].h == static_cast<uint32_t>(std::lround(static_cast<float>(sh[0].dst_h) * density)));
+        const auto px = layers->read_layer(0);
+        size_t other = px.empty() ? 1 : 0;
+        for (size_t i = 0; i + 3 < px.size(); i += 4)
+            other += px[i] != 128 && px[i] != 200;
+        std::printf("layers: nearest drawn at %ux%u, %zu pixels of other colours\n", sh[0].w, sh[0].h, other);
+        CHECK_EQ(other, size_t{0});
+    }
+    p.present({}, 0, 0, "");
+    pump();
+    // surfaces side by side, each scaled, at a scale that puts their edges
+    // between pixels: each starts where the one before it ends
+    std::vector<Layer> row;
+    for (int i = 0; i < 5; i++) {
+        row.push_back(picture_layer(64, 48));
+        row.back().x = 101 * i, row.back().width = 101, row.back().height = 77;
+        // some drawn at the size shown: new buffers at each step, while the
+        // others' are drawn in the same frame
+        row.back().filter = i % 2 ? ScaleFilter::Nearest : ScaleFilter::Linear;
+    }
+    size_t gaps = 0;
+    for (uint32_t win = 300; win < 340; win++) {
+        const Viewport fit = Viewport::fit(505, 77, 2 * win, 240, false);
+        CHECK(layers->update(row, fit, 2 * win, 240, density, 0, &parent, &timed));
+        sh = layers->shown();
+        CHECK(sh.size() == 5);
+        for (size_t i = 1; i < sh.size(); i++)
+            gaps += sh[i - 1].x + sh[i - 1].dst_w != sh[i].x;
+        p.present({}, 0, 0, "");
+        pump();
+    }
+    std::printf("layers: %zu gaps or overlaps between surfaces side by side\n", gaps);
+    CHECK_EQ(gaps, size_t{0});
     p.present({}, 0, 0, "");
     layers.reset();
     draw.reset();
@@ -397,6 +529,9 @@ void run(const char* what, const char* file, NativeMode mode = NativeMode::Auto)
     check_clock(*p, what);
     check_presents(*p, what);
     check_snapshot(*p, what, file);
+    check_scaled(*p, what, file);
+    check_filters(*p, what, file);
+    check_whole(*p, what, file);
     // resized: a new swap chain, the snapshot the new size
     SDL_SetWindowSize(window, 400, 300);
     SDL_SyncWindow(window);
@@ -405,6 +540,9 @@ void run(const char* what, const char* file, NativeMode mode = NativeMode::Auto)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     check_snapshot(*p, what, file);
+    check_scaled(*p, what, file);
+    check_filters(*p, what, file);
+    check_whole(*p, what, file);
     check_presents(*p, what);
     SDL_SetWindowSize(window, 320, 240);
     SDL_SyncWindow(window);
@@ -439,6 +577,23 @@ int main(int argc, char** argv)
             SDL_Quit();
             return 77;
         }
+    }
+    // "layers": only the layers mode (a swap chain on NVIDIA in a headless
+    // stock mutter 50 stalls for seconds: its frame clock)
+    const bool only_layers = argc > 2 && std::strcmp(argv[2], "layers") == 0;
+    if (only_layers) {
+        if (std::strcmp(SDL_GetCurrentVideoDriver(), "wayland") != 0)
+            return 77;
+        run("vulkan layers", file.c_str(), NativeMode::Layers);
+        std::string why;
+        fresh_window();
+        auto p = make_native_presenter(window, NativeMode::Render, &why);
+        CHECK(p != nullptr);
+        if (p) {
+            p->present({picture_layer(320, 240)}, 0, 0, "");
+            check_layers(*p);
+        }
+        return test::result();
     }
     run("vulkan", file.c_str());
     setenv("URDPC_AB_NO_PRESENT_WAIT", "1", 1);  // read by each presenter
@@ -487,6 +642,9 @@ int main(int argc, char** argv)
         if (sdl) {
             std::printf("fallback: %s\n", sdl->describe().c_str());
             check_snapshot(*sdl, "fallback", file.c_str());
+            check_scaled(*sdl, "fallback", file.c_str());
+            check_filters(*sdl, "fallback", file.c_str());
+            check_whole(*sdl, "fallback", file.c_str());
         }
     }
     check_hang();

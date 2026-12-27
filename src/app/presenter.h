@@ -21,6 +21,7 @@
 #include "app/native_mode.h"
 #include "present/frame_sync.h"
 #include "present/picture.h"
+#include "present/viewport.h"
 
 namespace urdpc {
 
@@ -43,7 +44,11 @@ public:
     // shows pictures of Kind::BGRA (AVC444 is advertised only then)
     virtual bool shows_rgb() const { return false; }
     // the desktop's size in pixels and how it fills the window
-    virtual void set_desktop(uint32_t width, uint32_t height, bool stretch) = 0;
+    virtual void set_desktop(uint32_t width, uint32_t height, Fit fit) = 0;
+    void set_desktop(uint32_t width, uint32_t height, bool stretch)
+    {
+        set_desktop(width, height, stretch ? Fit::Stretch : Fit::Letterbox);
+    }
 
     // Draws the layers in order over black and presents them, at `at_ns`
     // (steady clock; 0: at once; a backend without a refresh clock ignores

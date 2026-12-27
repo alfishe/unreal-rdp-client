@@ -769,6 +769,78 @@ void test_canvas(int threads)
     }
 }
 
+// [MS-RDPEGFX] 2.2.2.22, a surface mapped to a target of another size: the
+// layer shows all of the surface over the target; mapped again (another
+// target, then without scaling) it moves with the next frame, also when that
+// frame draws nothing; canvases and video alike
+void test_scaled_mapping(int threads)
+{
+    Session s([] {});
+    s.set_decode_threads(threads);
+    s.on_active(800, 600);
+    s.on_create_surface({1, 64, 32, 0x20});   // a canvas
+    s.on_create_surface({2, 100, 60, 0x20});  // video, its picture padded to 104x64
+    s.on_map_surface_scaled({1, 10, 20, 640, 240});
+    s.on_map_surface_scaled({2, 400, 300, 50, 15});  // smaller, another aspect ratio
+    s.on_map_surface_scaled({9, 0, 0, 10, 10});      // no such surface: ignored
+    auto frame = [&](uint32_t id, const std::function<void()>& draw) {
+        s.on_start_frame({0, id});
+        draw();
+        s.on_end_frame(id);
+        s.flush();
+        Update u = s.take();
+        CHECK(u.frames.size() == 1);
+        std::vector<Layer> ls = u.frames.empty() ? std::vector<Layer>{} : u.frames[0].layers;
+        CHECK(ls.size() == 2);
+        ls.resize(2);
+        return ls;
+    };
+    auto is = [](const Layer& l, uint32_t sw, uint32_t sh, int32_t x, int32_t y, uint32_t w, uint32_t h) {
+        return l.picture && l.src_width == sw && l.src_height == sh && l.x == x && l.y == y && l.width == w &&
+               l.height == h;
+    };
+    std::vector<Layer> ls = frame(1, [&] {
+        s.on_solid_fill({1, 0x00112233, {{0, 0, 64, 32}}});
+        s.on_wire_to_surface1(wire(2, avc(13)));
+    });
+    CHECK(is(ls[0], 64, 32, 10, 20, 640, 240));
+    CHECK(is(ls[1], 100, 60, 400, 300, 50, 15));  // not the padding
+    const DecodedPicture canvas = ls[0].picture, video = ls[1].picture;
+    // other targets, nothing drawn: the same pictures there
+    s.on_map_surface_scaled({1, 0, 0, 32, 16});
+    s.on_map_surface_scaled({2, 1, 2, 300, 180});
+    ls = frame(2, [] {});
+    CHECK(is(ls[0], 64, 32, 0, 0, 32, 16) && ls[0].picture.handle == canvas.handle);
+    CHECK(is(ls[1], 100, 60, 1, 2, 300, 180) && ls[1].picture.handle == video.handle);
+    // mapped without scaling: its own size again
+    s.on_map_surface({1, 5, 6});
+    s.on_map_surface({2, 7, 8});
+    ls = frame(3, [] {});
+    CHECK(is(ls[0], 64, 32, 5, 6, 64, 32));
+    CHECK(is(ls[1], 100, 60, 7, 8, 100, 60));
+    // and scaled again, in the middle of a frame that draws on it
+    ls = frame(4, [&] {
+        s.on_solid_fill({1, 0x00445566, {{0, 0, 64, 32}}});
+        s.on_map_surface_scaled({1, 0, 0, 800, 600});
+        s.on_wire_to_surface1(wire(2, avc(13)));
+    });
+    CHECK(is(ls[0], 64, 32, 0, 0, 800, 600) && pixel(ls[0], 63, 31) == 0xFF445566);
+    CHECK(is(ls[1], 100, 60, 7, 8, 100, 60));
+    // the filters: the server's enlarging nearest unless asked otherwise,
+    // the window's linear
+    CHECK(ls[0].filter == ScaleFilter::Nearest && ls[1].filter == ScaleFilter::Linear);
+    s.set_filters(ScaleFilter::Sharp, ScaleFilter::Nearest);
+    // a surface made again starts unmapped, without the old target
+    s.on_delete_surface(1);
+    s.on_create_surface({1, 64, 32, 0x20});
+    s.on_map_surface({1, 0, 0});
+    ls = frame(5, [&] { s.on_solid_fill({1, 0x00112233, {{0, 0, 64, 32}}}); });
+    CHECK(is(ls[0], 64, 32, 0, 0, 64, 32) && ls[0].filter == ScaleFilter::Nearest);
+    s.on_map_surface_scaled({1, 0, 0, 128, 64});
+    ls = frame(6, [] {});
+    CHECK(ls[0].filter == ScaleFilter::Sharp && ls[1].filter == ScaleFilter::Nearest);
+}
+
 int main()
 {
     test_frames(0);
@@ -783,5 +855,7 @@ int main()
     test_avc444_no_combiner();
     test_canvas(0);
     test_canvas(2);
+    test_scaled_mapping(0);
+    test_scaled_mapping(2);
     return test::result();
 }

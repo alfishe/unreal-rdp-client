@@ -390,6 +390,10 @@ void test_advanced_settings()
     CHECK((advanced_args("vsync", "off") == std::vector<std::string>{"--no-vsync"}));
     CHECK(advanced_args("present_pace", "on").empty());
     CHECK(advanced_args("stretch", "off").empty());
+    CHECK((advanced_args("integer_scale", "on") == std::vector<std::string>{"--integer-scale"}));
+    CHECK((advanced_args("scale_filter", "sharp") == std::vector<std::string>{"--scale-filter", "sharp"}));
+    CHECK((advanced_args("window_filter", "nearest") == std::vector<std::string>{"--window-filter", "nearest"}));
+    CHECK(advanced_args("scale_filter", "cubic").empty());
     CHECK((advanced_args("stats", "on") == std::vector<std::string>{"--stats"}));
     CHECK(advanced_args("stats", "off").empty());
     CHECK(advanced_args("audio_codecs", "pcm,flac").empty());

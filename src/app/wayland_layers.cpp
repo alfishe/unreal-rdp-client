@@ -192,7 +192,7 @@ public:
         return true;
     }
 
-    bool update(const std::vector<Layer>& layers, const Viewport& vp, uint32_t, uint32_t, float density,
+    bool update(const std::vector<Layer>& layers, const Viewport& vp, uint32_t win_w, uint32_t win_h, float density,
                 uint64_t number, bool* parent_commit, bool* timed) override
     {
         *parent_commit = false;
@@ -224,20 +224,54 @@ public:
         }
         // each layer's buffer: a free one of its size, drawn in one submission
         std::vector<Buffer*> drawn(shown.size(), nullptr);
+        // where each goes, in the window's logical units (whole ones). The far
+        // edges are rounded, not the size: surfaces side by side in the desktop
+        // stay so (a size rounded on its own left a line between them)
+        const float d = density > 0 ? density : 1.0f;
+        std::vector<PixelRect> places;
+        for (const Layer* l : shown) {
+            auto unit = [d](float px) { return static_cast<int32_t>(std::lround(std::clamp(px / d, -1e6f, 1e6f))); };
+            PixelRect r;
+            r.x = unit(vp.to_drawable_x(static_cast<float>(l->x)));
+            r.y = unit(vp.to_drawable_y(static_cast<float>(l->y)));
+            r.w = static_cast<uint32_t>(
+                std::max(1, unit(vp.to_drawable_x(static_cast<float>(l->x) + static_cast<float>(l->width))) - r.x));
+            r.h = static_cast<uint32_t>(
+                std::max(1, unit(vp.to_drawable_y(static_cast<float>(l->y) + static_cast<float>(l->height))) - r.y));
+            places.push_back(r);
+        }
+        // all the buffers before anything is recorded: one of another size is
+        // freed, which waits for the drawing (and ends what is being recorded)
+        for (size_t i = 0; i < shown.size(); i++) {
+            const Layer& l = *shown[i];
+            // the compositor scales linearly: a picture enlarged another way is
+            // drawn at the size it is shown at
+            const float sx = static_cast<float>(l.width) * vp.scale_x() / static_cast<float>(l.src_width);
+            const float sy = static_cast<float>(l.height) * vp.scale_y() / static_cast<float>(l.src_height);
+            uint32_t bw = l.src_width, bh = l.src_height;
+            if (filter_steepness(l.filter, sx) > 1 || filter_steepness(l.filter, sy) > 1) {
+                const auto pw = static_cast<uint32_t>(std::lround(static_cast<float>(places[i].w) * d));
+                const auto ph = static_cast<uint32_t>(std::lround(static_cast<float>(places[i].h) * d));
+                if (pw <= 2 * win_w && ph <= 2 * win_h)  // a target no window shows: as it is
+                    bw = pw, bh = ph;
+            }
+            drawn[i] = free_buffer(slots_[i], bw, bh);
+            if (!drawn[i])
+                busy_skips_++;  // all with the compositor: this layer keeps its last
+        }
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         for (size_t i = 0; i < shown.size(); i++) {
             const Layer& l = *shown[i];
-            Buffer* b = free_buffer(slots_[i], l.src_width, l.src_height);
-            if (!b) {
-                busy_skips_++;  // all with the compositor: this layer keeps its last
+            Buffer* b = drawn[i];
+            if (!b)
                 continue;
-            }
+            const uint32_t bw = b->w, bh = b->h;
             if (!cmd && !(cmd = draw_->begin()))
                 return false;
             Layer one = l;
             one.x = one.y = 0;
-            one.width = l.src_width, one.height = l.src_height;
-            const Viewport same = Viewport::fit(l.src_width, l.src_height, l.src_width, l.src_height, false);
+            one.width = bw, one.height = bh;
+            const Viewport same = Viewport::fit(bw, bh, bw, bh, false);
             VkImageLayout at = VK_IMAGE_LAYOUT_GENERAL;
             VkAccessFlags wrote = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
             if (b->draw) {
@@ -259,7 +293,6 @@ public:
             rb.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             d_.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
                                     nullptr, 0, nullptr, 1, &rb);
-            drawn[i] = b;
         }
         if (cmd) {
             if (!draw_->submit(VK_NULL_HANDLE, VK_NULL_HANDLE))
@@ -275,13 +308,8 @@ public:
         for (size_t i = 0; i < shown.size(); i++) {
             const Layer& l = *shown[i];
             Slot& s = slots_[i];
-            const Placement p = vp.place(static_cast<float>(l.x), static_cast<float>(l.y),
-                                         static_cast<float>(l.width), static_cast<float>(l.height),
-                                         static_cast<float>(l.src_width), static_cast<float>(l.src_height));
-            const float d = density > 0 ? density : 1.0f;
-            const int32_t x = static_cast<int32_t>(std::lround(p.x / d)), y = static_cast<int32_t>(std::lround(p.y / d));
-            const int32_t dw = std::max<int32_t>(1, static_cast<int32_t>(std::lround(static_cast<float>(l.src_width) * p.scale_x / d)));
-            const int32_t dh = std::max<int32_t>(1, static_cast<int32_t>(std::lround(static_cast<float>(l.src_height) * p.scale_y / d)));
+            const int32_t x = places[i].x, y = places[i].y;
+            const int32_t dw = static_cast<int32_t>(places[i].w), dh = static_cast<int32_t>(places[i].h);
             if (!s.placed || x != s.x || y != s.y) {
                 wl_subsurface_set_position(s.sub, x, y);  // the parent's state
                 *parent_commit = true;

@@ -312,6 +312,143 @@ void test_scaled_layer()
         CHECK(img.at(x, y)[1] == 0);
 }
 
+// surfaces mapped to targets of another size (MAP_SURFACE_TO_SCALED_OUTPUT):
+// each picture over just its target, whichever axis grows or shrinks, all of
+// it and nothing of the texture's padding; targets side by side leave no gap
+void test_scaled_target()
+{
+    // four flat quarters, each its own luma and chroma
+    Yuv q;
+    q.w = 40, q.h = 24;
+    q.y.resize(static_cast<size_t>(q.w) * q.h);
+    q.u.resize(static_cast<size_t>(q.cw()) * q.ch());
+    q.v.resize(q.u.size());
+    for (uint32_t y = 0; y < q.h; y++)
+        for (uint32_t x = 0; x < q.w; x++)
+            q.y[static_cast<size_t>(y) * q.w + x] = static_cast<uint8_t>(80 + 40 * (x >= 20) + 60 * (y >= 12));
+    for (uint32_t y = 0; y < q.ch(); y++)
+        for (uint32_t x = 0; x < q.cw(); x++) {
+            q.u[static_cast<size_t>(y) * q.cw() + x] = static_cast<uint8_t>(x >= 10 ? 150 : 110);
+            q.v[static_cast<size_t>(y) * q.cw() + x] = static_cast<uint8_t>(y >= 6 ? 150 : 110);
+        }
+    struct Target
+    {
+        int32_t x, y;
+        uint32_t w, h;
+    };
+    const uint32_t W = 200, H = 120;
+    // larger, smaller, wider but lower
+    for (const Target t : {Target{10, 5, 160, 96}, Target{31, 17, 20, 12}, Target{0, 100, 200, 12}}) {
+        Layer l = layer(padded_picture(q, false, false, 64, 48, 255), t.x, t.y, t.w, t.h);
+        l.src_width = q.w, l.src_height = q.h;
+        const Image img = render({l}, W, H, Viewport::fit(W, H, W, H, false));
+        // each quarter's colour at its middle and at the target's corners
+        float d = 0;
+        for (int i = 0; i < 4; i++) {
+            const bool right = i & 1, low = i & 2;
+            float want[3];
+            reference(q, false, false, right ? 39 : 0, low ? 23 : 0, want);
+            const uint32_t x0 = static_cast<uint32_t>(t.x), y0 = static_cast<uint32_t>(t.y);
+            for (const auto& [x, y] : {std::pair{x0 + (right ? t.w * 3 / 4 : t.w / 4), y0 + (low ? t.h * 3 / 4 : t.h / 4)},
+                                       {x0 + (right ? t.w - 1 : 0), y0 + (low ? t.h - 1 : 0)}})
+                for (int c = 0; c < 3; c++)
+                    d = std::max(d, std::fabs(static_cast<float>(img.at(x, y)[2 - c]) - want[c]));
+        }
+        // black everywhere else, the picture everywhere on the target
+        size_t outside = 0, missing = 0;
+        for (uint32_t y = 0; y < H; y++)
+            for (uint32_t x = 0; x < W; x++) {
+                const auto sx = static_cast<int32_t>(x), sy = static_cast<int32_t>(y);
+                const bool in = sx >= t.x && sy >= t.y && sx < t.x + static_cast<int32_t>(t.w) &&
+                                sy < t.y + static_cast<int32_t>(t.h);
+                const uint8_t* p = img.at(x, y);
+                const bool lit = p[0] || p[1] || p[2];
+                outside += !in && lit;
+                missing += in && !lit;
+            }
+        std::printf("scaled target %ux%u: %.2f from the quarters, %zu pixels outside, %zu missing\n", t.w, t.h, d,
+                    outside, missing);
+        CHECK(d <= tolerance && outside == 0 && missing == 0);
+    }
+    // two halves of a desktop, each scaled 2.5 times, in a window that does
+    // not divide evenly: no line between them
+    Yuv flat = q;
+    std::fill(flat.y.begin(), flat.y.end(), uint8_t{120});
+    std::fill(flat.u.begin(), flat.u.end(), uint8_t{100});
+    std::fill(flat.v.begin(), flat.v.end(), uint8_t{160});
+    Layer a = layer(padded_picture(flat, false, false, 64, 48, 255), 0, 0, 100, 60);
+    a.src_width = q.w, a.src_height = q.h;
+    Layer b = a;
+    b.x = 100;
+    const Image two = render({a, b}, 333, 100, Viewport::fit(200, 60, 333, 100, true));
+    float want[3], d = 0;
+    reference(flat, false, false, 0, 0, want);
+    for (uint32_t y = 0; y < 100; y++)
+        for (uint32_t x = 0; x < 333; x++)
+            for (int c = 0; c < 3; c++)
+                d = std::max(d, std::fabs(static_cast<float>(two.at(x, y)[2 - c]) - want[c]));
+    std::printf("scaled targets side by side: %.2f from the flat colour\n", d);
+    CHECK(d <= tolerance);
+}
+
+// how a picture is enlarged (present/scale_filter.h): each output pixel is
+// what the rule reads, on a grey picture whose pixels all differ from their
+// neighbours; in colour the nearest pixel has exactly its colour at 1:1
+void test_filters()
+{
+    Yuv g = test_yuv(32, 24, 3);
+    for (uint32_t y = 0; y < g.h; y++)
+        for (uint32_t x = 0; x < g.w; x++)
+            g.y[static_cast<size_t>(y) * g.w + x] = static_cast<uint8_t>((x + y) % 2 ? 230 - 3 * x : 20 + 4 * y);
+    std::fill(g.u.begin(), g.u.end(), uint8_t{128});
+    std::fill(g.v.begin(), g.v.end(), uint8_t{128});
+    struct Size
+    {
+        uint32_t w, h;
+    };
+    for (const ScaleFilter f : {ScaleFilter::Linear, ScaleFilter::Nearest, ScaleFilter::Sharp})
+        for (const Size t : {Size{96, 72}, Size{80, 60}, Size{87, 24}, Size{48, 36}}) {  // 3, 2.5, one axis, 1.5
+            Layer l = layer(padded_picture(g, false, true, 64, 48, 255), 4, 6, t.w, t.h);
+            l.src_width = g.w, l.src_height = g.h, l.filter = f;
+            const Image img = render({l}, 110, 90, Viewport::fit(110, 90, 110, 90, false));
+            const float sx = static_cast<float>(t.w) / 32, sy = static_cast<float>(t.h) / 24;
+            auto luma = [&](float px, float py) {  // linear, at pixel coordinates
+                px = std::clamp(px - 0.5f, 0.0f, 31.0f), py = std::clamp(py - 0.5f, 0.0f, 23.0f);
+                const auto x0 = static_cast<uint32_t>(px), y0 = static_cast<uint32_t>(py);
+                const uint32_t x1 = std::min(x0 + 1, 31u), y1 = std::min(y0 + 1, 23u);
+                const float ax = px - static_cast<float>(x0), ay = py - static_cast<float>(y0);
+                auto v = [&](uint32_t a, uint32_t b) { return static_cast<float>(g.y[b * 32 + a]); };
+                return (v(x0, y0) * (1 - ax) + v(x1, y0) * ax) * (1 - ay) + (v(x0, y1) * (1 - ax) + v(x1, y1) * ax) * ay;
+            };
+            float d = 0;
+            for (uint32_t y = 0; y < t.h; y++)
+                for (uint32_t x = 0; x < t.w; x++) {
+                    const float want = luma(filter_position((static_cast<float>(x) + 0.5f) / sx, filter_steepness(f, sx)),
+                                            filter_position((static_cast<float>(y) + 0.5f) / sy, filter_steepness(f, sy)));
+                    d = std::max(d, std::fabs(static_cast<float>(img.at(4 + x, 6 + y)[1]) - want));
+                }
+            std::printf("filter %d at %ux%u: %.2f from the rule\n", static_cast<int>(f), t.w, t.h, d);
+            // the samplers' 8 bits between two pixels: up to 210 / 256 more an axis
+            CHECK(d <= tolerance + (f == ScaleFilter::Nearest ? 0.0f : 2.0f));
+        }
+    const Yuv c = test_yuv(32, 24, 5);
+    for (const Size t : {Size{96, 72}, Size{80, 60}, Size{48, 36}}) {
+        Layer l = layer(padded_picture(c, true, false, 64, 48, 255), 0, 0, t.w, t.h);
+        l.src_width = c.w, l.src_height = c.h, l.filter = ScaleFilter::Nearest;
+        const Image img = render({l}, t.w, t.h, Viewport::fit(t.w, t.h, t.w, t.h, false));
+        float d = 0;
+        for (uint32_t y = 0; y < t.h; y++)
+            for (uint32_t x = 0; x < t.w; x++) {
+                float want[3];
+                reference(c, true, false, (2 * x + 1) * 32 / (2 * t.w), (2 * y + 1) * 24 / (2 * t.h), want);
+                for (int i = 0; i < 3; i++)
+                    d = std::max(d, std::fabs(static_cast<float>(img.at(x, y)[2 - i]) - want[i]));
+            }
+        std::printf("nearest in colour at %ux%u: %.2f from the picture's own pixels\n", t.w, t.h, d);
+        CHECK(d <= tolerance);
+    }
+}
+
 // a picture in memory shown again is not loaded again; a new one is
 void test_reload()
 {
@@ -525,6 +662,8 @@ int main()
     test_conversion();
     test_placement();
     test_scaled_layer();
+    test_scaled_target();
+    test_filters();
     test_reload();
     test_vulkan_pictures();
     test_pool_keeps_few();

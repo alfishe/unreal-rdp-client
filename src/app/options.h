@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "app/native_mode.h"
+#include "present/scale_filter.h"
 #include "app/video_decoder.h"
 #include "proto/audio_codec.h"
 
@@ -24,6 +25,11 @@ struct Options
     int height = 0;
     bool fullscreen = false;
     bool stretch = false;     // scale to the window ignoring the aspect ratio
+    bool integer_scale = false;  // to a whole number of window pixels a desktop pixel (--integer-scale)
+    // how pictures are enlarged (present/scale_filter.h): surfaces the
+    // server itself shows larger than they are, and the desktop in the window
+    ScaleFilter scale_filter = ScaleFilter::Nearest;
+    ScaleFilter window_filter = ScaleFilter::Linear;
     bool remote_resize = true;
     // Present in step with the display refresh. Without it a full screen
     // window shows parts of two frames at once (tearing), plain to see

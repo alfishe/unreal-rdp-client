@@ -23,19 +23,22 @@ SDL_Colorspace colorspace_of(bool bt601, bool full)
 
 SDL_Texture* native_picture_texture(SDL_Renderer* r, const DecodedPicture& p)
 {
-    if (p.kind != DecodedPicture::Kind::CVPixelBuffer) {
+    const bool bgra = p.kind == DecodedPicture::Kind::BGRA;  // a canvas, AVC444 combined
+    if (p.kind != DecodedPicture::Kind::CVPixelBuffer && !bgra) {
         SDL_SetError("unknown picture kind");
         return nullptr;
     }
     auto* pb = static_cast<CVPixelBufferRef>(p.handle.get());
     const SDL_PropertiesID props = SDL_CreateProperties();
-    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, SDL_PIXELFORMAT_NV12);
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
+                          bgra ? SDL_PIXELFORMAT_ARGB8888 : SDL_PIXELFORMAT_NV12);
     SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, SDL_TEXTUREACCESS_STATIC);
     // the buffer's size, which may be larger than the picture (the software
     // decoder's: whole macroblocks); the picture is the source rectangle
     SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, static_cast<Sint64>(CVPixelBufferGetWidth(pb)));
     SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, static_cast<Sint64>(CVPixelBufferGetHeight(pb)));
-    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, colorspace_of(p.bt601, p.full_range));
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
+                          bgra ? SDL_COLORSPACE_SRGB : colorspace_of(p.bt601, p.full_range));
     SDL_SetPointerProperty(props, SDL_PROP_TEXTURE_CREATE_METAL_PIXELBUFFER_POINTER, pb);
     SDL_Texture* t = SDL_CreateTextureWithProperties(r, props);
     SDL_DestroyProperties(props);

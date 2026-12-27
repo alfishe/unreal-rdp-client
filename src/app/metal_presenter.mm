@@ -178,12 +178,12 @@ public:
         return t;
     }
 
-    void set_desktop(uint32_t width, uint32_t height, bool stretch) override
+    void set_desktop(uint32_t width, uint32_t height, Fit fit) override
     {
         std::lock_guard lk(present_mx_);  // the presenting thread reads them
         desktop_w_ = width;
         desktop_h_ = height;
-        stretch_ = stretch;
+        fit_ = fit;
     }
 
     bool present(const std::vector<Layer>& layers, uint64_t number, int64_t at_ns,
@@ -200,7 +200,7 @@ public:
             if (!CGSizeEqualToSize(layer_.drawableSize, size))
                 layer_.drawableSize = size;
             set_viewport(Viewport::fit(desktop_w_, desktop_h_, static_cast<uint32_t>(pw), static_cast<uint32_t>(ph),
-                                       stretch_));
+                                       fit_));
             id<CAMetalDrawable> drawable = [layer_ nextDrawable];
             if (!drawable)
                 return false;
@@ -383,7 +383,7 @@ private:
             if (pw <= 0 || ph <= 0 || bw <= 0)
                 return false;
             const Viewport vp = Viewport::fit(desktop_w_, desktop_h_, static_cast<uint32_t>(pw),
-                                              static_cast<uint32_t>(ph), stretch_);
+                                              static_cast<uint32_t>(ph), fit_);
             set_viewport(vp);
             id<CAMetalDrawable> drawable = [layer_ nextDrawable];
             if (!drawable)
@@ -488,7 +488,7 @@ private:
     bool link_paused_ = false;  // as link_ is (UI thread); a new link runs
     uint32_t desktop_w_ = 0;
     uint32_t desktop_h_ = 0;
-    bool stretch_ = false;
+    Fit fit_ = Fit::Letterbox;
     mutable std::mutex viewport_mx_;  // the presenting thread sets it, the UI thread maps the mouse with it
     Viewport viewport_;
     std::mutex present_mx_;  // one present at a time, UI thread or presenting thread

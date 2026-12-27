@@ -100,6 +100,13 @@ Until the server follows, and with servers that cannot resize, the GPU
 scales the picture to the window, keeping the aspect ratio. `--stretch`
 fills the window instead. `--no-resize` never asks the server to resize.
 
+A server can also show a surface larger than it is (an emulator's or a
+game's small picture). urdpc enlarges it with the nearest pixel, so it stays
+crisp. `--scale-filter sharp` evens out the pixels where the scale is not a
+whole number, `linear` is smooth. The desktop scaled to the window is smooth
+by default (`--window-filter`); for pixel art use `--window-filter nearest`
+with `--integer-scale`.
+
 ## Presentation
 
 Pictures are presented in step with the display refresh, so a full screen

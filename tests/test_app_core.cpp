@@ -420,6 +420,12 @@ void test_options()
     Options ps;
     CHECK(parse({"--presenter", "sdl", "h"}, &ps) && !ps.native_presenter);
     CHECK(parse({"--presenter", "native", "h"}, &ps) && ps.native_presenter && ps.native_mode == NativeMode::Auto);
+    Options fo;
+    CHECK(parse({"h"}, &fo) && fo.scale_filter == ScaleFilter::Nearest && fo.window_filter == ScaleFilter::Linear &&
+          !fo.integer_scale);
+    CHECK(parse({"--scale-filter", "linear", "--window-filter", "sharp", "--integer-scale", "h"}, &fo) &&
+          fo.scale_filter == ScaleFilter::Linear && fo.window_filter == ScaleFilter::Sharp && fo.integer_scale);
+    CHECK(!parse({"--scale-filter", "cubic", "h"}, &fo) && !parse({"--window-filter"}, &fo));
     CHECK(parse({"--presenter", "layers", "h"}, &ps) && ps.native_presenter && ps.native_mode == NativeMode::Layers);
     CHECK(parse({"--presenter", "render", "h"}, &ps) && ps.native_presenter && ps.native_mode == NativeMode::Render);
     CHECK(parse({"--presenter", "sdl", "h"}, &ps) && !ps.native_presenter);

@@ -417,6 +417,7 @@ private:
         session_->set_video_range(opt_.video_range);
         session_->set_decoder(opt_.decoder);
         session_->set_decode_threads(opt_.decode_threads);
+        session_->set_filters(opt_.scale_filter, opt_.window_filter);
         set_software_zero_copy(opt_.sw_zero_copy);
         session_->set_h264_dump(opt_.dump_h264);
         if (clipboard_) {
@@ -706,7 +707,10 @@ private:
 
     void set_presentation()
     {
-        presenter_->set_desktop(desktop_.width, desktop_.height, opt_.stretch);
+        presenter_->set_desktop(desktop_.width, desktop_.height,
+                                opt_.stretch         ? Fit::Stretch
+                                : opt_.integer_scale ? Fit::Whole
+                                                     : Fit::Letterbox);
         dirty_ = true;
     }
 
@@ -850,7 +854,14 @@ private:
         const bool native = opt_.native_presenter && !software_needs_sdl(opt_);
         if (opt_.native_presenter && !native)
             std::fprintf(stderr, "urdpc: the software decoder's pictures go through SDL's renderer\n");
-        presenter_ = frontend_->make_presenter(native, opt_.native_mode, opt_.vsync, &err);
+        NativeMode mode = opt_.native_mode;
+#ifdef __APPLE__
+        // Core Animation has no such filter: drawn with the GPU
+        if (mode == NativeMode::Auto &&
+            (opt_.scale_filter == ScaleFilter::Sharp || opt_.window_filter == ScaleFilter::Sharp))
+            mode = NativeMode::Render;
+#endif
+        presenter_ = frontend_->make_presenter(native, mode, opt_.vsync, &err);
         if (!presenter_) {
             std::fprintf(stderr, "urdpc: %s\n", err.c_str());
             return false;
@@ -1447,8 +1458,8 @@ private:
         const int32_t px = static_cast<int32_t>(desktop_.width / 2);
         const int32_t py = static_cast<int32_t>(desktop_.height / 4);
         for (const auto& l : layers) {
-            if (px < l.x || py < l.y || px >= l.x + static_cast<int32_t>(l.width) ||
-                py >= l.y + static_cast<int32_t>(l.height) || !l.width || !l.height)
+            if (px < l.x || py < l.y || int64_t{px} >= int64_t{l.x} + l.width ||
+                int64_t{py} >= int64_t{l.y} + l.height || !l.width || !l.height)
                 continue;
             const auto sx = static_cast<uint32_t>(static_cast<uint64_t>(px - l.x) * l.src_width / l.width);
             const auto sy = static_cast<uint32_t>(static_cast<uint64_t>(py - l.y) * l.src_height / l.height);

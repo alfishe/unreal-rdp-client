@@ -80,6 +80,14 @@ void usage()
                  "  -s WxH          initial window size in points\n"
                  "  -f              start in full screen\n"
                  "  --stretch       fill the window when scaling, ignoring the aspect ratio\n"
+                 "  --integer-scale  scale the desktop to a whole number of pixels only, black\n"
+                 "                  around it (every pixel as wide as the others)\n"
+                 "  --scale-filter nearest|sharp|linear  how a surface the server shows larger\n"
+                 "                  than it is gets enlarged: nearest pixel (the default), the\n"
+                 "                  same with edges smoothed where the scale is not whole, or\n"
+                 "                  smooth\n"
+                 "  --window-filter nearest|sharp|linear  the same for the desktop scaled up to\n"
+                 "                  the window (linear)\n"
                  "  --no-resize     never ask the server to change the desktop size; always scale\n"
                  "  --no-vsync      present at once, not in step with the display refresh\n"
                  "  --no-present-pace  with vsync, present every picture as it comes, even\n"
@@ -174,6 +182,15 @@ bool parse_options(int argc, const char* const* argv, Options* o)
             o->fullscreen = true;
         } else if (a == "--stretch") {
             o->stretch = true;
+        } else if (a == "--integer-scale") {
+            o->integer_scale = true;
+        } else if (a == "--scale-filter" || a == "--window-filter") {
+            const char* v = next();
+            const std::string f = v ? v : "";
+            if (f != "nearest" && f != "sharp" && f != "linear")
+                return false;
+            (a == "--scale-filter" ? o->scale_filter : o->window_filter) =
+                f == "nearest" ? ScaleFilter::Nearest : f == "sharp" ? ScaleFilter::Sharp : ScaleFilter::Linear;
         } else if (a == "--no-resize") {
             o->remote_resize = false;
         } else if (a == "--vsync") {

@@ -79,6 +79,17 @@ std::vector<AdvancedSetting> make_advanced()
          nullptr, "--no-present-pace", {}});
     add({"stretch", "Display", "Stretch", "Fill the window ignoring the aspect ratio. Default: off.", Kind::Switch,
          nullptr, "--stretch", nullptr, {}});
+    add({"integer_scale", "Display", "Integer scaling",
+         "The desktop at a whole number of pixels only, black around it. Default: off.", Kind::Switch, nullptr,
+         "--integer-scale", nullptr, {}});
+    add({"scale_filter", "Display", "Enlarged surfaces",
+         "Surfaces the server shows larger than they are. Sharp: nearest with even pixels at any scale. "
+         "Default: nearest.",
+         Kind::Choice, "--scale-filter", nullptr, nullptr,
+         {{"nearest", "Nearest pixel"}, {"sharp", "Sharp"}, {"linear", "Smooth"}}});
+    add({"window_filter", "Display", "Desktop in the window", "The desktop scaled up to the window. Default: smooth.",
+         Kind::Choice, "--window-filter", nullptr, nullptr,
+         {{"nearest", "Nearest pixel"}, {"sharp", "Sharp"}, {"linear", "Smooth"}}});
     // sound
     add({"audio_codecs", "Sound", "Sound formats", "Offered to the server, which picks. Default: as the quality has it.",
          Kind::Codecs, "--audio-codecs", nullptr, nullptr, {}});

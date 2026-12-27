@@ -254,6 +254,23 @@ void test_layers()
     s = l->shown();
     CHECK(s.size() == 1 && s[0].w == 200 && close_to(s[0].at.x, 50));
     CHECK(l->primary(&n) != nullptr);
+    // the nearest pixel, B G R A and NV12: drawn at the size it is shown at,
+    // on whole pixels, the window manager scales nothing; not where it is
+    // made smaller
+    for (Layer c : {layer(rgb_picture(200, 150, 200, 10, 10), 100, 50, 1000, 750),
+                    layer(nv12_picture(320, 180, 320, 192, 81, 90, 240), 101, 50, 960, 540)}) {
+        c.filter = ScaleFilter::Nearest;
+        CHECK(l->update({c}, vp, 800, 600));
+        s = l->shown();
+        const uint32_t w = c.width / 2, h = c.height / 2;
+        CHECK(s.size() == 1 && s[0].format == DXGI_FORMAT_B8G8R8A8_UNORM && s[0].w == w && s[0].h == h);
+        CHECK(close_to(s[0].at.scale_x, 1) && close_to(s[0].at.scale_y, 1) && close_to(s[0].at.y, 100));
+        CHECK(close_to(s[0].at.x, std::round(static_cast<float>(c.x) / 2)));
+        c.width = 100, c.height = 60;
+        CHECK(l->update({c}, vp, 800, 600));
+        s = l->shown();
+        CHECK(s.size() == 1 && s[0].w == c.src_width && s[0].at.scale_x < 1);
+    }
 }
 
 // the A/B switch: NV12 pictures drawn too

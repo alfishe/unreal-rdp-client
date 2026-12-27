@@ -24,8 +24,9 @@ struct Push
     float m[3][4];
     float off[4];  // w: the chroma's sampling offset, x
     float lim[4];
+    float tex[4];  // the texture's size, the filter's steepness (present/scale_filter.h)
 };
-static_assert(sizeof(Push) == 112, "within the 128 bytes every device gives");
+static_assert(sizeof(Push) == 128, "the 128 bytes every device gives");
 
 enum Kind { kNv12 = 0, kI420 = 1, kRgb = 2 };
 
@@ -489,6 +490,9 @@ private:
         c.lim[1] = (static_cast<float>(l->src_height) - 0.5f) / th;
         c.lim[2] = (static_cast<float>((l->src_width + 1) / 2) - 0.5f) / cw;
         c.lim[3] = (static_cast<float>((l->src_height + 1) / 2) - 0.5f) / chh;
+        c.tex[0] = tw, c.tex[1] = th;
+        c.tex[2] = filter_steepness(l->filter, (x1 - x0) / static_cast<float>(l->src_width));
+        c.tex[3] = filter_steepness(l->filter, (y1 - y0) / static_cast<float>(l->src_height));
         if (kind != kRgb) {
             const YuvConvert yc = YuvConvert::make(p.bt601, p.full_range);
             std::memcpy(c.m, yc.m, sizeof c.m);

@@ -18,6 +18,9 @@ toggles full screen.
 | `-s WxH` | | Initial window size in points. |
 | `-f` | | Start in full screen. |
 | `--stretch` | | Fill the window when scaling, ignoring the aspect ratio. |
+| `--integer-scale` | | Scale the desktop to a whole number of pixels only, with black around it, so every pixel is as wide as the others. |
+| `--scale-filter F` | nearest | How a surface that the server itself shows larger than it is gets enlarged. `nearest`: the nearest pixel, hard edges. `sharp`: the same, with edges smoothed where the scale is not a whole number (all pixels look equally wide). `linear`: smooth. |
+| `--window-filter F` | linear | The same choice for the desktop when it is scaled up to the window. |
 | `--no-resize` | | Never ask the server to change the desktop size; always scale. |
 | `--no-vsync` | | Present at once, not in step with the display refresh (tearing). |
 | `--no-present-pace` | | With vsync, present every picture as it comes, even faster than the display refresh (blocks input meanwhile). |

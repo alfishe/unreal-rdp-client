@@ -16,6 +16,7 @@ layout(push_constant) uniform Push
     vec4 m2;
     vec4 off;
     vec4 lim;
+    vec4 tex;
 } pc;
 
 layout(set = 0, binding = 0) uniform sampler2D t0;  // luma; B G R A
@@ -31,10 +32,26 @@ vec4 rgb_of(float y, vec2 c)
     return vec4(clamp(pc.m0.xyz * v.x + pc.m1.xyz * v.y + pc.m2.xyz * v.z, 0.0, 1.0), 1);
 }
 
+// Where a coordinate in pixels is read (present/scale_filter.h,
+// filter_position()): k 1 linear, from 1e6 the nearest pixel, between them
+// nearest with its edges an output pixel wide
+float filtered(float p, float k)
+{
+    if (k <= 1)
+        return p;
+    if (k >= 1e6)
+        return floor(p + 1e-3) + 0.5;
+    float edge = floor(p + 0.5);
+    return edge + clamp((p - edge) * k, -0.5, 0.5);
+}
+
 void main()
 {
-    vec2 luv = min(uv, pc.lim.xy);
-    vec2 cuv = min(uv + vec2(pc.off.w, 0), pc.lim.zw);
+    vec2 at = uv;
+    if (pc.tex.z > 1 || pc.tex.w > 1)
+        at = vec2(filtered(uv.x * pc.tex.x, pc.tex.z), filtered(uv.y * pc.tex.y, pc.tex.w)) / pc.tex.xy;
+    vec2 luv = min(at, pc.lim.xy);
+    vec2 cuv = min(at + vec2(pc.off.w, 0), pc.lim.zw);
     if (kind == 0)
         color = rgb_of(texture(t0, luv).r, texture(t1, cuv).rg);
     else if (kind == 1)

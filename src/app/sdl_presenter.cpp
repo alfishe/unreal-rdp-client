@@ -42,18 +42,20 @@ public:
         return "textures " + std::to_string(textures_->created()) + "/" + std::to_string(textures_->size());
     }
 
-    void set_desktop(uint32_t width, uint32_t height, bool stretch) override
+    void set_desktop(uint32_t width, uint32_t height, Fit fit) override
     {
         // SDL scales the desktop to the window on the GPU and maps input
         // back; at 1:1 it is an identity transform
-        SDL_SetRenderLogicalPresentation(renderer_, static_cast<int>(width), static_cast<int>(height),
-                                         stretch ? SDL_LOGICAL_PRESENTATION_STRETCH : SDL_LOGICAL_PRESENTATION_LETTERBOX);
+        width_ = static_cast<int>(width), height_ = static_cast<int>(height), fit_ = fit;
+        apply_fit();
     }
 
     bool present(const std::vector<Layer>& layers, uint64_t, int64_t, const std::string& snapshot) override
     {
         SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
         SDL_RenderClear(renderer_);
+        if (fit_ == Fit::Whole)
+            apply_fit();  // the window may be smaller than the desktop now, or no longer
         std::vector<Shown> now;
         for (const auto& l : layers) {
             const TextureCache::Key key{l.picture.surface, l.picture.width, l.picture.height};
@@ -71,6 +73,9 @@ public:
             const SDL_FRect src{0, 0, static_cast<float>(l.src_width), static_cast<float>(l.src_height)};
             const SDL_FRect dst{static_cast<float>(l.x), static_cast<float>(l.y), static_cast<float>(l.width),
                                 static_cast<float>(l.height)};
+            // the texture may show at another scale next time. SDL filters the
+            // planes of video: the nearest pixel's chroma is not interpolated
+            SDL_SetTextureScaleMode(t, scale_mode(l));
             SDL_RenderTexture(renderer_, t, &src, &dst);
             now.push_back({l.picture, t});
         }
@@ -104,6 +109,40 @@ public:
     }
 
 private:
+    void apply_fit()
+    {
+        SDL_RendererLogicalPresentation m = SDL_LOGICAL_PRESENTATION_LETTERBOX;
+        int w = 0, h = 0;
+        if (fit_ == Fit::Stretch)
+            m = SDL_LOGICAL_PRESENTATION_STRETCH;
+        else if (fit_ == Fit::Whole && SDL_GetRenderOutputSize(renderer_, &w, &h) && w >= width_ && h >= height_)
+            m = SDL_LOGICAL_PRESENTATION_INTEGER_SCALE;  // SDL's cuts a desktop larger than the window
+        if (m == shown_as_ && width_ == shown_w_ && height_ == shown_h_)
+            return;
+        shown_as_ = m, shown_w_ = width_, shown_h_ = height_;
+        SDL_SetRenderLogicalPresentation(renderer_, width_, height_, m);
+    }
+
+    SDL_ScaleMode scale_mode(const Layer& l) const
+    {
+        float sx = 1, sy = 1;
+        SDL_FRect r{};
+        if (SDL_GetRenderLogicalPresentationRect(renderer_, &r) && width_ > 0 && height_ > 0)
+            sx = r.w / static_cast<float>(width_), sy = r.h / static_cast<float>(height_);
+        sx *= static_cast<float>(l.width) / static_cast<float>(std::max(1u, l.src_width));
+        sy *= static_cast<float>(l.height) / static_cast<float>(std::max(1u, l.src_height));
+        // one filter for both axes here: not where one is made smaller
+        const float least = std::min(sx, sy), most = std::max(sx, sy);
+        if (least < 1 - 1e-4f || filter_steepness(l.filter, most) <= 1)
+            return SDL_SCALEMODE_LINEAR;
+        return l.filter == ScaleFilter::Sharp ? SDL_SCALEMODE_PIXELART : SDL_SCALEMODE_NEAREST;
+    }
+
+    int width_ = 0, height_ = 0;
+    Fit fit_ = Fit::Letterbox;
+    SDL_RendererLogicalPresentation shown_as_ = SDL_LOGICAL_PRESENTATION_DISABLED;
+    int shown_w_ = 0, shown_h_ = 0;
+
     struct Shown
     {
         DecodedPicture picture;

@@ -613,6 +613,22 @@ void test_placement(const DecodedPicture& p)
         report("half size", hd);
         CHECK(hd.max <= 2);
     }
+    // mapped to a target of another shape (MAP_SURFACE_TO_SCALED_OUTPUT):
+    // twice as wide, half as high, in the lower half of the desktop
+    {
+        const Image im = render({{p, w, h, 0, H / 2, 2 * w, h / 2}}, 2 * w, h, 2 * W, H);
+        Diff d;
+        for (int y = 0; y < H / 2; y++)
+            for (int x = 0; x < 2 * W; x++) {
+                uint8_t want[3];
+                scaled_reference(p, ref, (x + 0.5f) / 2 - 0.5f, 2 * y + 0.5f, want);
+                for (int i = 0; i < 3; i++)
+                    d.add(im.at(x, H / 2 + y)[2 - i] - want[i]);
+            }
+        report("wider and lower", d);
+        CHECK(d.max <= 2);
+        CHECK(black(im, 0, 0, 2 * W, H / 2));
+    }
     // twice the size: the picture interpolated between its pixels
     {
         const Image im = render({{p, w, h, 0, 0, w, h}}, w, h, 2 * W, 2 * H);
@@ -625,6 +641,48 @@ void test_placement(const DecodedPicture& p)
                     d.add(im.at(x, y)[2 - i] - want[i]);
             }
         report("twice the size", d);
+        CHECK(d.max <= 2);
+    }
+}
+
+// the nearest pixel, whole and not: each output pixel is one of the
+// picture's, as shown 1:1; Sharp (the render mode) the same at a whole scale
+void test_filters(const DecodedPicture& p)
+{
+    const uint32_t w = p.width, h = p.height;
+    const auto ref = reference_rgb(p);
+    struct Case
+    {
+        ScaleFilter f;
+        uint32_t tw, th;
+    };
+    for (const Case c : {Case{ScaleFilter::Nearest, w * 2, h * 2}, Case{ScaleFilter::Nearest, w * 5 / 2, h * 5 / 2},
+                         Case{ScaleFilter::Sharp, w * 2, h * 2}}) {
+        Layer l{p, w, h, 0, 0, c.tw, c.th};
+        l.filter = c.f;
+        const Image im = render({l}, c.tw, c.th, static_cast<int>(c.tw), static_cast<int>(c.th));
+        Diff d;
+        for (uint32_t y = 0; y < c.th; y++)
+            for (uint32_t x = 0; x < c.tw; x++) {
+                // on an edge between two either will do (2.5: the middle one of five)
+                const uint32_t sx = (2 * x + 1) * w / (2 * c.tw), sy = (2 * y + 1) * h / (2 * c.th);
+                const bool ex = (2 * x + 1) * w % (2 * c.tw) == 0, ey = (2 * y + 1) * h % (2 * c.th) == 0;
+                int best[3] = {999, 999, 999}, worst = 999;
+                for (uint32_t b = 0; b <= ey; b++)
+                    for (uint32_t a = 0; a <= ex; a++) {
+                        int e[3], most = 0;
+                        for (int i = 0; i < 3; i++) {
+                            e[i] = im.at(static_cast<int>(x), static_cast<int>(y))[2 - i] -
+                                   ref[(static_cast<size_t>(sy - b) * w + sx - a) * 3 + static_cast<size_t>(i)];
+                            most = std::max(most, std::abs(e[i]));
+                        }
+                        if (most < worst)
+                            worst = most, std::copy(e, e + 3, best);
+                    }
+                for (const int e : best)
+                    d.add(e);
+            }
+        report(c.f == ScaleFilter::Sharp ? "sharp, twice" : c.tw == w * 2 ? "nearest, twice" : "nearest, 2.5 times", d);
         CHECK(d.max <= 2);
     }
 }
@@ -761,6 +819,8 @@ int main()
             test_streams();
             test_placement(from_rgb(320, 192, false));
             test_placement(from_rgb(320, 192, true));
+            test_filters(from_rgb(320, 192, false));
+            test_filters(from_rgb(320, 192, true));
             test_flipped_parent(from_rgb(320, 192, false));
         }
         test_holding();

@@ -702,6 +702,7 @@ void Session::finish(FrameJob& job)
         l.y = it.y;
         l.width = it.target_width ? it.target_width : it.width;
         l.height = it.target_height ? it.target_height : it.height;
+        l.filter = it.target_width || it.target_height ? scaled_filter_ : window_filter_;
         f.layers.push_back(std::move(l));
     }
     SessionStats st = job.io_stats;

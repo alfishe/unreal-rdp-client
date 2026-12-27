@@ -27,6 +27,7 @@ cbuffer Layer : register(b0)
     float4 off;
     float4 chroma;   // xy: the chroma's sampling point from the luma's
     float4 lim;      // the last sample centres of the picture: luma xy, chroma zw
+    float4 tex;      // the texture's size in pixels; the filter's steepness, x and y
 };
 struct V
 {
@@ -52,10 +53,28 @@ float4 rgb_of(float y, float2 c)
     float3 v = float3(y, c.x, c.y) + off.xyz;
     return float4(saturate(m0.xyz * v.x + m1.xyz * v.y + m2.xyz * v.z), 1);
 }
+// Where a coordinate in pixels is read (present/scale_filter.h,
+// filter_position()): k 1 linear, from 1e6 the nearest pixel, between them
+// nearest with its edges an output pixel wide
+float filtered(float p, float k)
+{
+    if (k <= 1)
+        return p;
+    if (k >= 1e6)
+        return floor(p + 1e-3) + 0.5;
+    float edge = floor(p + 0.5);
+    return edge + clamp((p - edge) * k, -0.5, 0.5);
+}
+float2 at(float2 uv)
+{
+    if (tex.z <= 1 && tex.w <= 1)
+        return uv;
+    return float2(filtered(uv.x * tex.x, tex.z), filtered(uv.y * tex.y, tex.w)) / tex.xy;
+}
 // a texture larger than the picture (the decoder's, even sized) is never
 // sampled beyond it: its edge repeats, as a texture's own edge does
-float2 luma_uv(V i) { return min(i.uv, lim.xy); }
-float2 chroma_uv(V i) { return min(i.uv + chroma.xy, lim.zw); }
+float2 luma_uv(V i) { return min(at(i.uv), lim.xy); }
+float2 chroma_uv(V i) { return min(at(i.uv) + chroma.xy, lim.zw); }
 float4 ps_nv12(V i) : SV_Target
 {
     return rgb_of(ty.Sample(smp, luma_uv(i)), tuv.Sample(smp, chroma_uv(i)));
@@ -79,6 +98,7 @@ struct Constants
     float off[4];
     float chroma[4];
     float lim[4];
+    float tex[4];
 };
 
 // a picture in memory loaded into textures, by its surface
@@ -237,6 +257,9 @@ private:
         c.lim[1] = (static_cast<float>(l.src_height) - 0.5f) / th;
         c.lim[2] = (static_cast<float>((l.src_width + 1) / 2) - 0.5f) / cw;
         c.lim[3] = (static_cast<float>((l.src_height + 1) / 2) - 0.5f) / chh;
+        c.tex[0] = tw, c.tex[1] = th;
+        c.tex[2] = filter_steepness(l.filter, (x1 - x0) / static_cast<float>(l.src_width));
+        c.tex[3] = filter_steepness(l.filter, (y1 - y0) / static_cast<float>(l.src_height));
         if (yuv) {
             const YuvConvert yc = YuvConvert::make(p.bt601, p.full_range);
             std::memcpy(c.m, yc.m, sizeof c.m);

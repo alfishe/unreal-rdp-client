@@ -119,6 +119,14 @@ size_t LayerTree::update(const std::vector<Layer>& layers, const Viewport& vp, f
         // decoder's: whole macroblocks, the picture cropped from them)
         c.contentsRect = CGRectMake(0, 0, static_cast<double>(l.src_width) / static_cast<double>(CVPixelBufferGetWidth(pb)),
                                     static_cast<double>(l.src_height) / static_cast<double>(CVPixelBufferGetHeight(pb)));
+        // Sharp has no filter here: main.cpp takes the render mode for it, and
+        // layers asked for by name show the nearest pixel
+        const float sx = static_cast<float>(l.width) * vp.scale_x() / static_cast<float>(l.src_width);
+        const float sy = static_cast<float>(l.height) * vp.scale_y() / static_cast<float>(l.src_height);
+        const bool nearest = std::min(sx, sy) > 1 - 1e-4f && filter_steepness(l.filter, std::max(sx, sy)) > 1;
+        CALayerContentsFilter filter = nearest ? kCAFilterNearest : kCAFilterLinear;
+        if (c.magnificationFilter != filter)
+            c.magnificationFilter = filter;
         c.hidden = NO;
         if (m.shown[n].surface != surface) {
             if (l.picture.tags == DecodedPicture::Tags::Unknown)

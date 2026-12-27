@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <memory>
 
+#include "present/scale_filter.h"
+
 namespace urdpc {
 
 // A picture in memory, 8-bit 4:2:0: Y, then U and V at half the width and
@@ -77,6 +79,7 @@ struct Layer
     int32_t y = 0;
     uint32_t width = 0;  // target size, differs for scaled mappings
     uint32_t height = 0;
+    ScaleFilter filter = ScaleFilter::Linear;  // when it is enlarged
 };
 
 }  // namespace urdpc

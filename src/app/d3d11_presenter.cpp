@@ -191,11 +191,11 @@ public:
     bool shows_rgb() const override { return true; }
     bool device_lost() const override { return dev_ && d3d11::lost(*dev_); }
 
-    void set_desktop(uint32_t width, uint32_t height, bool stretch) override
+    void set_desktop(uint32_t width, uint32_t height, Fit fit) override
     {
         desktop_w_ = width;
         desktop_h_ = height;
-        stretch_ = stretch;
+        fit_ = fit;
     }
 
     bool present(const std::vector<Layer>& layers, uint64_t number, int64_t, const std::string& snapshot) override
@@ -224,7 +224,7 @@ public:
                 return false;
             buf_w_ = static_cast<UINT>(pw), buf_h_ = static_cast<UINT>(ph);
         }
-        viewport_ = Viewport::fit(desktop_w_, desktop_h_, buf_w_, buf_h_, stretch_);
+        viewport_ = Viewport::fit(desktop_w_, desktop_h_, buf_w_, buf_h_, fit_);
         marks_ = {};
         marks_.drawable_ns = mark_ns();
         {
@@ -260,7 +260,7 @@ public:
     bool present_layers(const std::vector<Layer>& layers, uint64_t number, const std::string& snapshot, UINT pw, UINT ph)
     {
         buf_w_ = pw, buf_h_ = ph;
-        viewport_ = Viewport::fit(desktop_w_, desktop_h_, buf_w_, buf_h_, stretch_);
+        viewport_ = Viewport::fit(desktop_w_, desktop_h_, buf_w_, buf_h_, fit_);
         marks_ = {};
         marks_.drawable_ns = mark_ns();
         marks_.scheduled_ns = mark_ns();
@@ -609,7 +609,7 @@ private:
     ComPtr<ID3D11RenderTargetView> target_;
     UINT buf_w_ = 0, buf_h_ = 0;
     uint32_t desktop_w_ = 0, desktop_h_ = 0;
-    bool stretch_ = false;
+    Fit fit_ = Fit::Letterbox;
     Viewport viewport_;
     bool told_skipped_ = false;
     SDL_DisplayID display_ = 0;

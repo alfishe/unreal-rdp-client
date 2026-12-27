@@ -16,6 +16,7 @@
 
 #include "check.h"
 #include "present/low_latency_pacer.h"
+#include "present/scale_filter.h"
 #include "present/viewport.h"
 
 using namespace urdpc;
@@ -456,6 +457,65 @@ void test_screen_times_bookkeeping()
     CHECK_EQ(q.stats().shown, uint64_t{0});
 }
 
+// a whole number of drawable pixels a desktop pixel; rectangles on whole ones
+void test_whole_scale()
+{
+    // 704x576 in a full HD window: 1x (1.875 fits), black around it
+    Viewport v = Viewport::fit(704, 576, 1920, 1080, Fit::Whole);
+    CHECK(v.scale_x() == 1 && v.scale_y() == 1);
+    CHECK(v.to_drawable_x(0) == 608 && v.to_drawable_y(0) == 252);
+    // in 4K: 3x (3.75 fits), the odd pixel to one side
+    v = Viewport::fit(704, 576, 3841, 2161, Fit::Whole);
+    CHECK(v.scale_x() == 3 && v.to_drawable_x(0) == 864 && v.to_drawable_y(0) == 216);
+    CHECK(v.to_desktop_x(864 + 3 * 100) == 100);
+    // larger than the window: made smaller as ever
+    v = Viewport::fit(704, 576, 352, 400, Fit::Whole);
+    CHECK(v.scale_x() == 0.5f && v.to_drawable_y(0) == 56);
+    CHECK(Viewport::fit(100, 100, 250, 200, Fit::Letterbox).scale_x() == 2);
+    CHECK(Viewport::fit(100, 100, 250, 200, Fit::Stretch).scale_x() == 2.5f);
+    // side by side in the desktop: side by side in pixels
+    for (uint32_t w = 300; w < 420; w++) {
+        v = Viewport::fit(303, 100, w, 200, Fit::Letterbox);
+        const PixelRect a = v.pixels(0, 0, 101, 100, w, 200), b = v.pixels(101, 0, 101, 100, w, 200);
+        CHECK(a.w > 0 && a.x + static_cast<int32_t>(a.w) == b.x);
+    }
+    CHECK(v.pixels(0, 0, 4e9f, 10, 1000, 1000).w == 0);  // a target no window shows
+}
+
+// where an output pixel reads the picture
+void test_scale_filter()
+{
+    CHECK(filter_steepness(ScaleFilter::Linear, 3) == 1);
+    // never where it is not enlarged
+    for (const float s : {0.3f, 1.0f, 1.00001f})
+        CHECK(filter_steepness(ScaleFilter::Nearest, s) == 1 && filter_steepness(ScaleFilter::Sharp, s) == 1);
+    for (const float scale : {1.5f, 2.0f, 2.5f, 2.727f, 3.0f, 7.0f}) {
+        const float nearest = filter_steepness(ScaleFilter::Nearest, scale);
+        const float sharp = filter_steepness(ScaleFilter::Sharp, scale);
+        const bool whole = scale == std::floor(scale);
+        int inside = 0;
+        for (int x = 0; x < 300; x++) {
+            const float p = (static_cast<float>(x) + 0.5f) / scale;
+            CHECK(filter_position(p, 1) == p);
+            // a pixel's middle, and the interpolator's error changes nothing,
+            // at an edge either (1.5: every third output pixel is on one)
+            const float n = filter_position(p, nearest);
+            CHECK(n == std::floor(p + 1e-3f) + 0.5f);
+            CHECK(filter_position(p - 2e-4f, nearest) == n && filter_position(p + 2e-4f, nearest) == n);
+            // the middle too unless the output pixel lies over an edge; there by
+            // how much of it is on each side
+            const float s = filter_position(p, sharp);
+            const float edge = std::round(p), off = (p - edge) * scale;
+            if (std::fabs(off) >= 0.5f - 1e-3f)
+                CHECK(std::fabs(s - (std::floor(p) + 0.5f)) < 2e-3f);
+            else
+                CHECK(std::fabs(s - (edge + off)) < 1e-3f);
+            inside += std::fabs(off) >= 0.5f - 1e-3f;
+        }
+        CHECK(!whole || inside == 300);  // a whole scale: exactly the nearest pixel
+    }
+}
+
 void test_viewport()
 {
     // 1:1
@@ -497,6 +557,8 @@ void test_viewport()
 int main()
 {
     test_viewport();
+    test_whole_scale();
+    test_scale_filter();
     test_slots();
     test_screen_times_bookkeeping();
     test_steady_stream();

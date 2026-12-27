@@ -12,6 +12,7 @@ layout(push_constant) uniform Push
     vec4 m2;
     vec4 off;  // xyz: the offset added first; w: the chroma's sampling point from the luma's, x
     vec4 lim;  // the last sample centres of the picture: luma xy, chroma zw
+    vec4 tex;  // the texture's size in pixels; the filter's steepness, x and y
 } pc;
 
 layout(location = 0) out vec2 uv;
