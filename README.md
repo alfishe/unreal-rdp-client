@@ -85,6 +85,7 @@ decoded-to-screen times on your own machine.
 | [unreal-rdp](https://github.com/alfishe/unreal-rdp) | The RDP server for GNOME on Wayland (Linux) |
 | [unreal-rdp-client](https://github.com/alfishe/unreal-rdp-client) | The RDP client, `urdpc` (macOS, Linux, Windows) |
 | [mutter-rt](https://github.com/alfishe/mutter-rt) | Real-time GNOME compositor: GNOME Shell's JavaScript and GC can no longer cost applications a frame (Linux) |
+| [panthor](https://github.com/alfishe/panthor) | The Mali GPU driver of RK3588's vendor kernel without its page faults when a compositor ends (Orange Pi 5 Plus and similar boards) |
 
 With unreal-rdp, the server's monitor runs at your display's refresh
 rate, each picture is sent to arrive just before a refresh, sound and
