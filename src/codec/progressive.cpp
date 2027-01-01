@@ -487,16 +487,44 @@ struct ProgressiveDecoder::Tile
     int16_t current[3][4096];  // the coefficients so far, dequantized
     Signs sign[3];             // of the values as sent
     Quant bitpos[3];
+    bool extrapolate = false;
+    bool sent = false;  // in the current frame (Surface::sent)
 };
 
 struct ProgressiveDecoder::Surface
 {
     bool subband_diff = false;
     std::map<uint32_t, std::unique_ptr<Tile>> tiles;  // y << 16 | x
+    std::vector<uint32_t> sent;                       // the current frame's, each once
 };
 
 ProgressiveDecoder::ProgressiveDecoder() = default;
 ProgressiveDecoder::~ProgressiveDecoder() = default;
+
+namespace {
+
+// the three components' coefficients (changed on the way) as a picture at
+// (x, y), inside `rects`
+void draw_tile(int16_t (&px)[3][4096], bool extrapolate, uint32_t x, uint32_t y, const std::vector<GfxRect>& rects,
+               Image* im, Canvas* canvas)
+{
+    for (auto& c : px)
+        rfx::idwt(c, extrapolate);
+    rfx::ycbcr_to_bgra(px[0], px[1], px[2], im->px.data(), 64 * 4);
+    canvas->put(*im, x, y, &rects);
+}
+
+}  // namespace
+
+void ProgressiveDecoder::end_frame()
+{
+    for (auto& [id, s] : surfaces_) {
+        for (uint32_t at : s->sent)
+            if (auto t = s->tiles.find(at); t != s->tiles.end() && t->second)
+                t->second->sent = false;
+        s->sent.clear();
+    }
+}
 
 void ProgressiveDecoder::drop(uint16_t surface)
 {
@@ -589,6 +617,19 @@ bool ProgressiveDecoder::decode(uint16_t surface_id, ByteView data, Canvas* canv
                 return bad("region beyond its block");
             const Band* bands = extrapolate ? kExtrapolate : kRfx;
             Image tile_px(64, 64);
+            // what the frame's earlier tiles show in these rectangles: a
+            // tile is sent once, each region draws its own part of it
+            for (uint32_t at : s.sent) {
+                const uint32_t x = (at & 0xFFFF) * 64, y = (at >> 16) * 64;
+                if (std::none_of(rects.begin(), rects.end(), [&](const GfxRect& rc) {
+                        return rc.left < x + 64 && rc.right > x && rc.top < y + 64 && rc.bottom > y;
+                    }))
+                    continue;
+                const Tile& tl = *s.tiles[at];
+                int16_t px[3][4096];
+                std::memcpy(px, tl.current, sizeof px);
+                draw_tile(px, tl.extrapolate, x, y, rects, &tile_px, canvas);
+            }
             for (uint16_t t = 0; t < num_tiles; ++t) {
                 const uint16_t ttype = tr.u16le();
                 const uint32_t tlen = tr.u32le();
@@ -699,10 +740,13 @@ bool ProgressiveDecoder::decode(uint16_t surface_id, ByteView data, Canvas* canv
                         std::memcpy(px[c], tp->current[c], sizeof px[c]);
                     }
                 }
-                for (auto& c : px)
-                    rfx::idwt(c, extrapolate);
-                rfx::ycbcr_to_bgra(px[0], px[1], px[2], tile_px.px.data(), 64 * 4);
-                canvas->put(tile_px, static_cast<uint32_t>(xi) * 64, static_cast<uint32_t>(yi) * 64, &rects);
+                tp->extrapolate = extrapolate;
+                if (!tp->sent) {
+                    tp->sent = true;
+                    s.sent.push_back(static_cast<uint32_t>(yi) << 16 | xi);
+                }
+                draw_tile(px, extrapolate, static_cast<uint32_t>(xi) * 64, static_cast<uint32_t>(yi) * 64, rects,
+                          &tile_px, canvas);
             }
             if (!tr.empty())
                 return bad("data after the region's tiles");

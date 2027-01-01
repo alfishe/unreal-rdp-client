@@ -45,8 +45,13 @@ public:
     // pixels). The tiles are the surface's, whatever the codec context id
     // (as FreeRDP: Windows sends tiles relative to the surface's).
     // `drawn` (if given) gets the rectangles of the regions drawn.
+    // A region's rectangles may be covered by tiles sent earlier in the same
+    // frame, in this bitmap or one before ([MS-RDPEGFX] 2.2.4.2.1.5): those
+    // are drawn there too, until end_frame().
     bool decode(uint16_t surface, ByteView data, Canvas* canvas, std::string* err,
                 std::vector<GfxRect>* drawn = nullptr);
+    // the graphics pipeline's frame ended (RDPGFX_END_FRAME_PDU)
+    void end_frame();
     // the surface is gone: its tiles too
     void drop(uint16_t surface);
     void clear();

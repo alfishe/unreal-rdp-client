@@ -769,6 +769,68 @@ void test_canvas(int threads)
     }
 }
 
+// Progressive tiles of one frame in two bitmaps: the second one's region is
+// covered by the tile the first one brought; not so in the next frame
+void test_progressive_frame(int threads)
+{
+    // one region: rectangle x, w (the surface's height), and (0, 0)'s tile, gray
+    auto region = [](uint16_t x, uint16_t w, bool tile) {
+        Writer b;
+        b.u8(64);
+        b.u16le(1);  // rectangles
+        b.u8(1);     // quantizers
+        b.u8(0);
+        b.u8(1);  // reduce extrapolate
+        b.u16le(tile ? 1 : 0);
+        b.u32le(tile ? 22 : 0);
+        b.u16le(x);
+        b.u16le(0);
+        b.u16le(w);
+        b.u16le(32);
+        b.bytes(Bytes(5, 0x66));
+        if (tile) {
+            b.u16le(0xCCC5);
+            b.u32le(22);
+            b.bytes(Bytes(16, 0));  // no coefficients: gray 128
+        }
+        const Bytes body = b.take();
+        Writer o;
+        o.u16le(0xCCC4);
+        o.u32le(static_cast<uint32_t>(body.size() + 6));
+        o.bytes(body);
+        return o.take();
+    };
+    const Bytes first = region(0, 16, true), second = region(16, 16, false), late = region(40, 16, false);
+    Session s([] {});
+    s.set_decode_threads(threads);
+    s.on_active(64, 32);
+    s.on_create_surface({1, 64, 32, 0x20});
+    s.on_map_surface({1, 0, 0});
+    auto frame = [&](uint32_t id, const std::vector<const Bytes*>& bitmaps) {
+        s.on_start_frame({0, id});
+        for (const Bytes* b : bitmaps) {
+            GfxWireToSurface2 w;
+            w.surface = 1;
+            w.codec = kCodecProgressive;
+            w.bitmap = *b;
+            s.on_wire_to_surface2(w);
+        }
+        s.on_end_frame(id);
+        s.flush();
+        Update u = s.take();
+        return u.frames.empty() ? std::vector<Layer>{} : u.frames[0].layers;
+    };
+    std::vector<Layer> ls = frame(1, {&first, &second});
+    CHECK(ls.size() == 1);
+    if (ls.size() == 1) {
+        CHECK(pixel(ls[0], 15, 31) == 0xFF808080 && pixel(ls[0], 16, 0) == 0xFF808080);
+        CHECK(pixel(ls[0], 31, 31) == 0xFF808080 && pixel(ls[0], 32, 0) == 0xFF000000);
+    }
+    ls = frame(2, {&late});
+    CHECK(ls.size() == 1 && pixel(ls[0], 40, 0) == 0xFF000000);
+    CHECK(s.stats().decode_errors == 0);
+}
+
 // [MS-RDPEGFX] 2.2.2.22, a surface mapped to a target of another size: the
 // layer shows all of the surface over the target; mapped again (another
 // target, then without scaling) it moves with the next frame, also when that
@@ -854,7 +916,9 @@ int main()
     test_avc444(2);
     test_avc444_no_combiner();
     test_canvas(0);
+    test_progressive_frame(0);
     test_canvas(2);
+    test_progressive_frame(2);
     test_scaled_mapping(0);
     test_scaled_mapping(2);
     return test::result();

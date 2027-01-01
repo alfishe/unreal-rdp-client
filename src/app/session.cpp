@@ -666,6 +666,7 @@ void Session::finish(FrameJob& job)
             shown[k] = pic;
     }
     run_ops(job.ops, &canvas_pics);
+    progressive_.end_frame();
     for (size_t k = 0; k < job.items.size(); ++k) {
         FrameJob::Item& it = job.items[k];
         if (!it.mapped)

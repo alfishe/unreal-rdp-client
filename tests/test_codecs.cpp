@@ -968,6 +968,41 @@ void test_progressive()
         CHECK(px(c.image(), 10, 10) == 0xFFA8A8A8);  // (1280 + 4096) / 32 = 168
     }
 
+    // a tile's parts shown by several regions of a frame, sent with the first
+    // only ([MS-RDPEGFX] 2.2.4.2.1.5; Windows does it on large desktops):
+    // in the same bitmap and in the frame's next one, not in the next frame
+    for (const bool ex : {true, false}) {
+        std::vector<int16_t> y(4096, 0);
+        y[ex ? 4015 : 4032] = 72;  // gray 200, as above
+        const std::vector<int16_t>* comps[3] = {&y, &zero, &zero};
+        Region first;
+        first.extrapolate = ex;
+        first.rects = {{0, 0, 16, 64}};
+        first.quants = {quant({6, 15, 15, 15, 15, 15, 15, 15, 15, 15})};
+        first.tiles = {tile(0xCCC5, 1, 0, 0, 0, 0, comps), tile(0xCCC5, 0, 0, 0, 0, 0, comps)};
+        auto more = [&](GfxRect r) {
+            Region g;
+            g.extrapolate = !ex;  // the tile's own way counts
+            g.rects = {r};
+            return region(g);
+        };
+        ProgressiveDecoder d;
+        Canvas c(192, 64);
+        CHECK(d.decode(1, cat_bytes(sync_and_context(false), cat_bytes(region(first), more({16, 0, 16, 64}))), &c, &err));
+        CHECK(px(c.image(), 15, 5) == 0xFFC8C8C8 && px(c.image(), 31, 63) == 0xFFC8C8C8);
+        CHECK(px(c.image(), 32, 5) == 0xFF000000);
+        std::vector<GfxRect> drawn;
+        CHECK(d.decode(1, more({32, 8, 64, 8}), &c, &err, &drawn));  // over both tiles
+        CHECK(px(c.image(), 32, 8) == 0xFFC8C8C8 && px(c.image(), 95, 15) == 0xFFC8C8C8);
+        CHECK(px(c.image(), 32, 7) == 0xFF000000 && px(c.image(), 96, 8) == 0xFF000000);
+        CHECK(drawn.size() == 1 && drawn[0].left == 32 && drawn[0].right == 96);
+        d.end_frame();
+        CHECK(d.decode(1, more({32, 32, 64, 8}), &c, &err));
+        CHECK(px(c.image(), 40, 33) == 0xFF000000);  // an old tile is not drawn again
+        d.drop(1);
+        d.end_frame();
+    }
+
     // malformed: a tile beyond the surface, a quantizer index out of range,
     // an unknown block, a bad sync
     {
