@@ -44,6 +44,9 @@ struct LoginContext
     const CredentialStore* store = nullptr;
     LoginForm form;
     TerminalPrompt terminal;
+    // nobody looks at this run (windowless_video_driver()): no form, and
+    // the first refusal ends it - no other password is tried
+    bool unattended = false;
 };
 
 // nullopt: the user cancelled. last: the attempt the server refused (null

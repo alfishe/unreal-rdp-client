@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // A small RDP server for integration tests of urdpc's connection handling
-// (tests/integration/reconnect.sh, scaled_output.sh): TLS without NLA, no login check, a
+// (tests/integration/reconnect.sh, scaled_output.sh, unattended.sh): TLS without NLA, no login check, a
 // desktop of one colour that changes ten times a second. A process for each
 // connection. POSIX only.
 //
@@ -8,6 +8,7 @@
 //   HOW: close  the server closes the connection (FIN)
 //        reset  its system resets it (RST)
 //        other  "another connection took over the session", then closed
+//        denied "the server denied the connection" (a refused login), then closed
 //        silent accepts and never says anything
 //        scaled=STREAM.h264  surfaces mapped to targets of another size
 //               (scaled_scene() below; END_AFTER_MS is not used)
@@ -363,6 +364,8 @@ void serve(Connection& c, int number, long end_after, const std::string& how, pi
                 setsockopt(c.net.fd, SOL_SOCKET, SO_LINGER, &l, sizeof l);
             } else if (how == "other") {
                 (void)c.io(fake::share_data(kShare, 0x2F, test::from_hex("05000000")));  // Set Error Info
+            } else if (how == "denied") {
+                (void)c.io(fake::share_data(kShare, 0x2F, test::from_hex("07000000")));
             }
             return;
         }
@@ -375,7 +378,7 @@ void serve(Connection& c, int number, long end_after, const std::string& how, pi
 int main(int argc, char** argv)
 {
     if (argc != 4 && argc != 6) {
-        std::fprintf(stderr, "usage: %s PORT CERT KEY [END_AFTER_MS close|reset|other|silent|scaled=STREAM]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s PORT CERT KEY [END_AFTER_MS close|reset|other|denied|silent|scaled=STREAM]\n", argv[0]);
         return 2;
     }
     const long end_after = argc == 6 ? std::atol(argv[4]) : 0;

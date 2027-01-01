@@ -108,6 +108,7 @@ The configuration directory (`CONFIG_DIR`) is `$URDPC_CONFIG_DIR`, else:
 | `URDPC_FRONTEND=sdl` | macOS builds with both frontends: SDL3's window and UI loop instead of AppKit's. `--presenter sdl` and the software decoder without system surfaces use SDL3 anyway. |
 | `URDPC_NO_WEB_DIALOGS=1` | Linux: no web view forms (login in the terminal). |
 | `URDPC_NO_NATIVE_DIALOGS=1` | No native windows. Windows, macOS: login in the terminal, no manager; Linux: the WebKitGTK pages if installed, else the terminal. |
+| `SDL_VIDEODRIVER=dummy` | SDL's variable: a session without a window, for tests (macOS: with `--presenter sdl` or `URDPC_FRONTEND=sdl`). No login form or question in a window; a refused password ends urdpc with status 1, no other login is tried. |
 | `URDPC_NO_JITTER_BUFFER=1` | Show pictures as they come, without the jitter buffer. |
 | `URDPC_FRAME_LOG=FILE` | Write per-frame timings (receive, decode, present) to FILE. Join them with the server's `URDP_FRAME_LOG` using `tools/frame_corr.py`. |
 

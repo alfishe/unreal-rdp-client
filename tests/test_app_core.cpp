@@ -918,6 +918,10 @@ void test_latency_probe()
 
 void test_sdl_hints()
 {
+    CHECK(windowless_video_driver("dummy") && windowless_video_driver("offscreen"));
+    for (const char* shows : {"cocoa", "x11", "wayland", "windows", ""})
+        CHECK(!windowless_video_driver(shows));
+    CHECK(!windowless_video_driver(nullptr));  // the native frontend: SDL without video
     // full screen keeps the macOS menu bar and window buttons reachable
     bool menu = false;
     for (const auto& [name, value] : sdl_hints())
@@ -1389,6 +1393,26 @@ static void test_login_choice()
     l = choose_login(c, "", nullptr);
     CHECK(l && l->source == LoginSource::Terminal && l->password.empty() && fails == 1);
     CHECK(!choose_login(c, "refused", &asked) && fails == 2);
+    // nobody looks (a windowless SDL video driver): no form at the start,
+    // and nothing after a refusal, not even the stored login
+    {
+        LoginContext u = c;
+        u.unattended = true;
+        u.form = [&](const FlatJson& init) {
+            shown.push_back(init);
+            return std::optional<FlatJson>(connect);
+        };
+        const size_t before = shown.size();
+        l = choose_login(u, "", nullptr);
+        CHECK(l && l->source == LoginSource::Terminal && l->password.empty() && fails == 3);
+        st.save("h", 3390, {"me", "pw"});
+        l = choose_login(u, "", nullptr);
+        CHECK(l && l->source == LoginSource::Stored && l->password == "pw");
+        CHECK(!choose_login(u, "refused", &given));
+        CHECK(!choose_login(u, "refused", &*l));
+        CHECK(shown.size() == before && fails == 3);
+        st.forget("h", 3390);
+    }
     // no store: nothing remembered, nothing forgotten
     LoginContext bare;
     bare.host = "h";

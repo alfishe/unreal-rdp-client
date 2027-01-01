@@ -118,7 +118,7 @@ bool use_native_frontend(const Options& o)
 
 // The server's certificate changed (app/known_hosts.h): a message box where
 // windows can be shown (SDL's: the system's alert, before or without SDL's
-// video), else the terminal; no answer is no.
+// video), else the terminal; no answer is no. (SDL has no box under a windowless video driver.)
 bool ask_trust_new_cert(const std::string& question)
 {
     if (native_dialogs_available()) {
@@ -1802,6 +1802,9 @@ int main(int argc, char** argv)
         };
 #endif
     lc.terminal = read_password;
+    // a login window over a session without one: it came up in the middle of
+    // a test, and after it AppKit's events were left to nobody
+    lc.unattended = !native && windowless_video_driver(SDL_GetCurrentVideoDriver());
 
     int code = 0;
     std::string error;

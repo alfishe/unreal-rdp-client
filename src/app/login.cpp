@@ -8,6 +8,8 @@ namespace urdpc {
 std::optional<LoginChoice> choose_login(const LoginContext& c, const std::string& error, const LoginChoice* last)
 {
     const bool retry = last != nullptr;
+    if (retry && c.unattended)
+        return std::nullopt;
     if (!retry && !c.password.empty())
         return LoginChoice{c.user, c.password, LoginSource::Given, false};
     // first, or after a refused given password (an old one in a script or
@@ -22,7 +24,7 @@ std::optional<LoginChoice> choose_login(const LoginContext& c, const std::string
     if (user.empty() && c.store)
         if (auto s = c.store->find(c.host, c.port))
             user = s->user;
-    if (c.form) {
+    if (c.form && !c.unattended) {
         FlatJson init;
         init.strings["server"] = c.port == 3389 ? c.host : c.host + ":" + std::to_string(c.port);
         init.strings["user"] = user;

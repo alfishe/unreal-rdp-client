@@ -475,10 +475,17 @@ if(URDPC_BUILD_TESTS)
     add_test(NAME socket COMMAND test_socket)
     set_tests_properties(socket PROPERTIES TIMEOUT 60)
     if(NOT WIN32)
-        # for tests/integration/reconnect.sh and scaled_output.sh
+        # for tests/integration/reconnect.sh, scaled_output.sh and unattended.sh
         add_executable(fake_rdp_server tests/fake_rdp_server.cpp)
         target_link_libraries(fake_rdp_server PRIVATE urdpc_net urdpc_codec)
         target_include_directories(fake_rdp_server PRIVATE tests src)
+        find_program(URDPC_OPENSSL openssl)
+        if(URDPC_BUILD_APP AND URDPC_OPENSSL)
+            # urdpc without a window (SDL_VIDEODRIVER=dummy): it asks nothing, a refusal ends it
+            add_test(NAME unattended COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/unattended.sh
+                                             $<TARGET_FILE:urdpc> $<TARGET_FILE:fake_rdp_server>)
+            set_tests_properties(unattended PROPERTIES TIMEOUT 180)
+        endif()
     endif()
     # TLS's AES-GCM on the CPU's AES instructions
     add_executable(test_crypto_accel tests/test_crypto_accel.cpp)

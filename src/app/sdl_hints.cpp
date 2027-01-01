@@ -3,6 +3,8 @@
 
 #include <SDL3/SDL_hints.h>
 
+#include <string_view>
+
 namespace urdpc {
 
 std::vector<std::pair<const char*, const char*>> sdl_hints()
@@ -23,6 +25,12 @@ std::vector<std::pair<const char*, const char*>> sdl_hints()
         {SDL_HINT_WINDOWS_INTRESOURCE_ICON, "1"},
         {SDL_HINT_WINDOWS_INTRESOURCE_ICON_SMALL, "1"},
     };
+}
+
+bool windowless_video_driver(const char* name)
+{
+    const std::string_view n = name ? name : "";
+    return n == "dummy" || n == "offscreen";
 }
 
 }  // namespace urdpc
