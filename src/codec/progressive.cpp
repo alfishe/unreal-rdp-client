@@ -442,10 +442,50 @@ struct Srl
 
 }  // namespace
 
+namespace {
+
+// The signs of 4096 values: two bits each. An upgrade asks of a coefficient
+// only whether it was zero so far and its sign; kept as values they would
+// double a tile's memory (24 KB of 48).
+struct Signs
+{
+    uint64_t set[64];  // not zero
+    uint64_t neg[64];  // below zero
+
+    void from(const int16_t* v)
+    {
+        for (size_t w = 0; w < 64; ++w, v += 64) {
+            uint64_t s = 0, n = 0;
+            for (unsigned i = 0; i < 64; i += 4) {
+                uint64_t four;
+                std::memcpy(&four, v + i, sizeof four);
+                if (!four)
+                    continue;  // most are zero
+                for (unsigned k = i; k < i + 4; ++k) {
+                    s |= uint64_t{v[k] != 0} << k;
+                    n |= uint64_t{v[k] < 0} << k;
+                }
+            }
+            set[w] = s;
+            neg[w] = n;
+        }
+    }
+    bool zero(size_t i) const { return !(set[i / 64] >> (i % 64) & 1); }
+    bool negative(size_t i) const { return neg[i / 64] >> (i % 64) & 1; }
+    // one that was zero is v now (not zero)
+    void put(size_t i, int v)
+    {
+        set[i / 64] |= uint64_t{1} << (i % 64);
+        neg[i / 64] |= uint64_t{v < 0} << (i % 64);
+    }
+};
+
+}  // namespace
+
 struct ProgressiveDecoder::Tile
 {
     int16_t current[3][4096];  // the coefficients so far, dequantized
-    int16_t sign[3][4096];     // the first pass's values: which are not zero
+    Signs sign[3];             // of the values as sent
     Quant bitpos[3];
 };
 
@@ -466,6 +506,14 @@ void ProgressiveDecoder::drop(uint16_t surface)
 void ProgressiveDecoder::clear()
 {
     surfaces_.clear();
+}
+
+size_t ProgressiveDecoder::bytes() const
+{
+    size_t n = 0;
+    for (const auto& [id, s] : surfaces_)
+        n += s->tiles.size() * sizeof(Tile);
+    return n;
 }
 
 bool ProgressiveDecoder::decode(uint16_t surface_id, ByteView data, Canvas* canvas, std::string* err,
@@ -583,7 +631,7 @@ bool ProgressiveDecoder::decode(uint16_t surface_id, ByteView data, Canvas* canv
                     for (int c = 0; c < 3; ++c) {
                         int16_t* v = px[c];
                         rfx::rlgr1_decode(comp[c], v, 4096);
-                        std::memcpy(tp->sign[c], v, sizeof tp->sign[c]);
+                        tp->sign[c].from(v);
                         const Band& ll = bands[9];
                         for (int i = 1; i < ll.length; ++i)  // LL3: differences
                             v[ll.offset + i] = static_cast<int16_t>(v[ll.offset + i] + v[ll.offset + i - 1]);
@@ -628,18 +676,20 @@ bool ProgressiveDecoder::decode(uint16_t surface_id, ByteView data, Canvas* canv
                                 continue;
                             const int sh = std::max(0, bp - 1);
                             int16_t* cur = tp->current[c] + band.offset;
-                            int16_t* sg = tp->sign[c] + band.offset;
+                            Signs& sg = tp->sign[c];
                             for (int i = 0; i < band.length; ++i) {
+                                const size_t at = static_cast<size_t>(band.offset + i);
                                 int in;
                                 if (k == 9) {  // LL3: raw bits, no sign
                                     in = static_cast<int>(rb.bits(static_cast<unsigned>(nbits)));
-                                } else if (sg[i] != 0) {
+                                } else if (!sg.zero(at)) {
                                     in = static_cast<int>(rb.bits(static_cast<unsigned>(nbits)));
-                                    if (sg[i] < 0)
+                                    if (sg.negative(at))
                                         in = -in;
                                 } else {
                                     in = state.read(static_cast<unsigned>(nbits));
-                                    sg[i] = static_cast<int16_t>(in);
+                                    if (in)
+                                        sg.put(at, in);
                                 }
                                 cur[i] = static_cast<int16_t>(cur[i] + shl(in, sh));
                             }

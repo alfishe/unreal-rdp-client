@@ -2,6 +2,7 @@
 #include "app/picture_pixels.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 
@@ -335,7 +336,10 @@ private:
 };
 #else
 // pictures in memory (Kind::Rgb), a new serial for each write (the
-// presenters upload a picture again only when its serial changed)
+// presenters upload a picture again only when its serial changed). All of a
+// canvas's buffers are one `surface`: the presenters then keep one texture for
+// the canvas, not one for each buffer. Both numbers are the process's: a
+// publisher made where another one was must not find that one's texture.
 class MemoryPublisher final : public RingPublisher
 {
 public:
@@ -353,7 +357,7 @@ protected:
         r.width = w;
         r.height = h;
         r.full_range = true;
-        r.surface = (uint64_t{1} << 61) | reinterpret_cast<uintptr_t>(buf.get());
+        r.surface = id_;
         r.handle = std::shared_ptr<void>(buf, &buf->pic);
         return r;
     }
@@ -366,7 +370,7 @@ protected:
         return true;
     }
     void unlock(const DecodedPicture&) override {}
-    void written(DecodedPicture& p) override { static_cast<RgbPicture*>(p.handle.get())->serial = ++serial_; }
+    void written(DecodedPicture& p) override { static_cast<RgbPicture*>(p.handle.get())->serial = next(); }
 
 private:
     struct Buffer
@@ -374,7 +378,12 @@ private:
         std::vector<uint8_t> data;
         RgbPicture pic;
     };
-    uint64_t serial_ = 0;
+    static uint64_t next()
+    {
+        static std::atomic<uint64_t> n{0};
+        return ++n;
+    }
+    const uint64_t id_ = (uint64_t{1} << 61) | next();
 };
 #endif
 

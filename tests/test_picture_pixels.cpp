@@ -2,6 +2,7 @@
 // The canvas publisher (picture_pixels.h), the platform's own: every picture
 // it hands out equals the canvas at its publish, whatever pictures are still
 // held (shown) and whatever damage was told since a buffer was written last.
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -243,8 +244,44 @@ void test_shrinks_after_burst()
     CHECK(pub->buffers() <= 3);
 }
 
+// Pictures in memory: every buffer of a canvas is one surface (a presenter
+// keeps one texture for it), another canvas's is another one, and no serial
+// comes twice, also from a publisher made where one was before. A shown
+// picture at a time: the ring stays at the one shown and the one written.
+void test_memory_one_surface()
+{
+#if !defined(__APPLE__)
+    std::vector<uint64_t> surfaces, serials;
+    for (int k = 0; k < 3; k++) {
+        Canvas c(64, 32);
+        auto pub = make_canvas_publisher();
+        std::string err;
+        DecodedPicture shown, before;
+        for (int i = 0; i < 20; i++) {
+            DecodedPicture p = pub->publish(c.image(), nullptr, &err);
+            CHECK(p && p.rgb());
+            if (!p || !p.rgb())
+                return;
+            if (!i)
+                surfaces.push_back(p.surface);
+            CHECK(p.surface == surfaces.back());
+            serials.push_back(p.rgb()->serial);
+            before = std::move(shown);
+            shown = std::move(p);
+        }
+        std::printf("buffers with two pictures held: %zu\n", pub->buffers());
+        CHECK(pub->buffers() <= 3);
+    }
+    std::sort(surfaces.begin(), surfaces.end());
+    CHECK(std::adjacent_find(surfaces.begin(), surfaces.end()) == surfaces.end());
+    std::sort(serials.begin(), serials.end());
+    CHECK(std::adjacent_find(serials.begin(), serials.end()) == serials.end());
+#endif
+}
+
 int main()
 {
+    test_memory_one_surface();
     test_settle();
     test_whole_when_much();
     test_held_kept();

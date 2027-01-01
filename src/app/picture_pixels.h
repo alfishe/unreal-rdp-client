@@ -37,7 +37,13 @@ public:
     virtual size_t buffers() const { return 0; }
 };
 // `settle_ms`: how long a buffer let go waits before it is written again
-// (the window server may show it until its next refresh)
-std::unique_ptr<CanvasPublisher> make_canvas_publisher(int settle_ms = 40);
+// (macOS: the window server may show it until its next refresh; pictures in
+// memory are held for as long as they are read)
+#if defined(__APPLE__)
+inline constexpr int kCanvasSettleMs = 40;
+#else
+inline constexpr int kCanvasSettleMs = 0;
+#endif
+std::unique_ptr<CanvasPublisher> make_canvas_publisher(int settle_ms = kCanvasSettleMs);
 
 }  // namespace urdpc

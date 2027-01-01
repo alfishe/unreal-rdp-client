@@ -141,10 +141,6 @@ public:
             WAYLAND_wl_display_flush(dpy_);
             WAYLAND_wl_event_queue_destroy(queue_);
         }
-        if (readback_.buf)
-            d_.vkDestroyBuffer(d_.dev, readback_.buf, nullptr);
-        if (readback_.mem)
-            d_.vkFreeMemory(d_.dev, readback_.mem, nullptr);
     }
 
     bool init(SDL_Window* window, std::string* err)
@@ -369,32 +365,35 @@ public:
             return {};
         const Buffer& b = *slots_[index].last;
         const VkDeviceSize size = VkDeviceSize{b.w} * b.h * 4;
-        if (readback_.size < size) {
-            if (readback_.buf)
-                d_.vkDestroyBuffer(d_.dev, readback_.buf, nullptr);
-            if (readback_.mem)
-                d_.vkFreeMemory(d_.dev, readback_.mem, nullptr);
-            readback_ = {};
-            VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-            bc.size = size;
-            bc.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-            if (d_.vkCreateBuffer(d_.dev, &bc, nullptr, &readback_.buf) != VK_SUCCESS)
-                return {};
-            VkMemoryRequirements mr{};
-            d_.vkGetBufferMemoryRequirements(d_.dev, readback_.buf, &mr);
-            const int type = d_.memory_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-            VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-            ma.allocationSize = mr.size;
-            ma.memoryTypeIndex = static_cast<uint32_t>(type);
-            if (type < 0 || d_.vkAllocateMemory(d_.dev, &ma, nullptr, &readback_.mem) != VK_SUCCESS ||
-                d_.vkBindBufferMemory(d_.dev, readback_.buf, readback_.mem, 0) != VK_SUCCESS)
-                return {};
-            readback_.size = size;
-        }
+        // for this call only: as large as the picture, for snapshots and tests
+        HostBuffer rb;
+        auto done = [&](std::vector<uint8_t> out) {
+            if (!draw_->stuck()) {  // else the GPU may still write there: left
+                if (rb.buf)
+                    d_.vkDestroyBuffer(d_.dev, rb.buf, nullptr);
+                if (rb.mem)
+                    d_.vkFreeMemory(d_.dev, rb.mem, nullptr);
+            }
+            return out;
+        };
+        VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bc.size = size;
+        bc.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (d_.vkCreateBuffer(d_.dev, &bc, nullptr, &rb.buf) != VK_SUCCESS)
+            return {};
+        VkMemoryRequirements mr{};
+        d_.vkGetBufferMemoryRequirements(d_.dev, rb.buf, &mr);
+        const int type = d_.memory_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ma.allocationSize = mr.size;
+        ma.memoryTypeIndex = static_cast<uint32_t>(type);
+        if (type < 0 || d_.vkAllocateMemory(d_.dev, &ma, nullptr, &rb.mem) != VK_SUCCESS ||
+            d_.vkBindBufferMemory(d_.dev, rb.buf, rb.mem, 0) != VK_SUCCESS)
+            return done({});
         VkCommandBuffer cmd = draw_->begin();
         if (!cmd)
-            return {};
+            return done({});
         VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         ib.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         ib.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -408,7 +407,7 @@ public:
         VkBufferImageCopy c{};
         c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         c.imageExtent = {b.w, b.h, 1};
-        d_.vkCmdCopyImageToBuffer(cmd, b.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_.buf, 1, &c);
+        d_.vkCmdCopyImageToBuffer(cmd, b.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buf, 1, &c);
         std::swap(ib.oldLayout, ib.newLayout);
         std::swap(ib.srcQueueFamilyIndex, ib.dstQueueFamilyIndex);
         ib.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -416,14 +415,16 @@ public:
         d_.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
                                 nullptr, 0, nullptr, 1, &ib);
         if (!draw_->submit(VK_NULL_HANDLE, VK_NULL_HANDLE))
-            return {};
+            return done({});
         draw_->finish();
-        void* map = nullptr;
-        if (d_.vkMapMemory(d_.dev, readback_.mem, 0, size, 0, &map) != VK_SUCCESS)
+        if (draw_->stuck())
             return {};
+        void* map = nullptr;
+        if (d_.vkMapMemory(d_.dev, rb.mem, 0, size, 0, &map) != VK_SUCCESS)
+            return done({});
         std::vector<uint8_t> out(static_cast<const uint8_t*>(map), static_cast<const uint8_t*>(map) + size);
-        d_.vkUnmapMemory(d_.dev, readback_.mem);
-        return out;
+        d_.vkUnmapMemory(d_.dev, rb.mem);
+        return done(std::move(out));
     }
 
     std::string stats_text() const override
@@ -502,7 +503,6 @@ private:
     {
         VkBuffer buf = VK_NULL_HANDLE;
         VkDeviceMemory mem = VK_NULL_HANDLE;
-        VkDeviceSize size = 0;
     };
 
     // the drawn picture into the shared image (its old contents dropped)
@@ -865,7 +865,6 @@ private:
     std::vector<Presented> presented_;
     int64_t refresh_ns_ = 0;
     uint64_t skipped_ = 0, busy_skips_ = 0, buffers_attached_ = 0;
-    HostBuffer readback_;
 };
 
 }  // namespace

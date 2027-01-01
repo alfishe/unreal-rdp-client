@@ -50,6 +50,8 @@ public:
     // the surface is gone: its tiles too
     void drop(uint16_t surface);
     void clear();
+    // memory of the tiles kept (for tests)
+    size_t bytes() const;
 
 private:
     struct Tile;

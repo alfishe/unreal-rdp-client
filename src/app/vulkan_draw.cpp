@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "app/vulkan_draw.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -60,7 +61,6 @@ struct Upload
     uint32_t w = 0, h = 0;
     bool rgb = false;
     Image plane[3];
-    Buffer staging;
     uint64_t serial = 0;
     uint64_t used = 0;
     bool loaded_once = false;  // in SHADER_READ_ONLY_OPTIMAL since
@@ -88,6 +88,9 @@ public:
             free_upload(u);
         free_image(offscreen_);
         free_buffer(read_);
+        free_buffer(staging_);
+        for (Buffer& b : outgrown_)
+            free_buffer(b);
         if (sampler_)
             d_.vkDestroySampler(d_.dev, sampler_, nullptr);
         for (VkPipeline p : pipe_)
@@ -170,6 +173,7 @@ public:
         if (stuck_)
             return VK_NULL_HANDLE;
         held_.clear();
+        staging_rewind();
         if (d_.vkResetFences(d_.dev, 1, &fence_) != VK_SUCCESS)
             return VK_NULL_HANDLE;
         d_.vkResetDescriptorPool(d_.dev, pool_, 0);
@@ -329,7 +333,11 @@ public:
             !submit(VK_NULL_HANDLE, VK_NULL_HANDLE))
             return false;
         finish();
-        return read_back(bgra);
+        if (stuck_)
+            return false;
+        const bool ok = read_back(bgra);
+        free_image(offscreen_);  // as large as the window, for a rare use
+        return ok;
     }
 
     bool record_read_back(VkCommandBuffer cmd, VkImage image, VkImageLayout layout, uint32_t w, uint32_t h) override
@@ -357,10 +365,11 @@ public:
 
     bool read_back(std::vector<uint8_t>* bgra) override
     {
-        if (!read_.map || !read_w_)
+        if (!read_.map || !read_w_ || stuck_)
             return false;
         bgra->assign(static_cast<const uint8_t*>(read_.map),
                      static_cast<const uint8_t*>(read_.map) + static_cast<size_t>(read_w_) * read_h_ * 4);
+        free_buffer(read_);
         return true;
     }
 
@@ -368,7 +377,8 @@ public:
 
     std::string stats_text() const override
     {
-        return "images " + std::to_string(created_) + "/" + std::to_string(uploads_.size());
+        return "images " + std::to_string(created_) + "/" + std::to_string(uploads_.size()) + " staging " +
+               std::to_string((staging_.size + 1023) / 1024) + " KB";
     }
 
 private:
@@ -519,18 +529,14 @@ private:
             u.w = p.width, u.h = p.height, u.rgb = rgb;
             const uint32_t cw = (p.width + 1) / 2, ch = (p.height + 1) / 2;
             bool ok = true;
-            VkDeviceSize bytes = 0;
             if (rgb) {
                 ok = make_image(u.plane[0], p.width, p.height, VK_FORMAT_B8G8R8A8_UNORM,
                                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-                bytes = static_cast<VkDeviceSize>(p.width) * p.height * 4;
             } else {
                 for (int i = 0; i < 3 && ok; i++)
                     ok = make_image(u.plane[i], i ? cw : p.width, i ? ch : p.height, VK_FORMAT_R8_UNORM,
                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-                bytes = static_cast<VkDeviceSize>(p.width) * p.height + 2 * static_cast<VkDeviceSize>(cw) * ch;
             }
-            ok = ok && make_buffer(u.staging, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
             if (!ok) {
                 free_upload(u);
                 return nullptr;
@@ -543,15 +549,21 @@ private:
         if (u.serial == serial)
             return &u;  // presented again: loaded already
         // into the staging buffer, planes packed; then copied into the images
-        auto* dst = static_cast<uint8_t*>(u.staging.map);
         const int planes = rgb ? 1 : 3;
+        VkDeviceSize total = 0;
+        for (int i = 0; i < planes; i++)
+            total += VkDeviceSize{u.plane[i].w} * u.plane[i].h * (rgb ? 4 : 1);
+        VkDeviceSize start = 0;
+        if (!staging_take(total, &start))
+            return nullptr;
+        uint8_t* dst = static_cast<uint8_t*>(staging_.map) + start;
         VkDeviceSize offset[3] = {};
         for (int i = 0; i < planes; i++) {
             const uint8_t* src = rgb ? p.rgb()->data : p.planar()->plane[i];
             const size_t stride = static_cast<size_t>(rgb ? p.rgb()->stride : p.planar()->stride[i]);
             const size_t rows = u.plane[i].h;
             const size_t bytes = rgb ? static_cast<size_t>(p.width) * 4 : u.plane[i].w;
-            offset[i] = static_cast<VkDeviceSize>(dst - static_cast<uint8_t*>(u.staging.map));
+            offset[i] = static_cast<VkDeviceSize>(dst - static_cast<uint8_t*>(staging_.map));
             for (size_t r = 0; r < rows; r++, dst += bytes)
                 std::memcpy(dst, src + r * stride, bytes);
         }
@@ -564,7 +576,7 @@ private:
             c.bufferOffset = offset[i];
             c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             c.imageExtent = {u.plane[i].w, u.plane[i].h, 1};
-            d_.vkCmdCopyBufferToImage(cmd, u.staging.buf, u.plane[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+            d_.vkCmdCopyBufferToImage(cmd, staging_.buf, u.plane[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                                       &c);
             barrier(cmd, u.plane[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -683,7 +695,48 @@ private:
     {
         for (Image& im : u.plane)
             free_image(im);
-        free_buffer(u.staging);
+    }
+
+    // `size` bytes of the staging buffer for this frame, at *at. One buffer for
+    // all pictures: what the frame before put there has been read (begin()
+    // waited for its fence). One that is too small is replaced by one for all
+    // the frame has asked for so far, and goes once the frame is done.
+    bool staging_take(VkDeviceSize size, VkDeviceSize* at)
+    {
+        constexpr VkDeviceSize kAlign = 256;
+        const VkDeviceSize need = (size + kAlign - 1) / kAlign * kAlign;
+        frame_bytes_ += need;
+        if (staging_used_ + need > staging_.size) {
+            Buffer b;
+            if (!make_buffer(b, frame_bytes_, VK_BUFFER_USAGE_TRANSFER_SRC_BIT))
+                return false;
+            if (staging_.buf)
+                outgrown_.push_back(staging_);
+            staging_ = b;
+            staging_used_ = 0;
+        }
+        *at = staging_used_;
+        staging_used_ += need;
+        return true;
+    }
+
+    // a new frame, the one before is done. A buffer more than twice what the
+    // last frames needed goes (the picture got smaller, or the decoder's are
+    // on the GPU now)
+    void staging_rewind()
+    {
+        for (Buffer& b : outgrown_)
+            free_buffer(b);
+        outgrown_.clear();
+        recent_bytes_ = std::max(recent_bytes_, frame_bytes_);
+        if (++recent_frames_ >= kIdleDraws) {
+            if (staging_.size > 2 * recent_bytes_)
+                free_buffer(staging_);
+            recent_bytes_ = 0;
+            recent_frames_ = 0;
+        }
+        staging_used_ = 0;
+        frame_bytes_ = 0;
     }
 
     // images unused for a while go (after the frame using them last is done:
@@ -716,6 +769,12 @@ private:
     std::map<std::tuple<uint64_t, uint32_t, uint32_t, bool>, Upload> uploads_;
     std::vector<DecodedPicture> held_;
     Image offscreen_;
+    Buffer staging_;                // where pictures in memory are loaded from
+    std::vector<Buffer> outgrown_;  // replaced during this frame, which still reads them
+    VkDeviceSize staging_used_ = 0;
+    VkDeviceSize frame_bytes_ = 0;   // asked for by this frame
+    VkDeviceSize recent_bytes_ = 0;  // the most a frame asked for lately
+    uint64_t recent_frames_ = 0;
     Buffer read_;
     uint32_t read_w_ = 0, read_h_ = 0;
     uint64_t draws_ = 0;

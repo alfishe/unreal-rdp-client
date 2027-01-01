@@ -461,6 +461,50 @@ void test_reload()
     CHECK(worst(render({layer(i420_picture(b, false, true, 5), 0, 0, 16, 16)}, 16, 16, vp), b, false, true) <= tolerance);
 }
 
+// what the draws load pictures through, from "... staging N KB"
+size_t staging_kb()
+{
+    const std::string s = drawer->stats_text();
+    const size_t at = s.find("staging ");
+    return at == std::string::npos ? 9999 : std::stoul(s.substr(at + 8));
+}
+
+// Pictures in memory are loaded through one buffer: several in a frame each
+// at its own place (also in the frame that makes the buffer grow), the next
+// frames' at the same place again; after large pictures it gets small again.
+void test_one_staging()
+{
+    const uint32_t n = 64;
+    std::vector<Yuv> src;
+    for (uint32_t i = 0; i < 8; i++)
+        src.push_back(test_yuv(n, n, 20 + i));
+    const Viewport vp = Viewport::fit(n, n, n, n, false);
+    for (int round = 0; round < 3; round++) {
+        std::vector<DecodedPicture> pics;
+        for (uint32_t i = 0; i < 4; i++)
+            pics.push_back(i420_picture(src[(i + static_cast<uint32_t>(round)) % 8], false, true, 700 + i));
+        // all four loaded by one frame, one on top at a time
+        for (size_t top = 0; top < 4; top++) {
+            std::vector<Layer> ls;
+            for (size_t k = 1; k <= 4; k++)
+                ls.push_back(layer(pics[(top + k) % 4], 0, 0, n, n));
+            CHECK(worst(render(ls, n, n, vp), src[(top + static_cast<size_t>(round)) % 8], false, true) <= tolerance);
+        }
+    }
+    // four pictures of 6 KB a frame, 12 loads: one frame's worth
+    std::printf("staging after 4 pictures a frame, 3 times: %zu KB\n", staging_kb());
+    CHECK(staging_kb() <= 4 * 6 + 4);
+    const Yuv big = test_yuv(512, 512, 9);
+    render({layer(i420_picture(big, false, true, 710), 0, 0, n, n)}, n, n, vp);
+    CHECK(staging_kb() >= 384);
+    for (uint32_t i = 0; i < 70; i++) {
+        const Yuv& y = src[i % 8];
+        CHECK(worst(render({layer(i420_picture(y, false, true, 700), 0, 0, n, n)}, n, n, vp), y, false, true) <= tolerance);
+    }
+    std::printf("staging 70 draws after a large one: %zu KB\n", staging_kb());
+    CHECK(staging_kb() <= 28);
+}
+
 }  // namespace
 
 // the decoders' NV12 and the combiner's B G R A on the device: drawn as
@@ -665,6 +709,7 @@ int main()
     test_scaled_target();
     test_filters();
     test_reload();
+    test_one_staging();
     test_vulkan_pictures();
     test_pool_keeps_few();
     test_work_queue();

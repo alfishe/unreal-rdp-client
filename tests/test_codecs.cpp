@@ -957,8 +957,13 @@ void test_progressive()
         g.tiles = {tile(0xCCC5, 0, 0, 0, 0x01, 0, comps)};  // + the same again
         CHECK(d.decode(1, region(g), &c, &err));
         CHECK(px(c.image(), 10, 10) == 0xFFD0D0D0);  // (2560 + 4096) / 32 = 208
+        // what a tile costs: the coefficients (24 KB) and little more; at
+        // 2560x1440 there are 920
+        std::printf("progressive: %zu bytes a tile\n", d.bytes());
+        CHECK(d.bytes() > 0 && d.bytes() <= 28 * 1024);
         // dropped: the next difference starts from zero
         d.drop(1);
+        CHECK(d.bytes() == 0);
         CHECK(d.decode(1, region(g), &c, &err));
         CHECK(px(c.image(), 10, 10) == 0xFFA8A8A8);  // (1280 + 4096) / 32 = 168
     }
