@@ -34,6 +34,18 @@ uint32_t max_dpb_mbs(uint8_t level)
     return 696320;
 }
 
+uint32_t max_refs(const H264Sps& sps) { return std::max(sps.max_num_ref_frames, 1u); }
+
+// the decoded picture buffer's size in frames, the current one not counted
+uint32_t dpb_frames(const H264Sps& sps)
+{
+    const uint32_t mbs = sps.width_mbs() * sps.height_mbs();
+    uint32_t n = std::min(max_dpb_mbs(sps.level_idc) / std::max(mbs, 1u), 16u);
+    if (sps.max_dec_frame_buffering)
+        n = std::min(std::max(*sps.max_dec_frame_buffering, 1u), 16u);
+    return std::max(n, max_refs(sps));
+}
+
 }  // namespace
 
 bool H264Dpb::begin(const H264Sps& sps, const H264SliceHeader& first, int surface)
@@ -43,12 +55,8 @@ bool H264Dpb::begin(const H264Sps& sps, const H264SliceHeader& first, int surfac
     if (!first.idr() && !started_)
         return false;
     max_frame_num_ = sps.max_frame_num();
-    max_refs_ = std::max(sps.max_num_ref_frames, 1u);
-    const uint32_t mbs = sps.width_mbs() * sps.height_mbs();
-    dpb_frames_ = std::min(max_dpb_mbs(sps.level_idc) / std::max(mbs, 1u), 16u);
-    if (sps.max_dec_frame_buffering)
-        dpb_frames_ = std::min(std::max(*sps.max_dec_frame_buffering, 1u), 16u);
-    dpb_frames_ = std::max(dpb_frames_, max_refs_);
+    max_refs_ = max_refs(sps);
+    dpb_frames_ = dpb_frames(sps);
     if (first.is_b())
         b_seen_ = true;
     said_reorder_ = sps.max_num_reorder_frames;
@@ -432,6 +440,15 @@ std::vector<int> H264Dpb::flush()
     output_all();
     drop_unused();
     return take_output();
+}
+
+uint32_t H264Dpb::surfaces(const H264Sps& sps)
+{
+    // bump() keeps no more than dpb_frames, and no more waiting than the
+    // stream says; one that says nothing may turn to B slices any time
+    const uint32_t frames = dpb_frames(sps);
+    const uint32_t reorder = sps.max_num_reorder_frames ? std::min(*sps.max_num_reorder_frames, frames) : frames;
+    return std::min(frames, max_refs(sps) + reorder) + 1;
 }
 
 bool H264Dpb::holds(int surface) const

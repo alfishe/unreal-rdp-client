@@ -137,7 +137,9 @@ std::optional<Device> open_device(std::string* err, bool gpu)
 std::atomic<uint64_t> next_d3d_id{1};
 std::atomic<uint64_t> next_d3d_serial{1};
 
-constexpr int kSurfaces = 20;  // the decoded picture buffer (16 at most), the current one, spares
+// surfaces beyond what the stream needs (H264Dpb::surfaces): the GPU may
+// still read a picture just given out while the next ones are decoded
+constexpr uint32_t kSpareSurfaces = 2;
 
 class D3d11vaDecoder final : public VideoDecoder
 {
@@ -250,8 +252,9 @@ private:
         if (!decoder_for(sps))
             return false;
         int surface = -1;
-        for (int i = 0; i < kSurfaces; i++) {
-            const int s = (next_surface_ + i) % kSurfaces;
+        const int count = static_cast<int>(views_.size());
+        for (int i = 0; i < count; i++) {
+            const int s = (next_surface_ + i) % count;
             if (!dpb_.holds(s)) {
                 surface = s;
                 break;
@@ -259,18 +262,19 @@ private:
         }
         if (surface < 0 || !dpb_.begin(sps, h, surface))
             return false;
-        next_surface_ = (surface + 1) % kSurfaces;
+        next_surface_ = (surface + 1) % count;
         sps_now_ = sps;
         pps_now_ = pps;
         open_ = true;
         return true;
     }
 
-    // the decoder, its textures and their views for the SPS's size
+    // the decoder, its textures and their views for the SPS's size and picture buffer
     bool decoder_for(const H264Sps& sps)
     {
         const uint32_t w = sps.width_mbs() * 16, h = sps.height_mbs() * 16;
-        if (decoder_ && w == coded_w_ && h == coded_h_)
+        const uint32_t count = H264Dpb::surfaces(sps) + kSpareSurfaces;
+        if (decoder_ && w == coded_w_ && h == coded_h_ && count <= views_.size())
             return true;
         close_decoder();
         D3D11_VIDEO_DECODER_DESC desc{};
@@ -295,19 +299,21 @@ private:
         td.Width = w;
         td.Height = h;
         td.MipLevels = 1;
-        td.ArraySize = kSurfaces;
+        td.ArraySize = count;
         td.Format = DXGI_FORMAT_NV12;
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_DECODER;
         if (SUCCEEDED(hr))
             hr = dev_.dev->CreateTexture2D(&td, nullptr, &surfaces_);
-        for (int i = 0; SUCCEEDED(hr) && i < kSurfaces; i++) {
+        views_.resize(count);
+        next_surface_ = 0;
+        for (uint32_t i = 0; SUCCEEDED(hr) && i < count; i++) {
             D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC vd{};
             vd.DecodeProfile = D3D11_DECODER_PROFILE_H264_VLD_NOFGT;
             vd.ViewDimension = D3D11_VDOV_DIMENSION_TEXTURE2D;
-            vd.Texture2D.ArraySlice = static_cast<UINT>(i);
-            hr = dev_.video->CreateVideoDecoderOutputView(surfaces_.Get(), &vd, &views_[static_cast<size_t>(i)]);
+            vd.Texture2D.ArraySlice = i;
+            hr = dev_.video->CreateVideoDecoderOutputView(surfaces_.Get(), &vd, &views_[i]);
         }
         td.ArraySize = 1;
         td.Usage = D3D11_USAGE_STAGING;
@@ -329,8 +335,7 @@ private:
 
     void close_decoder()
     {
-        for (auto& v : views_)
-            v.Reset();
+        views_.clear();
         surfaces_.Reset();
         staging_.Reset();
         decoder_.Reset();
@@ -613,8 +618,8 @@ private:
     bool open_ = false;
     bool refused_ = false;
     ComPtr<ID3D11VideoDecoder> decoder_;
-    ComPtr<ID3D11Texture2D> surfaces_;  // kSurfaces slices
-    std::array<ComPtr<ID3D11VideoDecoderOutputView>, kSurfaces> views_;
+    ComPtr<ID3D11Texture2D> surfaces_;  // a slice for each of views_
+    std::vector<ComPtr<ID3D11VideoDecoderOutputView>> views_;
     ComPtr<ID3D11Texture2D> staging_;  // a picture copied out through it
     bool lost_ = false;
     bool device_lost() const

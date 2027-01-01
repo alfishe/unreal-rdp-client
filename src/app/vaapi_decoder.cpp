@@ -320,7 +320,9 @@ private:
 std::atomic<uint64_t> next_va_id{1};
 std::atomic<uint64_t> next_va_serial{1};
 
-constexpr int kSurfaces = 20;  // the decoded picture buffer (16 at most), the current one, spares
+// surfaces beyond what the stream needs (H264Dpb::surfaces): the GPU may
+// still read a picture just given out while the next ones are decoded
+constexpr uint32_t kSpareSurfaces = 2;
 
 class VaapiDecoder final : public VideoDecoder
 {
@@ -448,8 +450,9 @@ private:
         if (!context_for(sps))
             return false;
         int surface = -1;
-        for (int i = 0; i < kSurfaces; i++) {
-            const int s = (next_surface_ + i) % kSurfaces;
+        const int count = static_cast<int>(surfaces_.size());
+        for (int i = 0; i < count; i++) {
+            const int s = (next_surface_ + i) % count;
             if (!dpb_.holds(s)) {
                 surface = s;
                 break;
@@ -457,14 +460,14 @@ private:
         }
         if (surface < 0 || !dpb_.begin(sps, h, surface))
             return false;
-        next_surface_ = (surface + 1) % kSurfaces;
+        next_surface_ = (surface + 1) % count;
         sps_now_ = sps;
         pps_now_ = pps;
         open_ = true;
         return true;
     }
 
-    // the context (and surfaces) for the SPS's profile and size
+    // the context (and surfaces) for the SPS's profile, size and picture buffer
     bool context_for(const H264Sps& sps)
     {
         VAProfile profile = VAProfileH264High;
@@ -477,7 +480,9 @@ private:
         if (!dev_.has(profile))
             profile = VAProfileH264High;
         const uint32_t w = sps.width_mbs() * 16, h = sps.height_mbs() * 16;
-        if (context_ != VA_INVALID_ID && profile == profile_ && w == coded_w_ && h == coded_h_)
+        const uint32_t count = H264Dpb::surfaces(sps) + kSpareSurfaces;
+        if (context_ != VA_INVALID_ID && profile == profile_ && w == coded_w_ && h == coded_h_ &&
+            count <= surfaces_.size())
             return true;
         close_context();
         VAConfigAttrib attr{};
@@ -485,13 +490,15 @@ private:
         attr.value = VA_RT_FORMAT_YUV420;
         VAStatus st = v_.vaCreateConfig(dev_.dpy, profile, VAEntrypointVLD, &attr, 1, &config_);
         if (st == VA_STATUS_SUCCESS) {
-            st = v_.vaCreateSurfaces(dev_.dpy, VA_RT_FORMAT_YUV420, w, h, surfaces_.data(), kSurfaces, nullptr, 0);
+            surfaces_.assign(count, VA_INVALID_SURFACE);
+            next_surface_ = 0;
+            st = v_.vaCreateSurfaces(dev_.dpy, VA_RT_FORMAT_YUV420, w, h, surfaces_.data(), count, nullptr, 0);
             if (st != VA_STATUS_SUCCESS)
-                surfaces_.fill(VA_INVALID_SURFACE);
+                surfaces_.clear();
         }
         if (st == VA_STATUS_SUCCESS)
             st = v_.vaCreateContext(dev_.dpy, config_, static_cast<int>(w), static_cast<int>(h), VA_PROGRESSIVE,
-                                    surfaces_.data(), kSurfaces, &context_);
+                                    surfaces_.data(), static_cast<int>(count), &context_);
         if (st != VA_STATUS_SUCCESS) {
             std::fprintf(stderr, "urdpc: VA-API: cannot decode %ux%u (%s)\n", w, h, v_.vaErrorStr(st));
             context_ = VA_INVALID_ID;
@@ -516,9 +523,9 @@ private:
         if (context_ != VA_INVALID_ID)
             v_.vaDestroyContext(dev_.dpy, context_);
         context_ = VA_INVALID_ID;
-        if (surfaces_[0] != VA_INVALID_SURFACE)
-            v_.vaDestroySurfaces(dev_.dpy, surfaces_.data(), kSurfaces);
-        surfaces_.fill(VA_INVALID_SURFACE);
+        if (!surfaces_.empty())
+            v_.vaDestroySurfaces(dev_.dpy, surfaces_.data(), static_cast<int>(surfaces_.size()));
+        surfaces_.clear();
         if (config_ != VA_INVALID_ID)
             v_.vaDestroyConfig(dev_.dpy, config_);
         config_ = VA_INVALID_ID;
@@ -952,11 +959,7 @@ private:
     VAProfile profile_ = VAProfileNone;
     VAConfigID config_ = VA_INVALID_ID;
     VAContextID context_ = VA_INVALID_ID;
-    std::array<VASurfaceID, kSurfaces> surfaces_ = [] {
-        std::array<VASurfaceID, kSurfaces> a{};
-        a.fill(VA_INVALID_SURFACE);
-        return a;
-    }();
+    std::vector<VASurfaceID> surfaces_;  // the context's, empty without one
     int next_surface_ = 0;
     uint32_t coded_w_ = 0, coded_h_ = 0;
     VAImage image_ = [] {

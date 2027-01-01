@@ -417,6 +417,72 @@ void test_output_order()
     CHECK(q.take_output().empty() && !q.holds(1) && !q.begin(quiet, slice(SliceType::P, 3), 3));
 }
 
+// The surfaces said to be enough are: streams of any order and marking never
+// find every one of them held, and say so tightly (RDP's streams few).
+void test_surfaces()
+{
+    H264Sps rdp = sps_with(1);
+    rdp.level_idc = 51;
+    rdp.pic_width_in_mbs_minus1 = 159;  // 2560x1440
+    rdp.pic_height_in_map_units_minus1 = 89;
+    rdp.max_num_reorder_frames = 0;
+    CHECK(H264Dpb::surfaces(rdp) == 2);
+    rdp.max_num_ref_frames = 2;  // AVC444's two views in one stream
+    CHECK(H264Dpb::surfaces(rdp) == 3);
+    rdp.max_num_reorder_frames.reset();  // says nothing: the level's buffer, 184320 / 14400
+    CHECK(H264Dpb::surfaces(rdp) == 13);
+    H264Sps most = sps_with(16);
+    CHECK(H264Dpb::surfaces(most) == 17);
+
+    uint32_t seed = 1;
+    auto rnd = [&](uint32_t n) {
+        seed = seed * 1103515245u + 12345u;
+        return (seed >> 16) % n;
+    };
+    for (int stream = 0; stream < 400; stream++) {
+        H264Sps s = sps_with(1 + rnd(5), 0);
+        s.log2_max_poc_lsb_minus4 = 6;
+        s.gaps_in_frame_num_allowed = true;
+        if (rnd(3))
+            s.max_num_reorder_frames = rnd(4);
+        if (rnd(2))
+            s.max_dec_frame_buffering = s.max_num_ref_frames + rnd(3);
+        const uint32_t count = H264Dpb::surfaces(s);
+        H264Dpb d;
+        uint32_t frame_num = 0, most_held = 0;
+        for (uint32_t i = 0; i < 200; i++) {
+            const bool idr = i == 0 || rnd(50) == 0, ref = idr || rnd(4) != 0;
+            if (idr)
+                frame_num = 0;
+            H264SliceHeader h = slice(idr ? SliceType::I : rnd(3) ? SliceType::P : SliceType::B, frame_num, ref, idr);
+            h.poc_lsb = idr ? 0 : (2 * i + rnd(8)) % 1024;
+            // a long-term picture; as many as leave one place for the others
+            // ([H.264] 8.2.5.3 wants a short-term one for the window to drop)
+            if (const uint32_t longs = std::min(s.max_num_ref_frames - 1, 2u); !idr && ref && longs && rnd(6) == 0) {
+                h.adaptive_marking = true;
+                h.mmcos = {{4, 0, 0, longs, 0}, {6, 0, 0, rnd(longs), 0}};
+            }
+            int free = -1;
+            uint32_t held = 0;
+            for (uint32_t k = 0; k < count; k++) {
+                if (d.holds(static_cast<int>(k)))
+                    held++;
+                else
+                    free = static_cast<int>(k);
+            }
+            most_held = std::max(most_held, held);
+            CHECK(free >= 0);
+            if (free < 0 || !d.begin(s, h, free))
+                break;
+            d.end();
+            (void)d.take_output();
+            if (ref)
+                frame_num = (frame_num + 1 + (rnd(20) == 0)) % 16;
+        }
+        CHECK(most_held < count);
+    }
+}
+
 }  // namespace
 
 int main()
@@ -429,5 +495,6 @@ int main()
     test_mmco5_and_poc();
     test_gaps();
     test_output_order();
+    test_surfaces();
     return test::result();
 }

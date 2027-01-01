@@ -63,6 +63,9 @@ public:
     // Everything dropped (after an error): nothing is shown, the next
     // picture must be an IDR one.
     void reset();
+    // The most surfaces a stream with this SPS needs at once: those held
+    // (references, pictures waiting to be shown) and the current one.
+    static uint32_t surfaces(const H264Sps& sps);
     // How many pictures may wait to be shown (0: none, shown when decoded).
     uint32_t reorder_depth() const { return reorder_; }
 
