@@ -2,7 +2,9 @@
 #include "present/low_latency_pacer.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdlib>
 
 namespace urdpc {
 
@@ -55,6 +57,24 @@ void LowLatencyPacer::grow_margin()
     margin_ns_ = std::min(kMarginMax, margin_ns_ + kMs);
 }
 
+void LowLatencyPacer::leave_edge(bool dropped, bool on_time)
+{
+    edge_ = (edge_ << 1 | uint32_t{last_dropped_ && on_time}) & ((1u << kEdgeWindow) - 1);
+    last_dropped_ = dropped;
+    const int64_t middle = std::clamp(period_ns_ / 2, kMarginMin, kMarginMax);
+    if (std::popcount(edge_) < kEdgeDrops)
+        return;
+    edge_ = 0;
+    if (std::abs(margin_ns_ - middle) < kMs)
+        return;  // there already: something else drops them
+    if (shrunk_)
+        shrink_after_ = std::min(kOnTimeToShrinkMax, shrink_after_ * 2);
+    shrunk_ = false;
+    margin_ns_ = middle;
+    on_time_run_ = 0;
+    stats_.edges++;
+}
+
 uint64_t LowLatencyPacer::presented(const std::optional<Slot>& slot, int64_t now_ns)
 {
     presents_++;
@@ -95,6 +115,8 @@ void LowLatencyPacer::shown(uint64_t number, int64_t on_screen_ns)
         lag = static_cast<int>(
             std::lround(static_cast<double>(on_screen_ns - p.refresh_ns) / static_cast<double>(period_ns_)));
     }
+    if (!queued_)
+        leave_edge(on_screen_ns == 0, lag <= 0);
     if (lag <= 0) {
         last_on_time_ = number;
         late_run_ = 0;

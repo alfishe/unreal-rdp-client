@@ -143,8 +143,12 @@ public:
                              queue:nil
                         usingBlock:^(NSNotification*) { event(UiEvent::Kind::DisplayChanged); }];
 
-            [window_ makeKeyAndOrderFront:nil];
-            [NSApp activateIgnoringOtherApps:YES];
+            if (ab_screen()) {
+                [window_ orderFrontRegardless];  // a check beside someone's work: no focus taken
+            } else {
+                [window_ makeKeyAndOrderFront:nil];
+                [NSApp activateIgnoringOtherApps:YES];
+            }
             if (fullscreen)
                 set_fullscreen(true);
         }

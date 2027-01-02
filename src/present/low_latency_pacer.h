@@ -31,6 +31,13 @@
 // again would only leave refreshes out: the pacer keeps the lag until it
 // grows or the lead does (a longer lead may be what was missing).
 //
+// Every other present dropped, the ones between on time (nothing queued):
+// the hand-over sits at the edge where the compositor takes presents for a
+// refresh, and two go into one. Seen on macOS's second display, whose
+// refreshes drift against the main one's: for a third of each 40 s beat with
+// a margin of 4, 15 or 20 ms (60 Hz), not with 6 to 12. More lead only leads
+// to the next edge; the margin goes to half a refresh, the middle between two.
+//
 // Single-threaded: the refreshes and screen times reach it through the thread
 // that presents. Times are steady-clock nanoseconds.
 #pragma once
@@ -96,6 +103,7 @@ public:
         uint64_t dropped = 0;
         uint64_t late = 0;    // shown a refresh or more after the one asked for
         uint64_t drains = 0;  // refreshes left out to drain the queue
+        uint64_t edges = 0;   // times the margin left the compositor's edge
     };
     const Stats& stats() const { return stats_; }
 
@@ -115,6 +123,10 @@ public:
     // the way meanwhile), not 1 ms a second.
     static constexpr int kLateToJump = 3;
     static constexpr int64_t kJumpOver = 2 * kMs;
+    // nothing queued: this many of the last presents dropped, each with the
+    // next one on time, are the edge (above), not a lack of lead
+    static constexpr int kEdgeWindow = 16;
+    static constexpr int kEdgeDrops = 6;
     // a hand-over this much after its time still goes to its refresh (the
     // thread that presents wakes a little late)
     static constexpr int64_t kGrace = 2 * kMs;
@@ -163,6 +175,10 @@ private:
     // a present on time lately had at most `lead` before its refresh
     bool worked_with(int64_t lead) const;
     uint64_t last_on_time_ = 0;   // number of the newest present shown on time
+    uint32_t edge_ = 0;           // the last kEdgeWindow presents: 1 on time right after a dropped one
+    bool last_dropped_ = false;   // the present before was dropped
+    // on the edge: the margin to half a refresh
+    void leave_edge(bool dropped, bool on_time);
 
     Stats stats_;
 };

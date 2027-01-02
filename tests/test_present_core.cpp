@@ -552,6 +552,64 @@ void test_viewport()
     CHECK(a.place(0, 0, 10, 10, 0, 0).scale_x == 1);
 }
 
+// nothing queued, a display whose refreshes drift against the compositor's
+// (macOS's second display, measured): a margin near 4 or 15 ms and more is at
+// the edge where two presents go into one refresh, every other one dropped.
+// The margin goes to the middle, where none is, and stays there.
+void test_edge_nothing_queued()
+{
+    struct Edge
+    {
+        LowLatencyPacer p;
+        int64_t t = kPeriod;
+        int odd = 0;
+        // `n` presents, the screen time of each two presents later; returns
+        // the dropped ones. late: each a refresh late; every: one in so many
+        // dropped; neither: the edge outside 5-13 ms
+        int run(int n, bool late, int every)
+        {
+            int dropped = 0;
+            std::deque<std::pair<uint64_t, int64_t>> waiting;
+            for (int i = 0; i < n; i++, t += kPeriod) {
+                p.refresh(t, kPeriod);
+                const auto s = p.slot(t);
+                CHECK(s.has_value());
+                const int64_t m = p.margin_ns();
+                const uint64_t number = p.presented(s, s->hand_at_ns);
+                int64_t screen = s->refresh_ns + (late ? kPeriod : 0);
+                const bool edge = !late && !every && (m < 5 * kMs || m > 13 * kMs);
+                if (edge && m > 13 * kMs)
+                    screen -= kPeriod;  // a refresh early, as measured
+                if ((edge && ++odd % 2 == 0) || (every && i % every == every - 1)) {
+                    screen = 0;
+                    dropped++;
+                }
+                waiting.emplace_back(number, screen);
+                if (waiting.size() > 2) {
+                    p.shown(waiting.front().first, waiting.front().second);
+                    waiting.pop_front();
+                }
+            }
+            return dropped;
+        }
+    };
+    Edge e;
+    e.p.set_queued(false);
+    e.run(60, true, 0);  // a spell behind takes the margin up, into the edge
+    CHECK(e.p.margin_ns() > 13 * kMs);
+    const int dropped = e.run(3600, false, 0);
+    std::printf("edge, nothing queued: %d dropped of 3600, margin %.1f ms\n", dropped,
+                static_cast<double>(e.p.margin_ns()) / kMs);
+    CHECK(dropped <= 20);  // a third of a second
+    CHECK(e.p.margin_ns() >= 5 * kMs && e.p.margin_ns() <= 13 * kMs);
+    CHECK(e.p.stats().edges >= 1);
+    // one dropped now and then is no edge
+    Edge f;
+    f.p.set_queued(false);
+    f.run(1800, false, 8);
+    CHECK_EQ(f.p.stats().edges, uint64_t{0});
+}
+
 }  // namespace
 
 int main()
@@ -569,6 +627,7 @@ int main()
     test_hiccups_nothing_queued();
     test_lead_grows_nothing_queued();
     test_lead_jumps_nothing_queued();
+    test_edge_nothing_queued();
     test_compositor_behind_a_while();
     test_compositor_behind_for_good();
     test_margin_shrinks();
